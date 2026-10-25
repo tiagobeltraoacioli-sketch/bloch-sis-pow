@@ -1645,6 +1645,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "bloch-slh-wallet-wasm"
+version = "0.1.0"
+dependencies = [
+ "bip39",
+ "bloch-crypto",
+ "hex",
+ "rand 0.9.4",
+ "serde_json",
+ "sha3 0.10.9",
+ "zeroize",
+]
+
+[[package]]
 name = "bloch-ustav"
 version = "0.2.0"
 dependencies = [

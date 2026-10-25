@@ -1,0 +1,19 @@
+[package]
+name = "bloch-slh-wallet-wasm"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "AGPL-3.0-or-later"
+description = "Browser wallet module for the optional HF3 suite 0x0003 (SLH-DSA-SHAKE-128s + Falcon-1024): seeded keygen, address derivation, bounded signing. Built from the node's own bloch-crypto; consensus-inert until HF3 activates."
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+bloch-crypto = { path = "../../crates/bloch-crypto", default-features = false }
+bip39 = "2"
+sha3 = "0.10"
+zeroize = "1"
+hex = "0.4"
+serde_json = "1"
+rand = "0.9"
