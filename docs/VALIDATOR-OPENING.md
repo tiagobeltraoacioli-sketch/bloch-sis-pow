@@ -48,7 +48,7 @@ Implementation reference: `21a9311` (ADR-041), merged in `22b8b7f`.
   `STAKING_TX_METERING_ACTIVATION_EPOCH` was still inert at that boundary: the
   charge deliberately opens when `WITHDRAWAL_ACTIVATION_EPOCH` opens. This does
   not charge a money fee. The transaction-count cap is separate: it comes with
-  the standalone gate, armed at epoch 10010 (`docs/FLAG-DAY-E10010.md`).
+  the standalone gate, armed at epoch 10400 (`docs/FLAG-DAY-E10400.md`).
 
 These are implementation findings, not deployment or independent-audit claims.
 The September 8 admission review describes an older base; its reproductions

@@ -127,7 +127,7 @@ fn the_duty_signer_produces_bound_leaf_signatures_consensus_accepts() {
 
 /// The block-admission proof cache is keyed by the same authority before
 /// enforcement as it always was: SHA3 of the static key. From the static-key
-/// network binding (epoch 10010, docs/FLAG-DAY-E10010.md) the static
+/// network binding (epoch 10400, docs/FLAG-DAY-E10400.md) the static
 /// authority also names the network, so no verdict cached under the bare-root
 /// rule is reused across that gate.
 #[test]

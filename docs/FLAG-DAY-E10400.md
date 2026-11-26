@@ -1,13 +1,14 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 
-# Flag day at epoch 10010 (2026-12-03): seed look-ahead, transaction-count bound, network-bound static signatures
+# Flag day at epoch 10400 (2026-12-07): seed look-ahead, transaction-count bound, network-bound static signatures
 
 Status: **constants armed on a branch, nothing released, nothing deployed.**
-Owner decision of 2026-11-25 ("seven days"), written at mainnet epoch 9373.
-The epoch is armed in the commit that carries this file, on
-`codex/pq-review-fixes-20261125-armed-e10010`. The same work with every gate
+First armed at epoch 10010 by owner decision of 2026-11-25; **postponed to
+epoch 10400 by owner decision of 2026-11-26** (§1.2), written at mainnet epoch
+9384. The epoch is armed in the commit that carries this file, on
+`codex/pq-review-fixes-20261125-armed-e10400`. The same work with every gate
 still inert is `codex/pq-review-fixes-20261125`; merge that one if the flag day
-is postponed.
+is postponed again and no epoch is named.
 
 > **The constant, the tripwire and this file land in the SAME commit**
 > (`docs/RELANCA-G4-DIAS-DE-BANDEIRA.md` §0). They do. What that commit does
@@ -33,40 +34,67 @@ from the current fleet.
 ```
 genesis_time          = unix 1786656679   (2026-08-13 21:31:19 UTC)
 epoch length          = 32 slots x 30 s = 960 s; 90 epochs a day
-written at            = unix 1795655371   (2026-11-26 01:09:31 UTC), epoch 9373
-seven days later      = epoch 10003.6
-E*                    = 10010              (rounded up to the next ten)
-epoch_start_utc(E*)   = 1786656679 + 960 x 10010 = 1796266279
-                      = 2026-12-03 02:51:19 UTC (2026-12-02 23:51:19 BRT)
-first slot of E*      = 320320
-lead at writing       = 636.4 epochs (7 d 1 h 42 min)
+written at            = unix 1795665688   (2026-11-26 04:01:28 UTC), epoch 9384
+                        (wall epoch 9384.38; getchaininfo on
+                        199.247.22.8:8080 at that instant: epoch 9384,
+                        slot 300298, wall_slot 300300, finalized e9382)
+E*                    = 10400              (owner decision 2026-11-26)
+epoch_start_utc(E*)   = 1786656679 + 960 x 10400 = 1796640679
+                      = 2026-12-07 10:51:19 UTC (2026-12-07 07:51:19 BRT)
+first slot of E*      = 332800
+lead at writing       = 1015.6 epochs (11 d 6 h 50 min)
 ```
 
 The epoch number is binding. Clock times are estimates.
 
-`params::FLAG_DAY_E10010` names the epoch. Each of the three gates below
-carries the literal `10_010` in its own declaration (the tools that read
+`params::FLAG_DAY_E10400` names the epoch. Each of the three gates below
+carries the literal `10_400` in its own declaration (the tools that read
 `params.rs` need a value there), with a compile-time assertion that keeps it
-equal to `FLAG_DAY_E10010`.
+equal to `FLAG_DAY_E10400`.
 
-### 1.1 The schedule is at the limit of the sibling runbook's own formula
+### 1.1 The rollout term, measured
 
-Sibling runbook §2.2 asks for `E* - epoch_at_tag >= 2 x (R + S + D)`, with
-S = 90 (the soak) and D = 180 (the 48 hours before E\*), and R the rollout in
-epochs. That is at least 540 + 2R epochs between the tag and E\*:
+Sibling runbook §2.2 asks for `E* - epoch_at_cut >= 2 x (R + S + D)`, with
+S = 90 (the soak), D = 180 (the 48 hours before E\*) and R the rollout in
+epochs. "Cut" is the moment the armed build is cut for rollout; the public
+tag of §5 comes later, after the predicate.
+
+R was measured in the fleet migration to the audited release 4d1217c2
+(2026-11-24 to 2026-11-26), not estimated:
 
 ```
-R = 5   (parallel rollout)      tag no later than epoch 9460 = 2026-11-27 00:11 UTC
-R = 48  (serialized 64 nodes)   tag no later than epoch 9374 = already past at writing
+replay / sync of the full log, per validator      ~5820 s
+restart to first attestation, per validator       ~7300 to ~7470 s
+wave bound                                        1 unit per host at a time
+largest host                                      14 units
+14 waves x 7300..7470 s                           = 106..109 epochs (no gap between waves)
+R adopted, with per-wave checks and gaps          ~140..150 epochs
+2 x (R + 90 + 180)                                = 820..840 epochs
+cut no later than                                 E* - 840 = epoch 9560
+                                                  = 2026-11-28 02:51:19 UTC
+                                                  (E* - 820 = epoch 9580,
+                                                  2026-11-28 08:11:19 UTC)
+lead from writing to that cut                     175.6 epochs (~1 d 23 h)
 ```
 
-R is not known here. The sibling's replay time (7 min) was measured near epoch
-1006; the chain is about nine times longer now and the local state cache is
-bound to the build digest, so every node replays in full on upgrade. **Measure
-R first. If the tag cannot be cut by the deadline that R gives, postpone
-(§6) rather than compress the soak or the 48 hours.** "Tag" in that formula is
-the moment the armed build is cut for rollout; the public tag of §5 comes
-later, after the predicate.
+The 106..109 line is the floor the restart time alone gives; the adopted R
+adds the per-wave verification of sibling runbook §3 and the gaps between
+waves that the migration actually had. Use the larger figure: the deadline
+is **epoch 9560**. The local state cache is bound to the build digest, so every
+node replays in full on upgrade; that is why R is dominated by the replay.
+**If the armed build cannot be cut by epoch 9560, postpone again (§6) rather
+than compress the soak or the 48 hours.**
+
+### 1.2 Why this is not epoch 10010
+
+The flag day was first armed at epoch 10010 (2026-12-03 02:51:19 UTC) by owner
+decision of 2026-11-25, written at epoch 9373, on
+`codex/pq-review-fixes-20261125-armed-e10010` (dfd98d5a, never released or
+deployed). With the measured R of §1.1, 10010 needs the armed build cut no
+later than epoch 9170 to 9190, already past when it was armed; it failed the
+rule of §1.1. The owner postponed it to 10400 on 2026-11-26. No block exists
+at or past 10010 and no binary armed at 10010 was distributed, so this is a
+postponement before E\*, not a rollback (§6).
 
 ## 2. What is armed
 
@@ -99,19 +127,65 @@ late splits the chain (`RELANCA-G4-DIAS-DE-BANDEIRA.md` §3, item 0).
 | Who | What | Why |
 | --- | --- | --- |
 | Every validator and every observer | Run the armed binary before E\*. | All three rules change which blocks or signatures are valid. A node on the old binary at E\* follows a different chain, and with the seed rule it parks silently (§6 of the sibling runbook). |
-| Operators of validators WITHOUT a registered KES key | Run the armed binary before E\*, or their proposals and votes stop verifying at E\*. | Their static key must sign the bound message from E\*. Registering a KES key before E\* removes the dependency. |
-| Operators of `tools/bloch-indexer` | Rebuild from this tree before E\*. | It replays through the linked transition: a build from this tree is correct across the gate, an older one stops at the first block of epoch 10010. |
-| Users of `tools/participation/participation.py` | Use the version in this tree. | Older copies partition every epoch with the mix of E - 1; from 10010 they would report mass missed duties that did not happen. |
-| Maintainers of every verifier outside this repository that checks validator duty signatures (L2 light-client guests, bridges, indexers that verify) | Carry `kes::static_message` before E\*, or accept that static-key votes stop counting for them at E\*. | `kes::verify_validator` is the one definition inside this repository; anything that re-implements it is not updated by this commit. With at least 90% of stake on KES at the bind, a verifier that drops static-key votes still sees a two-thirds majority, but that is an estimate, not a check: **measure the registered share before the tag.** |
+| Operators of validators that sign with the static key | Run the armed binary before E\*, or their proposals and votes stop verifying at E\*. | Their static key must sign the bound message from E\*. While KES has not bound on mainnet (§3.1) that is **every** validator, registered or not. |
+| Operators of `tools/bloch-indexer` | Rebuild from this tree before E\*. | It replays through the linked transition: a build from this tree is correct across the gate, an older one stops at the first block of epoch 10400. |
+| Users of `tools/participation/participation.py` | Use the version in this tree. | Older copies partition every epoch with the mix of E - 1; from 10400 they would report mass missed duties that did not happen. |
+| Maintainers of every verifier outside this release that checks validator duty signatures (§3.2) | Rebuild against this release, or carry `kes::static_message`, before E\*. | `kes::verify_validator` is the one definition inside this repository; a build of it from an older commit verifies static signatures over the bare root and, from E\*, verifies none. With the measured KES share (§3.1) that is not a minority of votes: it is all of them. |
 | Wallets, exchanges, pools | Nothing. | No transaction rule they sign under changes. |
+
+### 3.1 The registered KES share, measured
+
+`getkes` on mainnet, read-only:
+
+```
+epoch 9377 (2026-11-26)   registered_stake_bps 1743   (17.43%)
+epoch 9384 (2026-11-26 04:01 UTC, 199.247.22.8:8080)
+                          registered_stake_bps 1744, min_registered_stake_bps 9000,
+                          enforced_from null, registration_open true
+```
+
+The mitigation an earlier version of this file relied on, "at least 90% of
+stake on KES at the bind, so a verifier that drops static-key votes still sees
+two thirds", **does not hold**. About 82.6% of stake has no KES key, and
+because `enforced_from` is null KES has not bound at all: every validator,
+registered or not, signs its duties with the static key
+(`kes::SigningMode::Static` before the bind). At E\* the whole fleet's
+proposals and votes move to `kes::static_message`. A verifier without that
+rule stops verifying effectively every duty signature at E\*, not a slice of
+them. Re-read the share at the cut and record it in §7.
+
+### 3.2 External verifiers, inventory of 2026-11-26
+
+Every item below calls `kes::verify_validator` (or a copy of its static-key
+branch) from an older commit that has no `static_message`. Each must be
+rebuilt against this release, and deployed where it is deployed, before E\*:
+
+| Verifier | Built from | State |
+| --- | --- | --- |
+| L2 follower, settler, attestor and replica (`bloch-l2-evm`) | native L1 crates at 906336fd | deployed on the L2 hosts |
+| Bridge signers' pinned L1 follower | 78d4921c | deployed with the signers |
+| `bloch-light-client` SP1 guests (step and release programs) | branches on 78d4921c | not deployed |
+| `tools/bloch-indexer` (this repository) | deployed builds from older commits | rebuild from this tree |
+| `bloch-finality-verify` (`crates/bloch-finality-cert`, this repository) | distributed builds from older commits | rebuild from this tree |
+
+The explorer, the wallet, the DEX and the SDK do not verify duty signatures:
+they trust an RPC node, so they follow whatever the node they query follows
+and need no change of their own. The commits in the second column were
+collected from those repositories on 2026-11-26 and were not re-derived by
+the commit that carries this file; confirm each at the cut and record the
+rebuilt commits in §7.
 
 ## 4. What was verified, and what was not
 
-Verified, on `aarch64`, debug builds, 2026-11-25:
+Verified, on `aarch64`, debug builds, 2026-11-25, **with the gates at 10010**
+(the evidence is about the rules; the epoch only moves their boundary, and the
+suites must be re-run at 10400 on this commit, which is recorded outside this
+file, in the release record):
 
 - The full `bloch-pos-committee`, `bloch-pos-node` and `bloch-finality-cert`
   suites pass with the three gates at 10010.
-- `flag-day-e10010-rehearsal` (a qualification feature, never shipped) puts the
+- `flag-day-e10400-rehearsal` (then `flag-day-e10010-rehearsal`; a
+  qualification feature, never shipped) puts the
   three gates at epoch 2.
   `the_attester_and_the_judge_agree_on_both_sides_of_the_flag_day` grows one
   chain through epoch 6 in that build. The head advances in every epoch, so
@@ -149,19 +223,22 @@ NOT verified, and required by the sibling runbook before the tag:
 2. **The predicate on every node** (§3 items 1 to 6 there): identical input,
    identical binary in the process, replay finished everywhere, identical
    `state_root` at one sampled height, no boundary vote drops, a 90-epoch soak.
-3. **The registered KES share of stake**, read from mainnet.
-4. **No external verifier was examined.** Which of them re-implement the
-   static-key rule is not known from this repository.
-5. **x86_64.** Nothing here was run on it.
+3. **Re-read the registered KES share at the cut** (§3.1 has the 2026-11-26
+   reading; it is a precondition input, not a check that can pass).
+4. **External verifiers rebuilt** (§3.2). The inventory exists; none of them
+   has been rebuilt against this release.
+5. **x86_64.** The 2026-11-25 runs were on aarch64; every fleet host is
+   x86_64 (verified 2026-11-26).
 
 ## 5. Order of operations
 
 1. Review and merge the inert branch. It is safe on its own.
 2. Run the devnet rehearsal with control (§4 item 1) on the armed branch.
 3. Build the armed release. Distribute it. Bring it up on the fleet.
-4. Check the predicate (§4 item 2) no later than E\* - 180 (2026-12-01
-   02:51 UTC). Its 90-epoch soak has to end by then, so the fleet must be on
-   the armed binary by E\* - 270 (2026-11-30 02:51 UTC).
+4. Check the predicate (§4 item 2) no later than E\* - 180 (epoch 10220,
+   2026-12-05 10:51 UTC). Its 90-epoch soak has to end by then, so the fleet
+   must be on the armed binary by E\* - 270 (epoch 10130, 2026-12-04
+   10:51 UTC). The cut of step 3 is bounded earlier still by §1.1: epoch 9560.
 5. Only then publish the public tag, with §7 filled in. The lead the formula
    of §1.1 constrains is the earlier moment the armed build was cut, not this
    one.
@@ -177,30 +254,35 @@ of stake; otherwise postpone.
 
 Postponing is one commit, not one line. The epoch is written in:
 
-- `params.rs`: `FLAG_DAY_E10010` and the literal in each of the three gate
+- `params.rs`: `FLAG_DAY_E10400` and the literal in each of the three gate
   declarations (the compile-time assertions fail if they disagree);
 - the tripwires `the_replay_compatibility_gates_are_inert_until_armed`,
   `staking_tx_metering_gate_is_inert`,
   `static_key_network_binding_gate_is_inert` (`kes.rs`), and the neighbouring
-  boundary tests in `transition.rs` that use 10_007 to 10_011;
+  boundary tests in `transition.rs` that use 10_397 to 10_401;
 - `hard_forks::tests::a_gate_armed_into_anchored_history_is_refused`;
 - the node tests `a_replay_failure_names_a_gate_armed_at_or_below_the_failing_epoch`
   and `the_block_admission_authority_is_the_static_key_hash_while_unarmed`;
 - `scripts/lifecycle_devnet_soak_lib.py` (the pinned value) and
   `tools/participation/participation.py` (`ANCESTRY_SEED_ACTIVATION_EPOCH`);
+- the name: `FLAG_DAY_E10400`, `FLAG_DAY_E10400_REHEARSAL`, the feature
+  `flag-day-e10400-rehearsal` (both `Cargo.toml` files, `build.rs`, the
+  rehearsal version string) and the path of this file;
 - prose in `schedule.rs`, `params.rs`, `docs/VALIDATOR-OPENING.md` and this
   file.
 
-`grep -rn "10_010\|10010\|10_009\|10_008"` finds them. Roll that binary
-before E\*. A postponed epoch must again be
-strictly in the future and after the rollout.
+`git grep -n -i "e10400\|10400\|10_400\|10_399\|10399\|10_398\|10398"` finds
+them (ignore hexadecimal test vectors). The postponement from 10010 to 10400
+(§1.2) was done this way, in one commit. Roll that binary before E\*. A
+postponed epoch must again be strictly in the future and after the rollout,
+and the cut deadline of §1.1 must be recomputed from it.
 
 Once one block exists at or past E\*, the fold that produced it is consensus
 history. Raising the constant afterwards is itself a consensus change with its
 own rollout, and it orphans every block past E\*. Problems after E\* are fixed
 forward.
 
-The release anchor must not be re-baked at or past epoch 10010 while these
+The release anchor must not be re-baked at or past epoch 10400 while these
 gates are still listed in `GATES_UNARMED_IN_CANONICAL_HISTORY`
 (`check_gates_above_anchored_history` refuses it). Remove them from that list
 in the commit that re-bakes the anchor above them.
@@ -209,8 +291,9 @@ in the commit that re-bakes the anchor above them.
 
 | field | value |
 | --- | --- |
-| `FLAG_DAY_E10010` | 10010 |
-| `utc(E*)` | 2026-12-03 02:51:19 UTC |
+| `FLAG_DAY_E10400` | 10400 |
+| `utc(E*)` | 2026-12-07 10:51:19 UTC |
+| cut deadline from §1.1, and the R it used | epoch 9560, R = 150 (measured 2026-11-24/26) |
 | epoch at which the armed build was cut for rollout | |
 | `E* - that epoch` (at least `2 x (R + S + D)`, §1.1) | |
 | wall epoch at the instant of the public `git tag` | |

@@ -2687,7 +2687,7 @@ impl CommittedState {
     ///
     /// `back = 1 + `[`crate::committees::MIN_SEED_LOOKAHEAD_EPOCHS`] **only at
     /// and above [`crate::params::ANCESTRY_SEED_ACTIVATION_EPOCH`]**, which is
-    /// armed at 10010 (docs/FLAG-DAY-E10010.md). Below it — every epoch the
+    /// armed at 10400 (docs/FLAG-DAY-E10400.md). Below it — every epoch the
     /// chain had reached when it was armed — this function computes
     /// `back = 1`, the original pre-F6 rule, exactly as the `GATED.` note in
     /// the body says. Until 2026-09-02 this doc said the
@@ -8152,7 +8152,7 @@ mod tests {
         }
     }
 
-    /// Armed at 10010 (the 2026-12-03 flag day, docs/FLAG-DAY-E10010.md):
+    /// Armed at 10400 (the 2026-12-07 flag day, docs/FLAG-DAY-E10400.md):
     /// the last epoch below it reads the close of `E − 1`, the first epoch at
     /// it reads the close of `E − 2`, and so does every later one. (Before
     /// arming this test pinned the closed gate at the synthetic boundary.)
@@ -8161,13 +8161,13 @@ mod tests {
         let (_transition, mut state, _chains) = setup(4);
         let legacy_mix = [0xA1; 32];
         let gated_mix = [0xB2; 32];
-        state.boundary_mixes.insert(10_008, legacy_mix);
-        state.boundary_mixes.insert(10_007, [0xC3; 32]);
-        assert_eq!(state.seed_for_epoch(10_009), legacy_mix, "below the gate: the close of E - 1");
+        state.boundary_mixes.insert(10_398, legacy_mix);
+        state.boundary_mixes.insert(10_397, [0xC3; 32]);
+        assert_eq!(state.seed_for_epoch(10_399), legacy_mix, "below the gate: the close of E - 1");
 
-        state.boundary_mixes.insert(10_009, [0xD4; 32]);
-        assert_eq!(state.seed_for_epoch(10_010), legacy_mix, "at the gate: the close of E - 2 = 10008");
-        assert_eq!(state.seed_for_epoch(10_011), [0xD4; 32], "past the gate: the close of E - 2 = 10009");
+        state.boundary_mixes.insert(10_399, [0xD4; 32]);
+        assert_eq!(state.seed_for_epoch(10_400), legacy_mix, "at the gate: the close of E - 2 = 10398");
+        assert_eq!(state.seed_for_epoch(10_401), [0xD4; 32], "past the gate: the close of E - 2 = 10399");
 
         state.boundary_mixes.insert(u64::MAX - 1, [0xE5; 32]);
         state.boundary_mixes.insert(u64::MAX - 2, gated_mix);
@@ -9166,8 +9166,8 @@ mod tests {
         for (name, active) in verdicts {
             assert!(!active, "the {name} gate must treat MAX as an unarmed sentinel");
         }
-        // Staking metering left this list when it was armed at 10010
-        // (docs/FLAG-DAY-E10010.md); `staking_tx_metering_gate_is_inert`
+        // Staking metering left this list when it was armed at 10400
+        // (docs/FLAG-DAY-E10400.md); `staking_tx_metering_gate_is_inert`
         // pins its epoch.
         assert!(CommittedState::staking_tx_metering_active(epoch));
     }
@@ -9923,14 +9923,14 @@ mod tests {
     /// on a shape that used to be free. Whoever arms it deletes this test
     /// first, and reads the constant's docs while doing so.
     ///
-    /// ARMED at 10010 (owner decision 2026-11-25, the 2026-12-03 flag day,
-    /// docs/FLAG-DAY-E10010.md). The name is kept as the tripwire's handle;
+    /// ARMED at 10400 (owner decision 2026-11-25, postponed 2026-11-26; the
+    /// 2026-12-07 flag day, docs/FLAG-DAY-E10400.md). The name is kept as the tripwire's handle;
     /// changing the epoch is a flag day and updates this in the same commit.
     #[test]
     fn staking_tx_metering_gate_is_inert() {
         assert_eq!(
             crate::params::STAKING_TX_METERING_ACTIVATION_EPOCH,
-            10_010,
+            10_400,
             "re-arming staking-tx metering is a flag day; read the constant's docs",
         );
     }
@@ -9938,8 +9938,8 @@ mod tests {
     /// Same shape as every other gate's function-of-the-epoch-alone test.
     #[test]
     fn the_staking_tx_metering_gate_is_a_function_of_the_block_epoch_alone() {
-        for e in [0u64, 1, 1_766, 10_009, 10_010, 100_000, u64::MAX - 1, u64::MAX] {
-            assert_eq!(CommittedState::staking_tx_metering_active(e), e >= 10_010, "epoch {e}");
+        for e in [0u64, 1, 1_766, 10_399, 10_400, 100_000, u64::MAX - 1, u64::MAX] {
+            assert_eq!(CommittedState::staking_tx_metering_active(e), e >= 10_400, "epoch {e}");
         }
     }
 
@@ -9953,7 +9953,7 @@ mod tests {
     #[test]
     fn lifecycle_gate_also_activates_staking_capacity_metering() {
         let gate = crate::params::WITHDRAWAL_ACTIVATION_EPOCH;
-        // The standalone metering gate is armed later (10010), so the
+        // The standalone metering gate is armed later (10400), so the
         // lifecycle boundary below is still the one that starts the charge.
         assert!(crate::params::STAKING_TX_METERING_ACTIVATION_EPOCH > gate);
 
@@ -16653,15 +16653,16 @@ mod tests {
         // after the epoch-2700 deadline was missed, the replacement tripwire
         // below pinned it to epoch 2880.
         //
-        // ANCESTRY_SEED_ACTIVATION_EPOCH is armed at 10010 by owner decision
-        // of 2026-11-25: strictly in the future at writing (mainnet epoch
-        // 9373), and the runbook is docs/FLAG-DAY-E10010.md.
+        // ANCESTRY_SEED_ACTIVATION_EPOCH is armed at 10400 by owner decision
+        // of 2026-11-25, postponed to 10400 on 2026-11-26: strictly in the
+        // future at writing (mainnet epoch 9384), and the runbook is
+        // docs/FLAG-DAY-E10400.md.
         for (name, value) in [
             ("ANCESTRY_SEED_ACTIVATION_EPOCH", crate::params::ANCESTRY_SEED_ACTIVATION_EPOCH),
         ] {
             assert_eq!(
                 value,
-                10_010,
+                10_400,
                 "{name} has been armed. That is a deliberate act and it needs three things \
                  before this assertion may be updated: (1) the epoch must be STRICTLY IN THE \
                  FUTURE at tag time — an epoch already past arms silently and applies the rule \

@@ -27,8 +27,8 @@ Consensus rules mirrored here (bloch-pos-committee, release in force):
 * committee partition: ``committees::epoch_committees`` (SHAKE256 Fisher-Yates
   over the sorted active index set, role 0x03), seeded by the boundary mix at
   the close of epoch E-1 below the ancestry-seed gate and of epoch E-2 from
-  it (``seed_for_epoch``; ``ANCESTRY_SEED_ACTIVATION_EPOCH`` is 10010,
-  docs/FLAG-DAY-E10010.md);
+  it (``seed_for_epoch``; ``ANCESTRY_SEED_ACTIVATION_EPOCH`` is 10400,
+  docs/FLAG-DAY-E10400.md);
 * proposer: ``schedule::proposer`` is a stake-weighted draw ``v mod total``
   over the leak-adjusted roster of that epoch. Any change in total stake
   reshuffles every draw, and per-epoch historical stakes are not queryable,
@@ -352,7 +352,7 @@ def boundary_mixes(blocks_by_slot: Dict[int, Block], epochs: Iterable[int]) -> D
 
 
 # The seed look-ahead gate (bloch-pos-committee `ANCESTRY_SEED_ACTIVATION_EPOCH`).
-ANCESTRY_SEED_ACTIVATION_EPOCH = 10_010
+ANCESTRY_SEED_ACTIVATION_EPOCH = 10_400
 
 
 def seed_boundary(epoch: int) -> int:

@@ -578,6 +578,17 @@ pub fn leaf_message(
 /// equivocation evidence. `None` (refuse) when the rule is active and no
 /// network domain is known, the same fail-closed rule as [`leaf_message`].
 /// The node signer and every verifier go through this one function.
+///
+/// What "another network" covers, stated narrowly: the domain is the one the
+/// caller's [`KeyLookup::kes_network_domain`](crate::attestation::KeyLookup)
+/// reports. Committed state reports the genesis manifest's domain, and for a
+/// state built without one it reports the all-zero domain rather than `None`,
+/// so the refusal above is reached only through lookups that report `None`.
+/// Two networks are therefore separated only when their domains differ: two
+/// chains that both lack a manifest domain share the zero domain, and a clone
+/// started from the same genesis manifest shares this network's domain, so a
+/// static-key signature replays between them exactly as before the gate.
+/// Mainnet's domain is derived from its genesis manifest.
 pub fn static_message(
     network_domain: Option<[u8; 32]>,
     validator: u32,
@@ -1400,15 +1411,15 @@ mod static_network_binding_tests {
         h(&[STATIC_KEY, message]).to_vec()
     }
 
-    /// TRIPWIRE. Armed at 10010 (owner decision 2026-11-25, the 2026-12-03
-    /// flag day, docs/FLAG-DAY-E10010.md). The name is kept as the tripwire's
+    /// TRIPWIRE. Armed at 10400 (owner decision 2026-11-25, postponed
+    /// 2026-11-26; the 2026-12-07 flag day, docs/FLAG-DAY-E10400.md). The name is kept as the tripwire's
     /// handle; what it pins is the armed epoch and the rule on both sides of
     /// it. Changing the epoch is a flag day: update this in the same commit.
     #[test]
     fn static_key_network_binding_gate_is_inert() {
-        assert_eq!(crate::params::STATIC_KEY_NETWORK_BINDING_ACTIVATION_EPOCH, 10_010);
-        for epoch in [0, 1, 8_620, 10_009, 10_010, 1_000_000, u64::MAX - 1, u64::MAX] {
-            let armed = epoch >= 10_010;
+        assert_eq!(crate::params::STATIC_KEY_NETWORK_BINDING_ACTIVATION_EPOCH, 10_400);
+        for epoch in [0, 1, 8_620, 10_399, 10_400, 1_000_000, u64::MAX - 1, u64::MAX] {
+            let armed = epoch >= 10_400;
             assert_eq!(crate::params::static_key_network_binding_active(epoch), armed, "{epoch}");
             if armed {
                 // Bound to the network, and refused when none is named.

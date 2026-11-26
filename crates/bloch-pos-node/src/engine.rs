@@ -528,7 +528,7 @@ fn replay_failure_message(epoch: u64) -> String {
 }
 
 /// [`replay_failure_message`] over an explicit gate list, so the message can
-/// be tested with a gate armed in the past (the shipped list arms none).
+/// be tested with any gate list, including one armed in the past.
 fn replay_failure_message_for(unarmed: &[bloch_pos_committee::hard_forks::UnarmedGate], epoch: u64) -> String {
     let mut msg =
         String::from("durable block log failed consensus replay; refusing to serve a partial head");
@@ -536,7 +536,14 @@ fn replay_failure_message_for(unarmed: &[bloch_pos_committee::hard_forks::Unarme
     if !gates.is_empty() {
         let list: Vec<String> = gates.iter().map(|(name, at)| format!("{name} = {at}")).collect();
         msg.push_str(&format!(
-            ". The failing block is in epoch {epoch}, and this build arms {} at or below it: a rule that was              not in force when the block was produced. If the log is intact, this build's gate is armed in the              past and must be re-released with a future epoch",
+            ". The failing block is in epoch {epoch}, and this build arms {} at or below it. \
+             Two causes give this, with different remedies. (1) This build was cut after the \
+             gate epoch had already passed on the canonical chain, so the block was produced \
+             under the old rule and the log is intact: the gate is armed in the past and this \
+             build must be re-released with a future epoch. (2) The flag day passed as \
+             scheduled and this log holds blocks at or past the gate epoch that a node without \
+             the rule produced or accepted: keep this build, set the log aside from the failing \
+             block on, and resync from peers that run it; re-releasing does not help",
             list.join(", ")
         ));
     }
@@ -18884,7 +18891,7 @@ mod duty_view_anchor {
     /// binary (`98d8fb06`) and the `assert_eq!` on the seeds fails.
     #[test]
     fn the_attester_and_the_judge_draw_the_same_committee_below_the_flag_day() {
-        // The gate is armed at 10010 (docs/FLAG-DAY-E10010.md). This fixture
+        // The gate is armed at 10400 (docs/FLAG-DAY-E10400.md). This fixture
         // reaches epoch 3, so in a shipped build it is still the PRE-flag-day
         // regime it describes; the regime above the gate is pinned by
         // `the_attester_and_the_judge_agree_on_both_sides_of_the_flag_day`,
@@ -18940,8 +18947,8 @@ mod duty_view_anchor {
     /// seed a validator attests under compared at every epoch with the seed
     /// its peers judge it against.
     ///
-    /// In a shipped build every epoch it reaches is below the gate (10010).
-    /// In the `flag-day-e10010-rehearsal` build the three gates of that flag
+    /// In a shipped build every epoch it reaches is below the gate (10400).
+    /// In the `flag-day-e10400-rehearsal` build the three gates of that flag
     /// day are at epoch 2, so the chain crosses them: the proposer draw moves
     /// to the look-ahead seed, the static key starts signing the
     /// network-bound message, and the transaction-count bound is in force.
@@ -18982,7 +18989,7 @@ mod duty_view_anchor {
                 );
             }
         }
-        if cfg!(feature = "flag-day-e10010-rehearsal") {
+        if cfg!(feature = "flag-day-e10400-rehearsal") {
             assert!(gate <= last_epoch, "the rehearsal build must cross the gate (at {gate})");
         } else {
             assert!(gate > last_epoch, "a shipped build reaches the gate only at {gate}");
@@ -21216,21 +21223,25 @@ mod ingest_admission_tests {
             assert!(msg.contains("params::B_EPOCH = 7360") && msg.contains(&format!("epoch {epoch}")), "{msg}");
             assert!(!msg.contains("A_EPOCH") && !msg.contains("C_EPOCH"), "{msg}");
             assert!(msg.contains("re-released with a future epoch"), "{msg}");
+            // Past a flag day that happened as scheduled the remedy is the
+            // log, not the release: the message names both.
+            assert!(msg.contains("set the log aside from the failing block on"), "{msg}");
+            assert!(!msg.contains("  "), "no runs of spaces in the operator text: {msg}");
         }
         // As shipped: the two gates armed 2026-11-13 at 8620 left the list
         // when the release anchor was re-baked at epoch 8742, and three are
-        // armed at 10010 (docs/FLAG-DAY-E10010.md). Below 10010 the message
+        // armed at 10400 (docs/FLAG-DAY-E10400.md). Below 10400 the message
         // is the plain one; from it on the three are named.
-        for epoch in [8_619, 8_620, 8_742, 10_009] {
+        for epoch in [8_619, 8_620, 8_742, 10_399] {
             assert_eq!(replay_failure_message(epoch), plain, "{epoch}");
         }
-        for epoch in [10_010, M - 1] {
+        for epoch in [10_400, M - 1] {
             let msg = replay_failure_message(epoch);
             assert!(msg.starts_with(plain), "{msg}");
             for gate in [
-                "params::ANCESTRY_SEED_ACTIVATION_EPOCH = 10010",
-                "params::STAKING_TX_METERING_ACTIVATION_EPOCH = 10010",
-                "params::STATIC_KEY_NETWORK_BINDING_ACTIVATION_EPOCH = 10010",
+                "params::ANCESTRY_SEED_ACTIVATION_EPOCH = 10400",
+                "params::STAKING_TX_METERING_ACTIVATION_EPOCH = 10400",
+                "params::STATIC_KEY_NETWORK_BINDING_ACTIVATION_EPOCH = 10400",
             ] {
                 assert!(msg.contains(gate), "{epoch}: {msg}");
             }
