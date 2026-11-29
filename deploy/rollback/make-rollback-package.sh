@@ -160,13 +160,18 @@ chmod 0755 "$SNAPSHOT"
 # If the private snapshot runs on this host, refuse a stamp that contradicts
 # the first version line. Require the complete validated token, bounded by
 # ASCII spaces, so a truncated identity, a larger token or a later decoy line
-# cannot satisfy the check. Compute the byte identity only after execution
+# cannot satisfy the check. The one exception is the release-anchor build
+# identity: `build.rs` appends `+ws-release-anchor` directly after the closing
+# parenthesis of the commit, so an anchored release prints
+# `<version> (<commit>)+ws-release-anchor (Genesis-4, ...)`. That exact
+# suffix, and no other, may stand in for the trailing space; any other
+# feature suffix (a development or rehearsal build) is still refused. Compute the byte identity only after execution
 # because even an executable that rewrites itself during --version must leave
 # one consistently named byte set.
 if V="$("$SNAPSHOT" --version 2>/dev/null)"; then
   VERSION_FIRST_LINE="${V%%$'\n'*}"
   case " $VERSION_FIRST_LINE " in
-    *" $STAMP "*) : ;;
+    *" $STAMP "*|*" $STAMP+ws-release-anchor "*) : ;;
     *) echo "STAMP MISMATCH: --version says '$V', you said '$STAMP'." >&2; exit 1 ;;
   esac
 fi
@@ -306,8 +311,10 @@ verify_binary_identity() { # $1 = authenticated packaged/installed binary
     return 1
   }
   version_first_line="${version_output%%$'\n'*}"
+  # Same token rule as the assembler: the stamp bounded by spaces, or followed
+  # by exactly `+ws-release-anchor` (the anchored release identity).
   case " $version_first_line " in
-    *" $PACKAGE_STAMP "*) : ;;
+    *" $PACKAGE_STAMP "*|*" $PACKAGE_STAMP+ws-release-anchor "*) : ;;
     *)
       echo "FAIL: rollback binary first version line does not report the packaged stamp." >&2
       echo "  version: $version_first_line" >&2

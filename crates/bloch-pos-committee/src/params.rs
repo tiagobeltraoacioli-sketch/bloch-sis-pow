@@ -1257,6 +1257,26 @@ pub mod rehearsal {
     }
 }
 
+/// The flag day of 2026-12-07 (armed by owner decision of 2026-11-25 and
+/// postponed to this epoch by owner decision of 2026-11-26, written at
+/// mainnet epoch 9384: the epoch first armed failed the rollout-margin rule
+/// of docs/FLAG-DAY-E10400.md section 1.1 once the rollout was measured). Epoch
+/// 10400 starts at unix 1786656679 + 960 x 10400 = 1796640679, 2026-12-07
+/// 10:51:19 UTC. Three gates share it: [`ANCESTRY_SEED_ACTIVATION_EPOCH`],
+/// [`STAKING_TX_METERING_ACTIVATION_EPOCH`] and
+/// [`STATIC_KEY_NETWORK_BINDING_ACTIVATION_EPOCH`]. Runbook and tag-time
+/// checklist: docs/FLAG-DAY-E10400.md.
+///
+/// The three gates carry the literal themselves, one declaration each, so the
+/// tools that read `params.rs` (`scripts/hf-release/hf-gates.py`, the indexer's
+/// gate list, `scripts/lifecycle_devnet_soak_lib.py`) see a value; a
+/// compile-time assertion beside each keeps it equal to this one. This name
+/// does not end in `_EPOCH` on purpose: it is not a fourth gate.
+pub const FLAG_DAY_E10400: u64 = 10_400;
+/// Where the `flag-day-e10400-rehearsal` qualification build puts the same
+/// three gates: the third epoch of a chain started at genesis.
+pub const FLAG_DAY_E10400_REHEARSAL: u64 = 2;
+
 /// Flag day for the **seed look-ahead** (`CommittedState::seed_for_epoch`).
 ///
 /// Below this epoch the seed for `E` is the mix at the close of `E − 1` — the
@@ -1288,13 +1308,25 @@ pub mod rehearsal {
 /// common ground. Without this gate the new binary stops near the start of the
 /// chain.
 ///
-/// `u64::MAX` means INERT. Fill at tag time, and it must be **strictly in the
+/// A `u64::MAX` here WOULD mean inert. An armed value must be **strictly in the
 /// future** and **after the rollout completes** — arming an epoch already in the
 /// past is the failure mode that let 1,600,000 BLCH escape a write-off that
 /// never fired, and it fails SILENTLY. The gate reads the epoch derived from the
 /// BLOCK, never a local clock: reading node-local mutable state is what caused
 /// the 2026-08-08 `expected_bits` consensus split.
-pub const ANCESTRY_SEED_ACTIVATION_EPOCH: u64 = u64::MAX;
+///
+/// ARMED at 10400 ([`FLAG_DAY_E10400`], owner decision 2026-11-25, postponed
+/// 2026-11-26, docs/FLAG-DAY-E10400.md).
+/// `the_replay_compatibility_gates_are_inert_until_armed` pins the value.
+#[cfg(not(feature = "flag-day-e10400-rehearsal"))]
+pub const ANCESTRY_SEED_ACTIVATION_EPOCH: u64 = 10_400;
+/// QUALIFICATION BUILD (`flag-day-e10400-rehearsal`): armed at epoch 2.
+#[cfg(feature = "flag-day-e10400-rehearsal")]
+pub const ANCESTRY_SEED_ACTIVATION_EPOCH: u64 = FLAG_DAY_E10400_REHEARSAL;
+const _: () = assert!(
+    ANCESTRY_SEED_ACTIVATION_EPOCH == FLAG_DAY_E10400 || cfg!(feature = "flag-day-e10400-rehearsal"),
+    "ANCESTRY_SEED_ACTIVATION_EPOCH must equal FLAG_DAY_E10400 in a shipped build"
+);
 
 /// Flag day for **inactivity-leak recovery and the quorum-denominator floor**
 /// ([`INACTIVITY_LEAK_RECOVERY_QUOTIENT`], [`MIN_QUORUM_DENOMINATOR_NUM`]).
@@ -2093,9 +2125,19 @@ pub const FORKCHOICE_EQUIVOCATION_HORIZON_SLOTS: u64 = SLOTS_PER_EPOCH;
 /// the old rules accepted may now hit `BlockGasLimitExceeded` or
 /// `BlockByteLimitExceeded` on staking bytes alone) on a body the old rules
 /// accept, so the whole fleet must run a binary carrying this rule before
-/// any epoch is named. Ships INERT at `u64::MAX`;
-/// `staking_tx_metering_gate_is_inert` pins the value.
-pub const STAKING_TX_METERING_ACTIVATION_EPOCH: u64 = u64::MAX;
+/// any epoch is named. ARMED at 10400 ([`FLAG_DAY_E10400`], owner
+/// decision 2026-11-25, postponed 2026-11-26, docs/FLAG-DAY-E10400.md; it shipped
+/// inert at `u64::MAX`); `staking_tx_metering_gate_is_inert` pins the armed
+/// value.
+#[cfg(not(feature = "flag-day-e10400-rehearsal"))]
+pub const STAKING_TX_METERING_ACTIVATION_EPOCH: u64 = 10_400;
+/// QUALIFICATION BUILD (`flag-day-e10400-rehearsal`): armed at epoch 2.
+#[cfg(feature = "flag-day-e10400-rehearsal")]
+pub const STAKING_TX_METERING_ACTIVATION_EPOCH: u64 = FLAG_DAY_E10400_REHEARSAL;
+const _: () = assert!(
+    STAKING_TX_METERING_ACTIVATION_EPOCH == FLAG_DAY_E10400 || cfg!(feature = "flag-day-e10400-rehearsal"),
+    "STAKING_TX_METERING_ACTIVATION_EPOCH must equal FLAG_DAY_E10400 in a shipped build"
+);
 
 /// HF3 flag day for the optional signature suite 0x0003
 /// (SLH-DSA-SHAKE-128s ‖ Falcon-1024; suite 0x0001 stays the default). In
@@ -2406,6 +2448,15 @@ pub fn sig_canonical_active(epoch: u64) -> bool {
 /// evidence: the validator is slashed on this network for what it signed on
 /// another.
 ///
+/// What the gate closes is narrower than "every other network": it separates
+/// networks whose DOMAINS differ. The node derives the domain as the SHA3-256
+/// of the encoded genesis manifest (`bloch-pos-node` `genesis.rs`), so a
+/// testnet or fork with its own manifest is separated, but a clone started
+/// from this very manifest carries this network's domain, and a state
+/// built without a manifest domain signs under the all-zero domain
+/// (committed state reports zero, not "unknown", so it is not refused) and
+/// shares it with every other such state. See `kes::static_message`.
+///
 /// # What the gate switches at one epoch
 ///
 /// - **below**: the static key signs and verifies the bare consensus root,
@@ -2426,9 +2477,18 @@ pub fn sig_canonical_active(epoch: u64) -> bool {
 /// epoch onward, so the whole fleet must run a binary that carries this rule
 /// first. Any verifier outside this repository that checks static-key duty
 /// signatures (light-client guests, bridges) must carry it too. Wallets and
-/// exchanges are not affected. Ships INERT at `u64::MAX`;
-/// `static_key_network_binding_gate_is_inert` pins the value.
-pub const STATIC_KEY_NETWORK_BINDING_ACTIVATION_EPOCH: u64 = u64::MAX;
+/// exchanges are not affected. ARMED at 10400 ([`FLAG_DAY_E10400`],
+/// owner decision 2026-11-25, postponed 2026-11-26, docs/FLAG-DAY-E10400.md);
+/// `static_key_network_binding_gate_is_inert` pins the armed value.
+#[cfg(not(feature = "flag-day-e10400-rehearsal"))]
+pub const STATIC_KEY_NETWORK_BINDING_ACTIVATION_EPOCH: u64 = 10_400;
+/// QUALIFICATION BUILD (`flag-day-e10400-rehearsal`): armed at epoch 2.
+#[cfg(feature = "flag-day-e10400-rehearsal")]
+pub const STATIC_KEY_NETWORK_BINDING_ACTIVATION_EPOCH: u64 = FLAG_DAY_E10400_REHEARSAL;
+const _: () = assert!(
+    STATIC_KEY_NETWORK_BINDING_ACTIVATION_EPOCH == FLAG_DAY_E10400 || cfg!(feature = "flag-day-e10400-rehearsal"),
+    "STATIC_KEY_NETWORK_BINDING_ACTIVATION_EPOCH must equal FLAG_DAY_E10400 in a shipped build"
+);
 
 #[cfg(test)]
 thread_local! {

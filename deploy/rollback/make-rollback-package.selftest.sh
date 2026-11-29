@@ -132,6 +132,26 @@ case "${ROLLBACK_SELFTEST_VERSION_MODE:-canonical}" in
   embedded)
     printf 'bloch-pos-node x%sy built-by-selftest\n' "$stamp"
     ;;
+  anchored)
+    # The release-anchor identity build.rs prints: the suffix follows the
+    # closing parenthesis of the commit with no space.
+    printf 'bloch-pos-node %s+ws-release-anchor (Genesis-4, block version 0x00000004)\n' "$stamp"
+    ;;
+  anchored-end)
+    printf 'bloch-pos-node %s+ws-release-anchor\n' "$stamp"
+    ;;
+  anchored-lookalike)
+    printf 'bloch-pos-node %s+ws-release-anchorx (Genesis-4)\n' "$stamp"
+    ;;
+  anchored-then-more)
+    printf 'bloch-pos-node %s+ws-release-anchor+flag-day-e10400-rehearsal (Genesis-4)\n' "$stamp"
+    ;;
+  other-suffix)
+    printf 'bloch-pos-node %s+flag-day-e10400-rehearsal (Genesis-4)\n' "$stamp"
+    ;;
+  auto-checkpoint)
+    printf 'bloch-pos-node %s+ws-auto-checkpoint (Genesis-4)\n' "$stamp"
+    ;;
   self-mutating)
     printf 'bloch-pos-node %s before-mutation\n' "$stamp"
     printf '%s\n' '#!/usr/bin/env bash' \
@@ -187,6 +207,25 @@ BINSTUB
 chmod 0755 "$W/embedded-version-bloch-pos"
 expect_stamp_failure embedded-token "$W/embedded-version-bloch-pos" \
   "$EMBEDDED_STAMP" 'STAMP MISMATCH'
+
+# The release-anchor identity: `(<commit>)+ws-release-anchor` is accepted,
+# every other suffix glued to the stamp is refused (2026-11-26: every anchored
+# release was refused with STAMP MISMATCH before this rule).
+for mode in anchored-lookalike anchored-then-more other-suffix auto-checkpoint; do
+  ROLLBACK_SELFTEST_VERSION_MODE="$mode" \
+    expect_stamp_failure "suffix-$mode" "$W/bloch-pos" "$STAMP" 'STAMP MISMATCH'
+done
+for mode in anchored anchored-end; do
+  if ROLLBACK_SELFTEST_VERSION_MODE="$mode" \
+      BLOCH_ROLLBACK_SECKEY="$W/rel.key" BLOCH_ROLLBACK_PUBKEY="$W/rel.pub" \
+      "$ASSEMBLER" "$W/bloch-pos" "$STAMP" "$W/dist-$mode" > "$W/assemble-$mode.log" 2>&1 \
+      && [ -f "$W/dist-$mode/bloch-pos-rollback-abcdef123456.tar.gz" ]; then
+    ok "assembler accepts the release-anchor identity ($mode)"
+  else
+    bad "assembler refused the release-anchor identity ($mode)"
+    sed 's/^/       /' "$W/assemble-$mode.log"
+  fi
+done
 
 expect_sha_failure() { # $1 = mode, $2 = expected diagnostic
   mode="$1"
@@ -378,6 +417,17 @@ expect_fail version-later-decoy \
 expect_fail version-embedded \
   "a packaged stamp embedded inside a larger version token is refused" \
   "first version line does not report the packaged stamp"
+for mode in anchored anchored-end anchored-lookalike anchored-then-more other-suffix auto-checkpoint; do
+  rm -rf "$W/case-version-$mode"
+  cp -R "$PKG" "$W/case-version-$mode"
+  verify "version-$mode" "$W/case-version-$mode" "$W/rel.pub" "$mode"
+done
+expect_ok version-anchored "the packaged stamp followed by +ws-release-anchor verifies"
+expect_ok version-anchored-end "the anchored identity at the end of the line verifies"
+for mode in anchored-lookalike anchored-then-more other-suffix auto-checkpoint; do
+  expect_fail "version-$mode" "a packaged stamp glued to another suffix ($mode) is refused" \
+    "first version line does not report the packaged stamp"
+done
 expect_fail version-self-mutating \
   "a packaged binary that changes while reporting its version is refused" \
   "rollback binary changed while reporting its version"
