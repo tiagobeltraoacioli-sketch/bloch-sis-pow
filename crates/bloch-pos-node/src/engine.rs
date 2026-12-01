@@ -1682,9 +1682,9 @@ const ORPHANS_PER_SOURCE: usize = 32;
 /// authority share one place, so two places serve the two authorities a
 /// node realistically reads for one block (its head standing in for the
 /// parent's post-state, and that post-state itself). Two unauthenticated,
-/// one per source: the envelope a lagging head cannot judge yet, and one
-/// more. Both are fairness bounds inside the pool's own caps, which are
-/// unchanged.
+/// one per source and first come, first held: the envelope a lagging head
+/// cannot judge yet, and one more. Both are fairness bounds inside the
+/// pool's own caps, which are unchanged.
 const ORPHAN_AUTHENTICATED_PER_ID: usize = 2;
 const ORPHAN_UNAUTHENTICATED_PER_ID: usize = 2;
 /// A gossip source may retain one complete maximum gossip frame. This is at
@@ -6513,7 +6513,7 @@ impl Engine {
     }
 
     /// Whether the pool may take one more envelope with block id `id`
-    /// beside the ones it holds for it, making room where the rules say so.
+    /// beside the ones it holds for it. Nothing is removed to make room.
     ///
     /// The pool used to hold ONE envelope per id, the first to arrive. An
     /// id is the hash of the header alone, so that let any envelope with a
@@ -6533,19 +6533,21 @@ impl Engine {
     ///   interchangeable (the transition's step 7 accepts both or
     ///   neither): only the first is held, so the holder of one key takes
     ///   one place however many signatures it makes;
-    /// - unauthenticated, one per source: a source's later envelope takes
-    ///   the place of its own earlier one (never one that is already
-    ///   queued for the door), so filling the id takes as many sources as
-    ///   there are places;
-    /// - nothing held is ever displaced by another source's envelope with
-    ///   the same id. First come, first held.
+    /// - unauthenticated, one per source: a source that holds one is not
+    ///   given a second place for the id, so filling the id takes as many
+    ///   sources as there are places;
+    /// - nothing held is ever displaced by another envelope with the same
+    ///   id, whoever sends it (a source cannot push out even its own:
+    ///   other sources' copies of what it holds were dropped as repeats,
+    ///   so its entry may be the only copy this node has). First come,
+    ///   first held, exactly as when the pool held one envelope per id.
     ///
     /// Every envelope still counts against the pool's own caps
     /// ([`ORPHAN_MAX`], the byte caps, the per-source shares), which are
     /// unchanged: this bounds how much of them one id can take, it adds
     /// nothing to what the pool may hold.
     fn room_beside_same_id(
-        &mut self,
+        &self,
         id: &[u8; 32],
         src: Source,
         authentication: Option<&AuthenticatedBlockAdmission>,
@@ -6570,20 +6572,12 @@ impl Engine {
                 !interchangeable && held(true) < ORPHAN_AUTHENTICATED_PER_ID
             }
             None => {
-                if src.bounded_by_wall_clock() {
-                    let own = |(seen, _, held_source, proof, _): &Parked| {
-                        seen == id && proof.is_none() && held_source.same_retention_share(src)
-                    };
-                    if self.deferred_orphans.iter().any(own) {
-                        return false;
-                    }
-                    if let Some(at) = self.orphans.iter().position(own) {
-                        self.orphans.remove(at);
-                        self.orphans_evicted = self.orphans_evicted.saturating_add(1);
-                        return true;
-                    }
-                }
-                held(false) < ORPHAN_UNAUTHENTICATED_PER_ID
+                let own = |(seen, _, held_source, proof, _): &Parked| {
+                    seen == id && proof.is_none() && held_source.same_retention_share(src)
+                };
+                let holds_one = src.bounded_by_wall_clock()
+                    && self.orphans.iter().chain(self.deferred_orphans.iter()).any(own);
+                !holds_one && held(false) < ORPHAN_UNAUTHENTICATED_PER_ID
             }
         }
     }

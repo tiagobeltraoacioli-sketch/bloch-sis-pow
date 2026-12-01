@@ -629,18 +629,19 @@ fn an_unsigned_envelope_does_not_displace_the_signed_one_and_repeats_take_no_pla
 }
 
 /// One id cannot take the pool. Envelopes nobody signed: one per source and
-/// [`ORPHAN_UNAUTHENTICATED_PER_ID`] in all. The signed one has a place of
-/// its own whatever came first, displaces nothing, and a second signature
-/// under the same authority shares that place.
+/// [`ORPHAN_UNAUTHENTICATED_PER_ID`] in all, first come, first held (no
+/// source can push out what is held, not even its own entry). The signed
+/// one has a place of its own whatever came first, displaces nothing, and
+/// a second signature under the same authority shares that place.
 #[test]
 fn the_envelopes_held_for_one_id_are_capped_and_the_signed_one_keeps_a_place() {
     let (mut engine, _dir, _clock, id, signed, unsigned) = orphan_twins();
-    // One source, many signatures: one place.
+    // One source, many signatures: one place, and it keeps its first.
     for tag in 1..=5u8 {
         assert_eq!(gossip(&mut engine, unsigned_variant(&unsigned, tag), 0xD1), Verdict::Ignore);
     }
     assert_eq!(parked_with_id(&engine, &id), 1, "one source holds one unsigned envelope per id");
-    assert!(parked(&engine, &id, &unsigned_variant(&unsigned, 5).proposer_sig), "its latest");
+    assert!(parked(&engine, &id, &unsigned_variant(&unsigned, 1).proposer_sig), "its first: nothing is displaced");
     // Many sources: up to the cap, never more, and first come, first held.
     for tag in 10..30u8 {
         assert_eq!(gossip(&mut engine, unsigned_variant(&unsigned, tag), tag), Verdict::Ignore);
@@ -650,7 +651,7 @@ fn the_envelopes_held_for_one_id_are_capped_and_the_signed_one_keeps_a_place() {
         ORPHAN_UNAUTHENTICATED_PER_ID,
         "different signatures are held side by side, up to the cap"
     );
-    assert!(parked(&engine, &id, &unsigned_variant(&unsigned, 5).proposer_sig), "nothing held is displaced");
+    assert!(parked(&engine, &id, &unsigned_variant(&unsigned, 1).proposer_sig), "nothing held is displaced");
     assert!(parked(&engine, &id, &unsigned_variant(&unsigned, 10).proposer_sig));
     assert!(!engine.needs_sync, "and none of them asks for anything");
 
@@ -659,7 +660,7 @@ fn the_envelopes_held_for_one_id_are_capped_and_the_signed_one_keeps_a_place() {
     assert!(parked(&engine, &id, &signed.proposer_sig), "the signed envelope has a place of its own");
     assert!(engine.needs_sync, "and asks for its gap");
     assert_eq!(parked_with_id(&engine, &id), ORPHAN_UNAUTHENTICATED_PER_ID + 1);
-    assert!(parked(&engine, &id, &unsigned_variant(&unsigned, 5).proposer_sig), "nothing held is displaced");
+    assert!(parked(&engine, &id, &unsigned_variant(&unsigned, 1).proposer_sig), "nothing held is displaced");
 
     // Another signature by the same proposer, under the same authority:
     // interchangeable with the one held, so it takes no further place.
@@ -676,6 +677,30 @@ fn the_envelopes_held_for_one_id_are_capped_and_the_signed_one_keeps_a_place() {
     assert_eq!(parked_with_id(&engine, &id), ORPHAN_UNAUTHENTICATED_PER_ID + 1);
     assert!(parked_with_id(&engine, &id) <= ORPHAN_UNAUTHENTICATED_PER_ID + ORPHAN_AUTHENTICATED_PER_ID);
     assert!(engine.orphans.len() <= ORPHAN_MAX);
+}
+
+/// Nothing held is displaced, not even by the source that delivered it.
+/// The copies other sources offer of a held envelope are dropped as
+/// repeats, so the entry of the first source may be the only copy this
+/// node has: were a source's later envelope to take the place of its
+/// earlier one, the peer that happened to deliver a block first could
+/// take it away again.
+#[test]
+fn a_source_cannot_push_out_the_envelope_it_delivered_first() {
+    let (mut engine, _dir, _clock, id, signed, unsigned) = orphan_twins();
+    // The real signature fails the door's check here: parked unauthenticated.
+    engine.genesis_validator_indices.clear();
+    let _named = name_the_other_key(&mut engine, signed.header.parent);
+    assert_eq!(gossip(&mut engine, signed.clone(), 0xD1), Verdict::Ignore);
+    assert!(parked(&engine, &id, &signed.proposer_sig), "fixture: held, from the first source");
+    assert_eq!(gossip(&mut engine, signed.clone(), 0xD2), Verdict::Ignore);
+    assert_eq!(parked_with_id(&engine, &id), 1, "fixture: another source's copy is a repeat");
+
+    for tag in 1..=4u8 {
+        assert_eq!(gossip(&mut engine, unsigned_variant(&unsigned, tag), 0xD1), Verdict::Ignore);
+    }
+    assert!(parked(&engine, &id, &signed.proposer_sig), "the first source cannot take it away again");
+    assert_eq!(parked_with_id(&engine, &id), 1, "and gets no second place for the id");
 }
 
 /// A parked envelope is told apart by its body too. One parked before its
