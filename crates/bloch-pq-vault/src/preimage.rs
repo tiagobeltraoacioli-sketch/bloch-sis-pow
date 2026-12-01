@@ -438,6 +438,9 @@ pub fn derive_recovery_secret(pq_sk: &[u8], vault_id: &[u8]) -> [u8; RECOVERY_SE
 
 /// Same bytes as [`derive_recovery_secret`], in an owner that wipes `r` on
 /// drop (L1M-08). `r` must stay secret until the unvault reveals it.
+///
+/// Unchecked, for reproducing an existing vault: it accepts an empty key and
+/// an empty `vault_id`. For a new vault use [`derive_recovery_secret_checked`].
 pub fn derive_recovery_secret_zeroizing(
     pq_sk: &[u8],
     vault_id: &[u8],
@@ -503,11 +506,140 @@ pub fn derive_recovery_zeroizing(
     (r, h)
 }
 
+/// Shortest `pq_sk` the checked derivation accepts. `r` is 32 bytes drawn from
+/// `pq_sk`, and input shorter than that cannot carry 256 bits. Every real key
+/// is far longer (an enveloped ML-DSA-65 ‖ Falcon-1024 secret is several
+/// kilobytes), so this floor only catches empty or truncated material. It does
+/// not, and cannot, measure the entropy of what it is given.
+pub const MIN_PQ_SECRET_LEN: usize = 32;
+
+/// Refusals of [`derive_recovery_secret_checked`] and [`derive_recovery_checked`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoveryDerivationError {
+    /// `pq_sk` is empty or shorter than [`MIN_PQ_SECRET_LEN`].
+    PqSecretTooShort,
+    EmptyVaultId,
+    VaultIdTooLong,
+}
+
+impl std::fmt::Display for RecoveryDerivationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::PqSecretTooShort => "PQ secret key is empty or shorter than 32 bytes",
+            Self::EmptyVaultId => "vault ID must not be empty",
+            Self::VaultIdTooLong => "vault ID exceeds the recovery-context limit",
+        })
+    }
+}
+
+impl std::error::Error for RecoveryDerivationError {}
+
+fn check_recovery_inputs(pq_sk: &[u8], vault_id: &[u8]) -> Result<(), RecoveryDerivationError> {
+    if pq_sk.len() < MIN_PQ_SECRET_LEN {
+        return Err(RecoveryDerivationError::PqSecretTooShort);
+    }
+    if vault_id.is_empty() {
+        return Err(RecoveryDerivationError::EmptyVaultId);
+    }
+    if vault_id.len() > MAX_VAULT_ID_LEN {
+        return Err(RecoveryDerivationError::VaultIdTooLong);
+    }
+    Ok(())
+}
+
+/// Checked counterpart of [`derive_recovery_secret_zeroizing`], for a NEW vault
+/// (review of 2026-11-27, PV-02).
+///
+/// The unchecked functions accept anything, because an existing vault must
+/// reproduce whatever it was built with. That also lets an integrator derive
+/// `r` from an empty key (an `r` anyone can recompute), or leave `vault_id`
+/// empty (every vault of that key then shares one `r`, and revealing it on
+/// chain for one opens the hash-lock of all the others). This entry point
+/// refuses both, with the bounds [`RecoveryContextV1::new`] already applies to
+/// the vault ID. Accepted input yields exactly the bytes of the unchecked
+/// derivation.
+///
+/// Uniqueness stays with the caller: nothing here can know that a `vault_id`
+/// was used before, or on another network. V1 and V2 keys are the same on
+/// every network, so with them a `vault_id` reused across testnet and mainnet
+/// gives one `r` for both (review PV-01): put the network in the `vault_id`.
+/// Only V3 keys differ by network on their own.
+pub fn derive_recovery_secret_checked(
+    pq_sk: &[u8],
+    vault_id: &[u8],
+) -> Result<zeroize::Zeroizing<[u8; RECOVERY_SECRET_LEN]>, RecoveryDerivationError> {
+    check_recovery_inputs(pq_sk, vault_id)?;
+    Ok(derive_recovery_secret_zeroizing(pq_sk, vault_id))
+}
+
+/// Checked counterpart of [`derive_recovery_zeroizing`]: `r` and `H(r)` for a
+/// NEW vault, under the refusals of [`derive_recovery_secret_checked`].
+pub fn derive_recovery_checked(
+    pq_sk: &[u8],
+    vault_id: &[u8],
+) -> Result<(zeroize::Zeroizing<[u8; RECOVERY_SECRET_LEN]>, [u8; 32]), RecoveryDerivationError> {
+    check_recovery_inputs(pq_sk, vault_id)?;
+    Ok(derive_recovery_zeroizing(pq_sk, vault_id))
+}
+
 #[cfg(test)]
 // The KATs below pin the historical plain-array API byte-for-byte as well.
 #[allow(deprecated)]
 mod tests {
     use super::*;
+
+    /// Review PV-02: the checked entry points refuse an empty or short key
+    /// and an empty or oversized vault ID, at exactly the stated bounds.
+    #[test]
+    fn checked_derivation_refuses_weak_keys_and_bad_vault_ids() {
+        let key = [0x5Au8; MIN_PQ_SECRET_LEN];
+        let id = b"vault-0";
+        for short in [&[][..], &key[..1], &key[..MIN_PQ_SECRET_LEN - 1]] {
+            assert_eq!(derive_recovery_secret_checked(short, id).err(), Some(RecoveryDerivationError::PqSecretTooShort));
+            assert_eq!(derive_recovery_checked(short, id).err(), Some(RecoveryDerivationError::PqSecretTooShort));
+        }
+        assert_eq!(derive_recovery_secret_checked(&key, b"").err(), Some(RecoveryDerivationError::EmptyVaultId));
+        assert_eq!(derive_recovery_checked(&key, b"").err(), Some(RecoveryDerivationError::EmptyVaultId));
+        let longest = vec![0x11u8; MAX_VAULT_ID_LEN];
+        let too_long = vec![0x11u8; MAX_VAULT_ID_LEN + 1];
+        assert!(derive_recovery_secret_checked(&key, &longest).is_ok());
+        assert_eq!(derive_recovery_secret_checked(&key, &too_long).err(), Some(RecoveryDerivationError::VaultIdTooLong));
+        assert_eq!(derive_recovery_checked(&key, &too_long).err(), Some(RecoveryDerivationError::VaultIdTooLong));
+        // The key is judged first, so a refusal never depends on the vault ID
+        // when the key itself is unusable.
+        assert_eq!(derive_recovery_secret_checked(b"", b"").err(), Some(RecoveryDerivationError::PqSecretTooShort));
+        // The bounds are the ones the recovery-context record already applies.
+        assert!(RecoveryContextV1::new(VaultKeyDerivation::V3HardenedRoles, false, &longest, [1; 32]).is_ok());
+        assert_eq!(
+            RecoveryContextV1::new(VaultKeyDerivation::V3HardenedRoles, false, &too_long, [1; 32]).err(),
+            Some(RecoveryContextError::VaultIdTooLong),
+        );
+    }
+
+    /// Review PV-02: accepted input gives exactly the unchecked bytes, so a
+    /// vault built through the checked entry point restores through the
+    /// existing functions; and the unchecked ones keep accepting what the
+    /// checked ones refuse, so no existing vault stops restoring.
+    #[test]
+    fn checked_derivation_returns_the_unchecked_bytes_and_leaves_them_as_they_were() {
+        let key = [0xC3u8; 64];
+        let id = b"mainnet/vault-7";
+        let checked = derive_recovery_secret_checked(&key, id).unwrap();
+        assert_eq!(*checked, *derive_recovery_secret_zeroizing(&key, id));
+        let (r, h) = derive_recovery_checked(&key, id).unwrap();
+        let (plain_r, plain_h) = derive_recovery_zeroizing(&key, id);
+        assert_eq!((*r, h), (*plain_r, plain_h));
+        assert_eq!(h, recovery_hash(r.as_ref()));
+        assert_eq!(*restore_recovery_secret_v1(&key, id, &h).unwrap(), *r);
+
+        // What PV-02 describes, pinned as the behaviour of the UNCHECKED
+        // helpers: an empty key gives an `r` anyone can recompute, and an
+        // empty vault ID gives every vault of one key the same `r`.
+        let from_empty_key = derive_recovery_secret_zeroizing(b"", id);
+        assert_eq!(*from_empty_key, *derive_recovery_secret_zeroizing(b"", id));
+        assert_eq!(*derive_recovery_secret_zeroizing(&key, b""), *derive_recovery_secret_zeroizing(&key, b""));
+        assert_ne!(*derive_recovery_secret_zeroizing(&key, b""), *r);
+    }
 
     /// L1M-08: the zeroizing variants return exactly the bytes of the
     /// deprecated plain ones, in owners that wipe on drop.
