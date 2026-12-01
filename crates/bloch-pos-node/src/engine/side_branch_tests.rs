@@ -426,6 +426,11 @@ fn a_failed_side_block_is_remembered_and_not_replayed_for_again() {
     assert!(!engine.blocks.contains_key(&invalid_id), "the failing block is removed");
     assert_eq!(spent, replayed + 1, "every canonical block once, then the side block");
     assert_eq!(*engine.head_id().as_bytes(), tip);
+    // The state root was changed under the signature: the transition
+    // refuses the proposer signature (step 7, before it compares roots), so
+    // the memory names this envelope, not its id.
+    assert!(engine.reorg_anchors.side.envelope_failed(&invalid_id, &invalid), "remembered");
+    assert!(!engine.reorg_anchors.side.failed_index.contains(&invalid_id), "as that envelope");
 
     // The same block is stored again (a peer offers it again).
     engine.blocks.insert(invalid_id, invalid.clone());
@@ -447,7 +452,7 @@ fn a_failed_side_block_is_remembered_and_not_replayed_for_again() {
     assert_eq!(engine.side_branch_candidate(), None);
 
     // A different stored side block is still judged: the memory is per block.
-    let mut other = invalid;
+    let mut other = invalid.clone();
     other.header.state_root = [0xDD; 32];
     let other_id = *other.block_id().as_bytes();
     engine.blocks.insert(other_id, other);
@@ -465,6 +470,8 @@ fn a_failed_side_block_is_remembered_and_not_replayed_for_again() {
     assert_eq!(side.failed.len(), SIDE_BRANCH_FAILED_REMEMBERED);
     assert_eq!(side.failed_index.len(), SIDE_BRANCH_FAILED_REMEMBERED);
     assert!(!side.failed_index.contains(&invalid_id), "the oldest entry was forgotten");
+    assert!(!side.envelope_failed(&invalid_id, &invalid), "the oldest entry was forgotten");
+    assert!(side.failed_signatures.is_empty(), "with its lookup entry");
 }
 
 /// Review RC2-03: a block parked for its proposer's authority on a side
@@ -994,7 +1001,7 @@ fn a_block_failing_the_transition_during_a_recomputation_is_removed_and_remember
     let mut bad = engine.blocks[&side[0]].clone();
     bad.header.state_root = [0xEE; 32];
     let bad_id = *bad.block_id().as_bytes();
-    engine.blocks.insert(bad_id, bad);
+    engine.blocks.insert(bad_id, bad.clone());
     let mut above = engine.blocks[&side[1]].clone();
     above.header.parent = bad_id;
     let above_id = *above.block_id().as_bytes();
@@ -1007,7 +1014,12 @@ fn a_block_failing_the_transition_during_a_recomputation_is_removed_and_remember
     engine.want_parent_state_for(child);
     assert_eq!(engine.serve_wanted_side_state_turn(), Some(false));
     assert!(!engine.blocks.contains_key(&bad_id), "removed");
-    assert!(engine.reorg_anchors.side.failed_index.contains(&bad_id), "and remembered");
+    // The header was changed under the signature, so what the transition
+    // refuses is the proposer signature of this envelope (its step 7): it
+    // is remembered as that envelope, not as the id (two envelopes can
+    // share an id; see `SideValidation::failed`).
+    assert!(engine.reorg_anchors.side.envelope_failed(&bad_id, &bad), "and remembered");
+    assert!(!engine.reorg_anchors.side.failed_index.contains(&bad_id), "as that envelope, not as its id");
     assert!(engine.exact_parent_state(&above_id).is_none(), "no state for what is above it");
     assert!(engine.reorg_anchors.side.wanting.is_empty(), "the request is given up");
     assert!(engine.orphans.iter().any(|(id, ..)| *id == child), "the block is not queued");

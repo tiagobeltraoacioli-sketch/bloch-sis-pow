@@ -310,6 +310,252 @@ fn the_envelope_that_failed_is_still_not_judged_again() {
     assert!(!t.engine.blocks.is_validated(&t.id));
 }
 
+/// Should an envelope the transition refused for its signature be in the
+/// store again all the same, it does not keep the id: when another envelope
+/// with the id arrives it leaves, and that one is judged as the only one.
+#[test]
+fn a_stored_envelope_that_already_failed_gives_way_to_another_with_its_id() {
+    let _clock = validator_lifecycle::clock_at(64);
+    let mut t = twins();
+    let before = the_twin_is_stored_and_fails(&mut t);
+    name_the_registered_key(&mut t.engine, t.parent, before);
+    t.engine.blocks.insert(t.id, t.twin.clone());
+
+    assert_eq!(gossip(&mut t.engine, t.honest.clone(), 0xA2), Verdict::Accept);
+    assert_eq!(stored(&t.engine, &t.id, &t.honest, &t.twin), "the accepted envelope");
+    fold(&mut t.engine, 910);
+    assert!(t.engine.blocks.is_validated(&t.id));
+}
+
+/// A block offered on a stored parent that is the very envelope the
+/// transition refused for its signature is not dropped with it: the
+/// refused envelope leaves the store and the block is held as the orphan
+/// it then is, asking for its gap (the envelope that can pass).
+#[test]
+fn a_block_on_a_refused_parent_envelope_is_held_as_an_orphan_not_dropped() {
+    use bloch_pos_committee::params::{KES_ACTIVATION_EPOCH, KES_BIND_DELAY_EPOCHS};
+    let clock = validator_lifecycle::clock_at(64);
+    let mut t = twins();
+    let before = the_twin_is_stored_and_fails(&mut t);
+    name_the_registered_key(&mut t.engine, t.parent, before);
+    t.engine.blocks.insert(t.id, t.twin.clone());
+    t.engine.reorg_anchors.side.cursor = None;
+    t.engine.reorg_anchors.side.tips.clear();
+
+    let bind = KES_ACTIVATION_EPOCH + KES_BIND_DELAY_EPOCHS;
+    let mut child = t.honest.clone();
+    child.header.parent = t.id;
+    child.header.slot = first_slot_of_epoch(bind).unwrap() + 1;
+    child.body.attestations.clear();
+    child.header.attestation_root = derive::attestation_root(&child.body.attestations);
+    child.proposer_sig = t.engine.keys.as_ref().unwrap().sign_for_epoch(bind, &child.header.proposal_signing_root());
+    let child_id = *child.block_id().as_bytes();
+    drop(clock);
+    let wall = child.header.slot + 4;
+    t.engine.wall_slot = wall;
+    let _clock = validator_lifecycle::clock_at(wall);
+
+    let fallback = t.engine.proposer_authority_state(&t.id);
+    let verdict = t.engine.door_kes_state(&child, Source::Gossip(Some([0xC1; 32])), None, fallback);
+    assert!(matches!(verdict, DoorKes::DropFailedParentSignature(parent) if parent == t.id));
+    assert!(!t.engine.needs_sync);
+    let (verdict, landed) = t.engine.ingest_one(child.clone(), Source::Gossip(Some([0xC2; 32])));
+    assert_eq!(verdict, Verdict::Ignore);
+    assert!(landed.is_none());
+    assert!(!t.engine.blocks.contains_key(&t.id), "the refused envelope left the store");
+    assert!(parked(&t.engine, &child_id, &child.proposer_sig), "the block on it is held as an orphan");
+    assert!(t.engine.needs_sync, "and asks for its parent");
+
+    // The parent that can pass arrives: stored, and the block on it lands.
+    drop(_clock);
+    let _clock = validator_lifecycle::clock_at(wall);
+    assert_eq!(gossip(&mut t.engine, t.honest.clone(), 0xA2), Verdict::Accept);
+    while t.engine.release_orphan_turn() {}
+    assert!(t.engine.blocks.contains_key(&child_id), "released by its parent and stored");
+}
+
+/// `do_reorg` removes a branch block the transition refuses, as before. A
+/// refused proposer signature is remembered as that envelope (so it is not
+/// stored again), never as the id, and an envelope with the same id that
+/// waited takes the place.
+#[test]
+fn a_twin_refused_by_a_reorg_gives_its_place_to_the_accepted_envelope() {
+    let _clock = validator_lifecycle::clock_at(64);
+    let mut t = twins();
+    let before = name_the_other_key(&mut t.engine, t.parent);
+    assert_eq!(gossip(&mut t.engine, t.twin.clone(), 0xA1), Verdict::Accept, "fixture: the twin passes the door");
+    name_the_registered_key(&mut t.engine, t.parent, before);
+    assert_eq!(gossip(&mut t.engine, t.honest.clone(), 0xA2), Verdict::Ignore);
+    assert!(parked(&t.engine, &t.id, &t.honest.proposer_sig), "the accepted envelope waits");
+
+    let fork_point = *t.engine.chain[1].1.as_bytes();
+    let parent_env = t.engine.blocks.get(&t.parent).unwrap().clone();
+    assert!(!t.engine.do_reorg(fork_point, vec![parent_env, t.twin.clone()]), "the branch is refused at the twin");
+    assert_eq!(*t.engine.head_id().as_bytes(), t.tip);
+    assert!(!t.engine.blocks.contains_key(&t.id), "the twin is removed");
+    assert!(t.engine.reorg_anchors.side.envelope_failed(&t.id, &t.twin), "and remembered, as that envelope");
+    assert!(!t.engine.reorg_anchors.side.failed_index.contains(&t.id), "never as the id");
+    assert_ne!(gossip(&mut t.engine, t.twin.clone(), 0xA3), Verdict::Accept);
+    assert!(!t.engine.blocks.contains_key(&t.id), "it is not stored again");
+
+    while t.engine.release_orphan_turn() {}
+    assert_eq!(stored(&t.engine, &t.id, &t.honest, &t.twin), "the accepted envelope");
+    fold(&mut t.engine, 910);
+    assert!(t.engine.blocks.is_validated(&t.id));
+}
+
+/// The same for a block on the head that `advance` tries to apply.
+#[test]
+fn a_twin_refused_on_the_head_gives_its_place_to_the_accepted_envelope() {
+    let _clock = validator_lifecycle::clock_at(8);
+    let (mut engine, _dir, honest) = engine_and_next_block();
+    let id = *honest.block_id().as_bytes();
+    let parent = honest.header.parent;
+    let mut twin = honest.clone();
+    twin.proposer_sig = other_key_signature(&twin.header.proposal_signing_root());
+    // On the head the door reads the parent's own post-state and refuses
+    // the twin; it is in the store here as it would be had it been admitted
+    // when the parent was not the head yet.
+    engine.blocks.insert(id, twin.clone());
+    assert_eq!(gossip(&mut engine, honest.clone(), 0xA2), Verdict::Ignore);
+    assert!(parked(&engine, &id, &honest.proposer_sig), "the accepted envelope waits");
+
+    engine.advance();
+    assert_eq!(*engine.head_id().as_bytes(), parent, "the twin does not apply");
+    assert!(!engine.blocks.contains_key(&id), "and is removed");
+    assert!(engine.reorg_anchors.side.envelope_failed(&id, &twin));
+    assert!(!engine.reorg_anchors.side.failed_index.contains(&id));
+
+    while engine.release_orphan_turn() {}
+    assert!(*engine.head_id().as_bytes() == id, "the accepted envelope is applied");
+    assert_eq!(stored(&engine, &id, &honest, &twin), "the accepted envelope");
+}
+
+/// Two envelopes the same key signed over one header are interchangeable:
+/// the transition accepts both or neither. The second takes no place, in
+/// the store or beside it.
+#[test]
+fn a_second_signature_under_the_same_authority_takes_no_place() {
+    let _clock = validator_lifecycle::clock_at(64);
+    let mut t = twins();
+    let mut again = t.honest.clone();
+    again.proposer_sig = t.engine.keys.as_ref().unwrap().sign(&again.header.proposal_signing_root());
+    assert_ne!(again.proposer_sig, t.honest.proposer_sig, "fixture: a second signature over the same header");
+
+    assert_eq!(gossip(&mut t.engine, t.honest.clone(), 0xA1), Verdict::Accept);
+    assert_eq!(gossip(&mut t.engine, again.clone(), 0xA2), Verdict::Ignore);
+    assert_eq!(stored(&t.engine, &t.id, &t.honest, &again), "the accepted envelope", "the stored one stays");
+    assert_eq!(parked_with_id(&t.engine, &t.id), 0, "and the second is not held");
+    fold(&mut t.engine, 900);
+    assert!(t.engine.blocks.is_validated(&t.id));
+    // Once the stored one passed the transition, any other is "already known".
+    assert_eq!(gossip(&mut t.engine, again, 0xA3), Verdict::Ignore);
+    assert_eq!(gossip(&mut t.engine, t.twin.clone(), 0xA4), Verdict::Ignore);
+    assert_eq!(parked_with_id(&t.engine, &t.id), 0);
+}
+
+/// A refusal the block id fixes is still remembered by id (W2-5, RC2-07),
+/// and then covers every envelope with that id: here a header whose state
+/// root is wrong, properly signed, so the transition accepts the signature
+/// and refuses the block. Another signature over the same header is not
+/// judged again, and the door does not hold it either.
+#[test]
+fn a_refusal_the_id_fixes_is_remembered_by_id_for_every_envelope() {
+    let _clock = validator_lifecycle::clock_at(64);
+    let mut t = twins();
+    let sign = |env: &mut BlockEnvelope, engine: &Engine| {
+        env.proposer_sig = engine.keys.as_ref().unwrap().sign(&env.header.proposal_signing_root());
+    };
+    let mut wrong = t.honest.clone();
+    wrong.header.state_root = [0xEE; 32];
+    sign(&mut wrong, &t.engine);
+    let wrong_id = *wrong.block_id().as_bytes();
+    let mut resigned = wrong.clone();
+    sign(&mut resigned, &t.engine);
+    assert_ne!(resigned.proposer_sig, wrong.proposer_sig, "fixture: a second signature over the same header");
+
+    assert_eq!(gossip(&mut t.engine, wrong.clone(), 0xA1), Verdict::Accept, "fixture: properly signed, stored");
+    fold(&mut t.engine, 900);
+    assert!(!t.engine.blocks.contains_key(&wrong_id), "the transition refuses the block; removed");
+    assert!(t.engine.reorg_anchors.side.failed_index.contains(&wrong_id), "remembered by id");
+    assert!(t.engine.reorg_anchors.side.envelope_failed(&wrong_id, &resigned), "which covers every envelope with it");
+
+    // The other signature, stored: no block application, no candidate.
+    t.engine.blocks.insert(wrong_id, resigned.clone());
+    for slot in 2_000..2_004 {
+        for _ in 0..4 {
+            assert!(!t.engine.validate_side_branch_turn(slot));
+        }
+        assert_eq!(t.engine.reorg_anchors.side.spent, 0, "no block application for an id that cannot pass");
+    }
+    assert_eq!(t.engine.side_branch_candidate(), None);
+    // And while one is stored, the door holds no other envelope for the id.
+    assert_eq!(gossip(&mut t.engine, wrong.clone(), 0xA2), Verdict::Ignore);
+    assert_eq!(parked_with_id(&t.engine, &wrong_id), 0);
+}
+
+/// The memory itself: what it holds for one id and in all is bounded, an
+/// entry names exactly what failed, and a refusal the id fixes covers every
+/// envelope with the id.
+#[test]
+fn the_memory_of_failed_side_blocks_is_exact_and_bounded() {
+    let mut side = SideValidation::default();
+    let id = [0x11; 32];
+    let signature = |tag: u8| vec![tag; 96];
+    let digest = |tag: u8| proposer_signature_digest(&signature(tag));
+
+    // A refused signature names one envelope, and an authority if known.
+    side.remember_failed_signature(id, digest(1), None);
+    assert!(side.signature_failed(&id, &signature(1)));
+    assert!(!side.signature_failed(&id, &signature(2)), "another signature is another envelope");
+    assert!(!side.signature_failed(&[0x12; 32], &signature(1)), "and another id another block");
+    assert!(!side.failed_index.contains(&id), "never the id");
+    assert!(!side.authority_failed(&id, &[0xAA; 32]));
+    side.remember_failed_signature(id, digest(1), Some([0xAA; 32]));
+    assert_eq!(side.failed.len(), 1, "a repeat adds nothing, but may add the authority");
+    assert!(side.authority_failed(&id, &[0xAA; 32]));
+    assert!(!side.authority_failed(&id, &[0xBB; 32]));
+    assert!(!side.authority_failed(&[0x12; 32], &[0xAA; 32]));
+
+    // At most SIDE_FAILED_SIGNATURES_PER_ID per id, oldest of the id out.
+    for tag in 2..=(SIDE_FAILED_SIGNATURES_PER_ID as u8 + 2) {
+        side.remember_failed_signature(id, digest(tag), None);
+    }
+    assert_eq!(side.failed.len(), SIDE_FAILED_SIGNATURES_PER_ID);
+    assert_eq!(side.failed_signatures[&id].len(), SIDE_FAILED_SIGNATURES_PER_ID);
+    assert!(!side.signature_failed(&id, &signature(1)) && !side.signature_failed(&id, &signature(2)));
+    assert!(side.signature_failed(&id, &signature(SIDE_FAILED_SIGNATURES_PER_ID as u8 + 2)));
+    assert!(!side.authority_failed(&id, &[0xAA; 32]), "its authority left with it");
+
+    // A refusal the id fixes covers every envelope, and needs no more.
+    side.remember_failed([0x21; 32]);
+    side.remember_failed_signature([0x21; 32], digest(1), None);
+    assert!(side.failed_index.contains(&[0x21; 32]));
+    assert!(!side.failed_signatures.contains_key(&[0x21; 32]));
+    assert_eq!(side.failed.len(), SIDE_FAILED_SIGNATURES_PER_ID + 1);
+
+    // In all, SIDE_BRANCH_FAILED_REMEMBERED entries, oldest out first,
+    // whichever kind they are.
+    for i in 0..SIDE_BRANCH_FAILED_REMEMBERED as u64 {
+        let mut other = [0u8; 32];
+        other[..8].copy_from_slice(&i.to_le_bytes());
+        other[31] = 0x7F;
+        if i % 2 == 0 {
+            side.remember_failed(other);
+        } else {
+            side.remember_failed_signature(other, digest(9), Some(other));
+        }
+    }
+    assert_eq!(side.failed.len(), SIDE_BRANCH_FAILED_REMEMBERED);
+    assert!(!side.failed_signatures.contains_key(&id), "the oldest entries were forgotten");
+    assert!(!side.failed_index.contains(&[0x21; 32]));
+    assert_eq!(
+        side.failed_index.len() + side.failed_signatures.values().map(Vec::len).sum::<usize>(),
+        SIDE_BRANCH_FAILED_REMEMBERED,
+        "the lookups hold exactly what the queue holds"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The orphan pool.
 // ---------------------------------------------------------------------------
@@ -382,29 +628,79 @@ fn an_unsigned_envelope_does_not_displace_the_signed_one_and_repeats_take_no_pla
     );
 }
 
-/// One id cannot take the pool: the envelopes held for it are capped, one
-/// source holds one, and a signed envelope takes the place of an unsigned
-/// one when the cap is reached.
+/// One id cannot take the pool. Envelopes nobody signed: one per source and
+/// [`ORPHAN_UNAUTHENTICATED_PER_ID`] in all. The signed one has a place of
+/// its own whatever came first, displaces nothing, and a second signature
+/// under the same authority shares that place.
 #[test]
-fn the_envelopes_held_for_one_id_are_capped_and_a_signed_one_takes_an_unsigned_place() {
+fn the_envelopes_held_for_one_id_are_capped_and_the_signed_one_keeps_a_place() {
     let (mut engine, _dir, _clock, id, signed, unsigned) = orphan_twins();
     // One source, many signatures: one place.
     for tag in 1..=5u8 {
         assert_eq!(gossip(&mut engine, unsigned_variant(&unsigned, tag), 0xD1), Verdict::Ignore);
     }
-    assert_eq!(parked_with_id(&engine, &id), 1, "one source holds one envelope per id");
-    // Many sources: up to the cap, never more.
+    assert_eq!(parked_with_id(&engine, &id), 1, "one source holds one unsigned envelope per id");
+    assert!(parked(&engine, &id, &unsigned_variant(&unsigned, 5).proposer_sig), "its latest");
+    // Many sources: up to the cap, never more, and first come, first held.
     for tag in 10..30u8 {
         assert_eq!(gossip(&mut engine, unsigned_variant(&unsigned, tag), tag), Verdict::Ignore);
     }
-    let held = parked_with_id(&engine, &id);
-    assert!(held > 1, "different signatures are held side by side");
-    assert!(held <= 4, "at most four envelopes per id, got {held}");
-    // The signed one arrives last and is held all the same.
+    assert_eq!(
+        parked_with_id(&engine, &id),
+        ORPHAN_UNAUTHENTICATED_PER_ID,
+        "different signatures are held side by side, up to the cap"
+    );
+    assert!(parked(&engine, &id, &unsigned_variant(&unsigned, 5).proposer_sig), "nothing held is displaced");
+    assert!(parked(&engine, &id, &unsigned_variant(&unsigned, 10).proposer_sig));
+    assert!(!engine.needs_sync, "and none of them asks for anything");
+
+    // The signed one arrives last and is held all the same, beside them.
     assert_eq!(gossip(&mut engine, signed.clone(), 0xD2), Verdict::Ignore);
-    assert!(parked(&engine, &id, &signed.proposer_sig), "a signed envelope takes the place of an unsigned one");
-    assert_eq!(parked_with_id(&engine, &id), held, "within the same cap");
+    assert!(parked(&engine, &id, &signed.proposer_sig), "the signed envelope has a place of its own");
+    assert!(engine.needs_sync, "and asks for its gap");
+    assert_eq!(parked_with_id(&engine, &id), ORPHAN_UNAUTHENTICATED_PER_ID + 1);
+    assert!(parked(&engine, &id, &unsigned_variant(&unsigned, 5).proposer_sig), "nothing held is displaced");
+
+    // Another signature by the same proposer, under the same authority:
+    // interchangeable with the one held, so it takes no further place.
+    let mut again = signed.clone();
+    again.proposer_sig = engine
+        .keys
+        .as_ref()
+        .unwrap()
+        .sign_for_epoch(epoch_of(again.header.slot), &again.header.proposal_signing_root());
+    assert_ne!(again.proposer_sig, signed.proposer_sig, "fixture: a fresh signature");
+    assert_eq!(gossip(&mut engine, again.clone(), 0xD5), Verdict::Ignore);
+    assert!(!parked(&engine, &id, &again.proposer_sig), "one place per authority");
+    assert!(parked(&engine, &id, &signed.proposer_sig));
+    assert_eq!(parked_with_id(&engine, &id), ORPHAN_UNAUTHENTICATED_PER_ID + 1);
+    assert!(parked_with_id(&engine, &id) <= ORPHAN_UNAUTHENTICATED_PER_ID + ORPHAN_AUTHENTICATED_PER_ID);
     assert!(engine.orphans.len() <= ORPHAN_MAX);
+}
+
+/// The record of the authority a block was parked under is per block id
+/// (V1-2). When the door reads another authority for the header and parks
+/// a second envelope under it, the one parked earlier is judged again now:
+/// its record no longer says what it was judged under.
+#[test]
+fn an_envelope_parked_under_an_earlier_authority_is_judged_again_when_the_record_changes() {
+    let (mut engine, _dir, _clock, id, _signed, unsigned) = orphan_twins();
+    let first = unsigned_variant(&unsigned, 1);
+    let second = unsigned_variant(&unsigned, 2);
+    assert_eq!(gossip(&mut engine, first.clone(), 0xD1), Verdict::Ignore);
+    let before = engine.authority_parked.judged.get(&id).copied().expect("parked for its authority");
+    assert!(engine.deferred_orphans.is_empty());
+
+    // The door now reads another key for the proposer of this header.
+    let _named = name_the_other_key(&mut engine, first.header.parent);
+    assert_eq!(gossip(&mut engine, second.clone(), 0xD2), Verdict::Ignore);
+    let after = engine.authority_parked.judged.get(&id).copied().expect("parked for its authority");
+    assert_ne!(before, after, "fixture: the record changed");
+    assert!(
+        engine.deferred_orphans.iter().any(|(seen, held, ..)| *seen == id && held.proposer_sig == first.proposer_sig),
+        "the envelope parked under the earlier authority is queued for the door again"
+    );
+    assert!(engine.orphans.iter().any(|(seen, held, ..)| *seen == id && held.proposer_sig == second.proposer_sig));
 }
 
 /// A block refused only because a verification allowance was spent is held

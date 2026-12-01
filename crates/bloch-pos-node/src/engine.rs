@@ -801,10 +801,20 @@ enum DoorKes {
     /// from its parent, or a parent the transition refuses).
     Drop,
     /// `Drop`, because the stored parent failed the transition on its own
-    /// parent's exact post-state (review RC2-07): remembered like a side
-    /// block the side-branch fold saw fail, so a re-offered child does not
-    /// run the parent through the transition again.
+    /// parent's exact post-state (review RC2-07) for something its block id
+    /// fixes ([`BlockFailure::Block`]): remembered like a side block the
+    /// side-branch fold saw fail, so a re-offered child does not run the
+    /// parent through the transition again. No envelope with the parent's
+    /// id passes, so no block on it can apply.
     DropFailedParent([u8; 32]),
+    /// The stored parent ENVELOPE failed the transition on its own parent's
+    /// exact post-state for its proposer signature
+    /// ([`BlockFailure::ProposerSignature`]), now or when it was run before.
+    /// That envelope is removed and remembered, by id and signature; it
+    /// says nothing about another envelope with the parent's id, so the
+    /// block being judged is not dropped: it goes through the door again as
+    /// the block on a parent this node does not hold that it now is.
+    DropFailedParentSignature([u8; 32]),
     /// Judge on `state` (always `fallback`, exactly as `Judge` with
     /// `known: None`), and if the block is parked for its proposer's
     /// authority, have the side-branch fold recompute the exact post-state
@@ -1185,8 +1195,83 @@ const SIDE_BRANCH_MAX_DEPTH: usize =
 
 /// Cap on the side-branch blocks remembered as having failed the transition
 /// ([`SideValidation::failed`], review W2-5). Same order as
-/// [`MAX_PARKED_REFUSED_FINALITY`]: 32 bytes each, oldest forgotten first.
+/// [`MAX_PARKED_REFUSED_FINALITY`]: at most 97 bytes each (an id; for a
+/// refused proposer signature also its digest and an authority), oldest
+/// forgotten first.
 const SIDE_BRANCH_FAILED_REMEMBERED: usize = 512;
+
+/// Of those entries, how many may name refused proposer signatures of ONE
+/// block id ([`FailedSignature`]). The door stores at most one envelope per
+/// id and per authority that fails for its signature (see
+/// [`SideValidation::authority_failed`]), so more than one arises only when
+/// the authority the door reads for the block changed in between; four
+/// leaves room for that, and one id can never push out the rest of the
+/// memory. The oldest of the id is forgotten first.
+const SIDE_FAILED_SIGNATURES_PER_ID: usize = 4;
+
+/// Why a block failed the state transition, as far as the memory of failed
+/// side blocks needs to know ([`SideValidation::failed`]).
+///
+/// A block id is the hash of the header alone. The body is fixed by the
+/// header's roots (the door checks them before a block is stored), so two
+/// stored envelopes with one id differ in nothing but `proposer_sig`, and
+/// the transition reads that field in exactly one place: its step 7, which
+/// answers `ProposalReject::BadSignature` and nothing else for a signature
+/// that does not verify. Every other refusal is therefore reached, or not,
+/// whatever the signature is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockFailure {
+    /// Refused for something the block id fixes (the header, the body it
+    /// commits to, the ancestry): no envelope with this id passes.
+    Block,
+    /// The transition's step 7 refused THIS envelope's proposer signature
+    /// on the parent's own post-state. Another envelope with the same id
+    /// may pass.
+    ProposerSignature,
+}
+
+impl BlockFailure {
+    fn of(err: &TransitionError) -> Self {
+        match err {
+            TransitionError::Proposal(bloch_pos_committee::interfaces::ProposalReject::BadSignature) => {
+                Self::ProposerSignature
+            }
+            _ => Self::Block,
+        }
+    }
+}
+
+/// One envelope the transition refused for its proposer signature
+/// ([`BlockFailure::ProposerSignature`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FailedSignature {
+    /// SHA3-256 of the refused `proposer_sig`: with the block id, the whole
+    /// envelope (see [`BlockFailure`]).
+    signature: [u8; 32],
+    /// The authority (`kes::authority_fingerprint`) of the state the block
+    /// door reads for the block, when the refused signature verifies under
+    /// it. That authority is then known to differ from the one the
+    /// transition judges this block's proposer by, so every signature it
+    /// accepts for this id fails step 7 too. `None` when the refused
+    /// signature does not verify under the state the door reads now.
+    authority: Option<[u8; 32]>,
+}
+
+/// One entry of [`SideValidation::failed`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FailedSideBlock {
+    /// The block id: [`BlockFailure::Block`].
+    Block([u8; 32]),
+    /// The block id and the digest of the refused proposer signature:
+    /// [`BlockFailure::ProposerSignature`].
+    Signature([u8; 32], [u8; 32]),
+}
+
+/// SHA3-256 of a proposer signature, as [`AuthenticatedBlockAdmission`]
+/// takes it: with a block id it names one envelope.
+fn proposer_signature_digest(signature: &[u8]) -> [u8; 32] {
+    Sha3_256::digest(signature).into()
+}
 
 /// One retained canonical post-state: `(canonical height, block id, state)`.
 type ReorgAnchor = (usize, [u8; 32], Arc<CommittedState>);
@@ -1347,42 +1432,163 @@ struct SideValidation {
     /// Inventory revision and head at which the last scan found nothing to
     /// validate, so an unchanged store is not rescanned every turn.
     idle: Option<(u64, [u8; 32])>,
-    /// Side-branch blocks this fold ran through the transition and that
-    /// failed it (review W2-5), oldest first, at most
-    /// [`SIDE_BRANCH_FAILED_REMEMBERED`]. Such a block is removed from the
-    /// store, but admission stores it again when a peer offers it again,
-    /// and reaching its fork point's state can cost up to
-    /// [`REORG_ANCHOR_REFRESH_BLOCKS`] canonical re-executions each time. A
-    /// remembered block, and everything stored above it, is no longer a
-    /// candidate of [`Engine::side_branch_candidate`].
+    /// Stored side blocks that were run through the transition on their
+    /// parent's own post-state and failed it (review W2-5), oldest first,
+    /// at most [`SIDE_BRANCH_FAILED_REMEMBERED`]. Such a block is removed
+    /// from the store, and reaching its fork point's state can cost up to
+    /// [`REORG_ANCHOR_REFRESH_BLOCKS`] canonical re-executions each time it
+    /// is stored and judged again. A stored block that is remembered here,
+    /// and everything stored above it, is no longer a candidate of
+    /// [`Engine::side_branch_candidate`].
     ///
-    /// Mostly this withholds the OPTIONAL validation work. It is not
-    /// consulted by fork choice or `do_reorg`. The block door also adds to
-    /// it and reads it (review RC2-07): a stored parent that failed the
-    /// transition on its own parent's exact post-state, in the door, is
-    /// remembered and removed from the store like one the fold saw fail,
-    /// and a child offered on a remembered parent is dropped (`Ignore`)
-    /// without running the parent again. Neither can refuse a block the
-    /// consensus rules accept: a block's verdict is a pure function of the
-    /// block and its ancestry, so the remembered verdict is the one a
-    /// second run would reach, and no child of a block that fails can
-    /// apply. In memory only.
-    failed: VecDeque<[u8; 32]>,
-    /// The same ids, for the lookup the candidate walk makes per block.
+    /// **What is remembered is exactly what failed.** A verdict of the
+    /// transition is a pure function of the ENVELOPE and its ancestry, and
+    /// a block id names the envelope only up to its proposer signature (see
+    /// [`BlockFailure`]). So:
+    ///
+    /// - a refusal the id fixes ([`BlockFailure::Block`]) is remembered by
+    ///   id: every envelope with that id fails, the stored one included
+    ///   whichever it is;
+    /// - a refused proposer signature ([`BlockFailure::ProposerSignature`])
+    ///   is remembered by id AND signature digest ([`FailedSignature`], at
+    ///   most [`SIDE_FAILED_SIGNATURES_PER_ID`] per id). It says nothing
+    ///   about another envelope with the same id, which is stored, judged
+    ///   and built on like any block.
+    ///
+    /// The block door judges a proposer signature on the state it holds for
+    /// the parent, which for a parent outside the reorg ring is this node's
+    /// head, not the parent's post-state. Where the two name different
+    /// authorities for the proposer, an envelope passes the door and fails
+    /// step 7 while the envelope the consensus rules accept has the same
+    /// id; keyed by id alone, this memory used to withhold that one from
+    /// validation and drop the blocks offered on it.
+    ///
+    /// Mostly this withholds the OPTIONAL validation work. It is not read
+    /// by fork choice or `do_reorg`. The block door also adds to it and
+    /// reads it (review RC2-07): a stored parent that failed the transition
+    /// on its own parent's exact post-state, in the door, is remembered and
+    /// removed from the store like one the fold saw fail, and a child
+    /// offered on a stored parent that is remembered is dropped (`Ignore`)
+    /// without running the parent again. The door further reads the
+    /// refused signatures for the block it is judging itself: the very
+    /// envelope that failed is not stored again
+    /// ([`SideValidation::signature_failed`]), and neither is another
+    /// signature under the authority that admitted it
+    /// ([`SideValidation::authority_failed`]), so the id stays free for an
+    /// envelope that can pass. `do_reorg` and `advance` add the refused
+    /// signature of a block they remove (never an id).
+    ///
+    /// None of this can refuse a block the consensus rules accept: an entry
+    /// is the transition's own verdict on the parent's own post-state, a
+    /// second run on the same envelope and ancestry reaches the same one,
+    /// and no child of a block that fails can apply. In memory only.
+    failed: VecDeque<FailedSideBlock>,
+    /// The ids remembered whatever the signature ([`FailedSideBlock::Block`]),
+    /// for the lookup the candidate walk makes per block.
     failed_index: std::collections::HashSet<[u8; 32]>,
+    /// The refused proposer signatures ([`FailedSideBlock::Signature`]) by
+    /// block id, oldest first.
+    failed_signatures: HashMap<[u8; 32], Vec<FailedSignature>>,
 }
 
 impl SideValidation {
+    /// Remember that no envelope with block id `id` passes the transition
+    /// ([`BlockFailure::Block`]).
     fn remember_failed(&mut self, id: [u8; 32]) {
         if !self.failed_index.insert(id) {
             return;
         }
+        self.make_room_for_one_failure();
+        self.failed.push_back(FailedSideBlock::Block(id));
+    }
+
+    /// Remember that the envelope `(id, signature digest)` failed the
+    /// transition for its proposer signature
+    /// ([`BlockFailure::ProposerSignature`]), and under which door
+    /// authority it had been admitted, if known ([`FailedSignature`]).
+    fn remember_failed_signature(&mut self, id: [u8; 32], signature: [u8; 32], authority: Option<[u8; 32]>) {
+        if self.failed_index.contains(&id) {
+            // Every envelope with this id fails: nothing to add.
+            return;
+        }
+        if let Some(known) = self
+            .failed_signatures
+            .get_mut(&id)
+            .and_then(|held| held.iter_mut().find(|known| known.signature == signature))
+        {
+            known.authority = known.authority.or(authority);
+            return;
+        }
+        // One id never takes more than its share of the memory.
+        while self.failed_signatures.get(&id).is_some_and(|held| held.len() >= SIDE_FAILED_SIGNATURES_PER_ID) {
+            let Some(oldest) = self.failed_signatures.get(&id).and_then(|held| held.first()).map(|known| known.signature)
+            else {
+                break;
+            };
+            let entry = FailedSideBlock::Signature(id, oldest);
+            self.failed.retain(|held| *held != entry);
+            self.forget_failure(entry);
+        }
+        self.make_room_for_one_failure();
+        self.failed.push_back(FailedSideBlock::Signature(id, signature));
+        self.failed_signatures.entry(id).or_default().push(FailedSignature { signature, authority });
+    }
+
+    /// Oldest out first, until one more entry fits the cap.
+    fn make_room_for_one_failure(&mut self) {
         while self.failed.len() >= SIDE_BRANCH_FAILED_REMEMBERED {
-            if let Some(oldest) = self.failed.pop_front() {
-                self.failed_index.remove(&oldest);
+            let Some(oldest) = self.failed.pop_front() else { break };
+            self.forget_failure(oldest);
+        }
+    }
+
+    /// Drop the lookup entry of `entry`, which left `failed`.
+    fn forget_failure(&mut self, entry: FailedSideBlock) {
+        match entry {
+            FailedSideBlock::Block(id) => {
+                self.failed_index.remove(&id);
+            }
+            FailedSideBlock::Signature(id, signature) => {
+                if let Some(held) = self.failed_signatures.get_mut(&id) {
+                    held.retain(|known| known.signature != signature);
+                    if held.is_empty() {
+                        self.failed_signatures.remove(&id);
+                    }
+                }
             }
         }
-        self.failed.push_back(id);
+    }
+
+    /// Whether the envelope with block id `id` and proposer signature
+    /// `proposer_sig` is remembered as refused for that signature. One hash
+    /// of the signature, and only for an id that has such an entry.
+    fn signature_failed(&self, id: &[u8; 32], proposer_sig: &[u8]) -> bool {
+        self.failed_signatures.get(id).is_some_and(|held| {
+            let signature = proposer_signature_digest(proposer_sig);
+            held.iter().any(|known| known.signature == signature)
+        })
+    }
+
+    /// Whether an envelope with block id `id` that verified under the door
+    /// authority `authority` failed the transition for its proposer
+    /// signature. Then that authority is not the one the transition judges
+    /// this block's proposer by, and whatever else verifies under it for
+    /// this id fails step 7 as well: a signature is valid for one key and
+    /// one message, the two authorities differ in at least one of them
+    /// (the remembered envelope verified under one and not the other), and
+    /// the header is the same.
+    fn authority_failed(&self, id: &[u8; 32], authority: &[u8; 32]) -> bool {
+        self.failed_signatures
+            .get(id)
+            .is_some_and(|held| held.iter().any(|known| known.authority == Some(*authority)))
+    }
+
+    /// Whether the envelope `env`, whose block id is `id`, is remembered as
+    /// failing the transition: every envelope with its id does, or this one
+    /// was refused for its proposer signature.
+    #[cfg(test)]
+    fn envelope_failed(&self, id: &[u8; 32], env: &BlockEnvelope) -> bool {
+        self.failed_index.contains(id) || self.signature_failed(id, &env.proposer_sig)
     }
 }
 
@@ -1441,6 +1647,21 @@ const ORPHAN_BYTES_MAX: usize = 2 * crate::p2p::MAX_SYNC_FRAME as usize;
 /// source. `Gossip(None)` is one collective unattributed bucket; no identity
 /// is fabricated. Local production is exempt from a transport-fairness rule.
 const ORPHANS_PER_SOURCE: usize = 32;
+/// Envelopes with ONE block id the orphan pool holds whose proposer
+/// signature verified at the door, and whose signature did not (see
+/// `Engine::room_beside_same_id`). An id is the hash of the header alone,
+/// so such envelopes differ only in the proposer signature.
+///
+/// Two authenticated: the door's authority for one header is the state it
+/// reads for the parent, and envelopes authenticated under the same
+/// authority share one place, so two places serve the two authorities a
+/// node realistically reads for one block (its head standing in for the
+/// parent's post-state, and that post-state itself). Two unauthenticated,
+/// one per source: the envelope a lagging head cannot judge yet, and one
+/// more. Both are fairness bounds inside the pool's own caps, which are
+/// unchanged.
+const ORPHAN_AUTHENTICATED_PER_ID: usize = 2;
+const ORPHAN_UNAUTHENTICATED_PER_ID: usize = 2;
 /// A gossip source may retain one complete maximum gossip frame. This is at
 /// least one producer-sized proposal, so the share cannot reject every legal
 /// envelope merely because it is large. Local production remains exempt.
@@ -2774,6 +2995,11 @@ struct Engine {
     /// and immutable until removal, so the cached length cannot drift; byte
     /// preflight can sum fixed-size metadata instead of serializing every
     /// retained body for every new arrival.
+    ///
+    /// One envelope per block id, the first to arrive. A later envelope
+    /// with the same id (another proposer signature) never replaces it: it
+    /// is dropped if it was authenticated under the same authority, and
+    /// otherwise waits in the orphan pool until the held one was judged.
     future_blocks: BTreeMap<
         [u8; 32],
         (
@@ -3012,6 +3238,15 @@ struct Engine {
     /// evidence of is asked for over the wire. That is what makes eviction
     /// cheap: the worst case is a round trip, never a missed branch.
     /// Unauthenticated entries are evicted before authenticated ones.
+    ///
+    /// An entry is an ENVELOPE: the pool may hold a few entries with one
+    /// block id that differ in the proposer signature (the id does not
+    /// cover it), within [`ORPHAN_AUTHENTICATED_PER_ID`] and
+    /// [`ORPHAN_UNAUTHENTICATED_PER_ID`]; see `Engine::room_beside_same_id`.
+    /// Besides orphans and blocks parked for their proposer's authority it
+    /// holds envelopes that wait on another envelope with their id (the
+    /// stored one, not yet judged by the transition, or the one held among
+    /// the near-future blocks): `Engine::release_parked_envelopes_of`.
     orphans: VecDeque<(
         [u8; 32],
         BlockEnvelope,
@@ -5290,8 +5525,19 @@ impl Engine {
                     return unchanged(fallback);
                 };
                 if self.reorg_anchors.side.failed_index.contains(&parent) {
-                    // It failed the transition here before: so would this block.
+                    // No envelope with the parent's id passes the transition
+                    // (it failed here before for something the id fixes): so
+                    // no block on it can apply.
                     return DoorKes::Drop;
+                }
+                if !self.canonical.contains(&parent)
+                    && !self.blocks.is_hollow(&parent)
+                    && self.reorg_anchors.side.signature_failed(&parent, &parent_env.proposer_sig)
+                {
+                    // The stored parent is the very envelope the transition
+                    // refused for its proposer signature. Another envelope
+                    // with its id may pass, so this block is not judged by it.
+                    return DoorKes::DropFailedParentSignature(parent);
                 }
                 let Some(grandparent) = self.exact_parent_state(&parent_env.header.parent) else {
                     // Deeper than one block off a held state: judged on
@@ -5315,7 +5561,7 @@ impl Engine {
                     return DoorKes::Defer;
                 }
                 spent = true;
-                match self.transition_on(&grandparent, parent_env) {
+                match self.transition_judged(&grandparent, parent_env) {
                     Ok(post) => Arc::new(post),
                     // The parent can never apply, so neither can this block.
                     // A hollow (body released) or canonical parent failing
@@ -5323,7 +5569,9 @@ impl Engine {
                     Err(_) if self.blocks.is_hollow(&parent) || self.canonical.contains(&parent) => {
                         return DoorKes::Drop;
                     }
-                    Err(_) => return DoorKes::DropFailedParent(parent),
+                    // Only this parent ENVELOPE is refused: see the variant.
+                    Err((BlockFailure::ProposerSignature, _)) => return DoorKes::DropFailedParentSignature(parent),
+                    Err((BlockFailure::Block, _)) => return DoorKes::DropFailedParent(parent),
                 }
             }
         };
@@ -5398,17 +5646,47 @@ impl Engine {
     /// `judged`, and remember that authority so the block is judged again
     /// when it changes (V1-2). Unauthenticated, like every such entry.
     fn park_unjudgeable(&mut self, id: [u8; 32], env: BlockEnvelope, src: Source, judged: Option<[u8; 32]>) {
-        self.park_orphan(id, env, src);
-        if self.orphans.back().is_some_and(|(seen, _, _, _, _)| *seen == id) {
-            self.authority_parked.judged.insert(id, judged);
-            // A record can outlive its block (evicted, or released by its
-            // parent). Never hold more records than the pool has entries.
-            if self.authority_parked.judged.len() > ORPHAN_MAX {
-                let orphans = &self.orphans;
-                self.authority_parked
-                    .judged
-                    .retain(|id, _| orphans.iter().any(|(seen, _, _, _, _)| seen == id));
+        if !self.park_orphan(id, env, src) {
+            return;
+        }
+        // The record is per block id, and the pool may hold other envelopes
+        // with this id (other proposer signatures), parked under whatever
+        // authority the door read then. The authority is a function of the
+        // header, which they share, so one record serves them all, PROVIDED
+        // they were all judged under it: if the record changes here, the
+        // ones parked earlier are judged again now, as
+        // `authority_parked_due` would have had them judged had a block
+        // landed in between.
+        if self.authority_parked.judged.insert(id, judged).is_some_and(|before| before != judged) {
+            // Every waiting entry with this id but the one just parked (the
+            // last): at most the per-id caps.
+            let just_parked = self.orphans.len().saturating_sub(1);
+            let earlier: Vec<usize> = self
+                .orphans
+                .iter()
+                .take(just_parked)
+                .enumerate()
+                .filter(|(_, (seen, _, _, _, _))| *seen == id)
+                .map(|(at, _)| at)
+                .collect();
+            let mut moved = Vec::with_capacity(earlier.len());
+            for at in earlier.into_iter().rev() {
+                if let Some(parked) = self.orphans.remove(at) {
+                    moved.push(parked);
+                }
             }
+            for parked in moved.into_iter().rev() {
+                self.orphans_admitted = self.orphans_admitted.saturating_add(1);
+                self.deferred_orphans.push_back(parked);
+            }
+        }
+        // A record can outlive its block (evicted, or released by its
+        // parent). Never hold more records than the pool has entries.
+        if self.authority_parked.judged.len() > ORPHAN_MAX {
+            let orphans = &self.orphans;
+            self.authority_parked
+                .judged
+                .retain(|id, _| orphans.iter().any(|(seen, _, _, _, _)| seen == id));
         }
     }
 
@@ -5547,9 +5825,54 @@ impl Engine {
         prior_authentication: Option<AuthenticatedBlockAdmission>,
     ) -> (Verdict, Option<([u8; 32], bool)>) {
         let id = *env.block_id().as_bytes();
-        if self.blocks.contains_key(&id) || self.canonical.contains(&id) {
+        if self.canonical.contains(&id) {
             // Already known: a duplicate is an honest race, not a violation,
             // and it is not this node's job to relay it a second time.
+            return (Verdict::Ignore, None);
+        }
+        if let Some(held) = self.blocks.get(&id) {
+            // Already known, IF it is this envelope or one that is as good.
+            // The id is the hash of the header alone, and the store holds
+            // one envelope per id; another envelope with this id carries
+            // another proposer signature and nothing else.
+            //
+            // - The stored one passed the transition: it is an envelope the
+            //   consensus rules accept, and a second one adds nothing.
+            // - The same signature: an exact repeat.
+            // - No envelope with this id passes the transition (it failed
+            //   before for something the id fixes): nothing to hold.
+            if self.blocks.is_validated(&id)
+                || held.proposer_sig == env.proposer_sig
+                || self.reorg_anchors.side.failed_index.contains(&id)
+            {
+                return (Verdict::Ignore, None);
+            }
+            // Otherwise the stored envelope was admitted on this door's
+            // word alone, and the door judges a proposer on the state it
+            // holds for the parent, which need not be the parent's own
+            // post-state (see `SideValidation::failed`). "Already known"
+            // here used to forget the envelope the consensus rules accept
+            // whenever another one with its id was stored first. This one
+            // is judged like any block instead; it never replaces the
+            // stored one unjudged (see where the block is stored, below).
+            if self.reorg_anchors.side.signature_failed(&id, &held.proposer_sig) {
+                // The stored envelope is one the transition already refused
+                // for its proposer signature (the door does not store such
+                // an envelope again; this is one that got back otherwise).
+                // It can never apply: it leaves, this one is judged as the
+                // only one, and what waited on the stored one's verdict
+                // under this id is judged again.
+                self.blocks.remove(&id);
+                self.release_parked_envelopes_of(&id);
+            }
+        }
+        // An envelope the transition already refused for its proposer
+        // signature, on its parent's own post-state, is refused again by
+        // any second run: it is not stored again, so it can neither take
+        // the id from an envelope that can pass nor be judged again. One
+        // hash, and only for an id with such an entry. `Ignore`: the peer
+        // relaying it may hold a head that cannot tell.
+        if self.reorg_anchors.side.signature_failed(&id, &env.proposer_sig) {
             return (Verdict::Ignore, None);
         }
         // Parked entries have already traversed admission. Suppress exact
@@ -5785,9 +6108,24 @@ impl Engine {
                 DoorKes::DropFailedParent(parent) => {
                     // As the side-branch fold does with a block that fails
                     // the transition (it is never canonical or hollow here).
-                    self.blocks.remove(&parent);
-                    self.reorg_anchors.side.remember_failed(parent);
+                    self.side_block_failed(parent, BlockFailure::Block, true);
                     return (Verdict::Ignore, None);
+                }
+                DoorKes::DropFailedParentSignature(parent) => {
+                    // Likewise, but only that parent ENVELOPE is refused
+                    // (never canonical or hollow here either). This block
+                    // may be one the consensus rules accept, on another
+                    // envelope with the parent's id, so it is not dropped:
+                    // with the refused envelope gone its parent is a block
+                    // this node does not hold, and it is judged again as
+                    // such (held in the orphan pool, where an authenticated
+                    // one asks for the gap). Once: nothing is stored under
+                    // the parent's id during this call.
+                    self.side_block_failed(parent, BlockFailure::ProposerSignature, true);
+                    if self.blocks.contains_key(&parent) {
+                        return (Verdict::Ignore, None);
+                    }
+                    return self.ingest_one_deferred(env, src, prior_authentication);
                 }
             };
         let authority = bloch_pos_committee::kes::authority_fingerprint(
@@ -5907,6 +6245,20 @@ impl Engine {
         let Some(authenticated_authority) = authority else {
             return (Verdict::Ignore, None);
         };
+        // An envelope with this id that verified under this very authority
+        // was run through the transition on the parent's own post-state and
+        // refused for its proposer signature. So this authority is not the
+        // one the transition judges this block's proposer by, and this
+        // envelope, which verifies under it too, fails the same step (see
+        // `SideValidation::authority_failed`). Not stored and not held: the
+        // holder of a key this door accepts gets one failing envelope per
+        // id and authority judged, however many signatures it makes, and
+        // the id stays free for the envelope that can pass (which does NOT
+        // verify under this authority, and is held for its own by the
+        // paths above).
+        if self.reorg_anchors.side.authority_failed(&id, &authenticated_authority) {
+            return (Verdict::Ignore, None);
+        }
         let authenticated = AuthenticatedBlockAdmission::new(&env, &authenticated_authority);
 
         if !self.admit_proposal_variant(
@@ -5990,6 +6342,24 @@ impl Engine {
         // Authenticated near-future blocks must not enter fork choice until
         // their signed slot. Bound both count and payload memory (EN-05).
         if src.bounded_by_wall_clock() && self.live && env.header.slot > self.wall_slot() {
+            if let Some((_, _, held_proof, _)) = self.future_blocks.get(&id) {
+                // Another envelope with this id already waits for the slot
+                // (an exact repeat was answered above). The map holds one
+                // per id, and inserting here used to REPLACE the held one
+                // with whichever came later. Held entries stay as they are.
+                // Authenticated under the same authority, the two are
+                // interchangeable (both pass the transition's step 7 or
+                // neither does) and this one is dropped; under another
+                // authority it is kept in the orphan pool, within its
+                // bounds, and judged when the held one has been
+                // (`release_future_blocks`, `side_block_failed`).
+                let interchangeable =
+                    held_proof.as_ref().is_some_and(|held| held.pubkey_sha3 == authenticated.pubkey_sha3);
+                if !interchangeable {
+                    self.park_envelope(id, env, src, Some(authenticated), false);
+                }
+                return (Verdict::Ignore, None);
+            }
             // Cache the exact canonical length with the immutable envelope.
             // Re-encoding every retained body here made each new future
             // admission allocate and copy up to the complete 16-MiB pool.
@@ -6031,6 +6401,35 @@ impl Engine {
         // catch, symmetric with the attestation hook in `apply_decision`.
         let proposer_index = env.header.proposer_index;
         let proposer_slot = env.header.slot;
+        if let Some(held) = self.blocks.get(&id) {
+            // Another envelope with this id is stored and the transition
+            // has not judged it (see the top of this function): the one
+            // envelope per id is taken. The stored one is never replaced on
+            // this door's word, which is all either of them has.
+            //
+            // If the stored one also verifies under the state that just
+            // authenticated this one, the two are interchangeable (step 7
+            // accepts both or neither) and this one adds nothing. One
+            // verification, paid only by an envelope whose own signature
+            // verified.
+            let interchangeable = bloch_pos_committee::kes::verify_validator(
+                &*judged_state,
+                &bloch_pos_committee::PolicyVerifier::consensus(&self.gossip_verifier, proposer_epoch),
+                proposer_index,
+                proposer_epoch,
+                &held.header.proposal_signing_root(),
+                &held.proposer_sig,
+            ) == Some(true);
+            if !interchangeable {
+                // Otherwise at most one of them passes the transition, and
+                // only the transition can say which. This one waits in the
+                // orphan pool, within its bounds and with its proof, and is
+                // offered to the door again when the stored one fails
+                // (`side_block_failed`). It asks for no gap: there is none.
+                self.park_envelope(id, env, src, Some(authenticated), false);
+            }
+            return (Verdict::Ignore, None);
+        }
         self.observe_proposer_equivocation(&env);
         self.blocks.insert(id, env);
         self.note_sync_rewind_yield(proposer_slot);
@@ -6055,12 +6454,15 @@ impl Engine {
     /// Park a block whose parent is unknown or whose proposer this node
     /// cannot check. Only one whose proposer signature verified
     /// (`authentication` is `Some`) asks the mesh for the gap (P2P-6).
+    /// Returns whether the envelope is now held.
     ///
-    /// Deduplicated by id across both waiting and ready-to-promote tails, so a
-    /// mesh that hands the same orphan back on every heartbeat occupies one
-    /// slot rather than the whole pool.
-    fn park_orphan(&mut self, id: [u8; 32], env: BlockEnvelope, src: Source) {
-        self.park_orphan_authenticated(id, env, src, None);
+    /// Deduplicated by ENVELOPE (block id and proposer signature) across
+    /// both waiting and ready-to-promote tails, so a mesh that hands the
+    /// same orphan back on every heartbeat occupies one slot rather than
+    /// the whole pool. See [`Self::room_beside_same_id`] for another
+    /// envelope with a held id.
+    fn park_orphan(&mut self, id: [u8; 32], env: BlockEnvelope, src: Source) -> bool {
+        self.park_envelope(id, env, src, None, false)
     }
 
     fn park_orphan_authenticated(
@@ -6069,11 +6471,112 @@ impl Engine {
         env: BlockEnvelope,
         src: Source,
         authentication: Option<AuthenticatedBlockAdmission>,
-    ) {
-        if self.orphans.iter().any(|(seen, _, _, _, _)| *seen == id)
-            || self.deferred_orphans.iter().any(|(seen, _, _, _, _)| *seen == id)
+    ) -> bool {
+        let asks_for_gap = authentication.is_some();
+        self.park_envelope(id, env, src, authentication, asks_for_gap)
+    }
+
+    /// Whether the pool may take one more envelope with block id `id`
+    /// beside the ones it holds for it, making room where the rules say so.
+    ///
+    /// The pool used to hold ONE envelope per id, the first to arrive. An
+    /// id is the hash of the header alone, so that let any envelope with a
+    /// block's header keep out the one its proposer signed: a parked copy
+    /// nobody signed (which costs its sender nothing wherever a failed
+    /// signature is parked, not refused) made the signed block unparkable,
+    /// so it never asked for its gap and was not there when its parent
+    /// landed; and an envelope parked for its proposer's authority kept out
+    /// the one a later authority would have accepted.
+    ///
+    /// Now, for one id, at most [`ORPHAN_AUTHENTICATED_PER_ID`] envelopes
+    /// whose proposer signature verified and at most
+    /// [`ORPHAN_UNAUTHENTICATED_PER_ID`] whose signature did not, each
+    /// class under its own count so neither keeps the other out:
+    ///
+    /// - authenticated under the same authority, two envelopes are
+    ///   interchangeable (the transition's step 7 accepts both or
+    ///   neither): only the first is held, so the holder of one key takes
+    ///   one place however many signatures it makes;
+    /// - unauthenticated, one per source: a source's later envelope takes
+    ///   the place of its own earlier one (never one that is already
+    ///   queued for the door), so filling the id takes as many sources as
+    ///   there are places;
+    /// - nothing held is ever displaced by another source's envelope with
+    ///   the same id. First come, first held.
+    ///
+    /// Every envelope still counts against the pool's own caps
+    /// ([`ORPHAN_MAX`], the byte caps, the per-source shares), which are
+    /// unchanged: this bounds how much of them one id can take, it adds
+    /// nothing to what the pool may hold.
+    fn room_beside_same_id(
+        &mut self,
+        id: &[u8; 32],
+        src: Source,
+        authentication: Option<&AuthenticatedBlockAdmission>,
+    ) -> bool {
+        type Parked = ([u8; 32], BlockEnvelope, Source, Option<AuthenticatedBlockAdmission>, usize);
+        let held = |authenticated: bool| {
+            self.orphans
+                .iter()
+                .chain(self.deferred_orphans.iter())
+                .filter(|(seen, _, _, proof, _)| seen == id && proof.is_some() == authenticated)
+                .count()
+        };
+        match authentication {
+            Some(proof) => {
+                let interchangeable = self
+                    .orphans
+                    .iter()
+                    .chain(self.deferred_orphans.iter())
+                    .any(|(seen, _, _, held, _)| {
+                        seen == id && held.as_ref().is_some_and(|held| held.pubkey_sha3 == proof.pubkey_sha3)
+                    });
+                !interchangeable && held(true) < ORPHAN_AUTHENTICATED_PER_ID
+            }
+            None => {
+                if src.bounded_by_wall_clock() {
+                    let own = |(seen, _, held_source, proof, _): &Parked| {
+                        seen == id && proof.is_none() && held_source.same_retention_share(src)
+                    };
+                    if self.deferred_orphans.iter().any(own) {
+                        return false;
+                    }
+                    if let Some(at) = self.orphans.iter().position(own) {
+                        self.orphans.remove(at);
+                        self.orphans_evicted = self.orphans_evicted.saturating_add(1);
+                        return true;
+                    }
+                }
+                held(false) < ORPHAN_UNAUTHENTICATED_PER_ID
+            }
+        }
+    }
+
+    /// Hold `env` in the orphan pool, within every bound of the pool, and
+    /// say whether it is held. `asks_for_gap`: latch the sync request an
+    /// authenticated orphan makes (P2P-6); false for an envelope that is
+    /// held although its parent is known (one waiting on another envelope
+    /// with its id).
+    fn park_envelope(
+        &mut self,
+        id: [u8; 32],
+        env: BlockEnvelope,
+        src: Source,
+        authentication: Option<AuthenticatedBlockAdmission>,
+        asks_for_gap: bool,
+    ) -> bool {
+        // An exact repeat takes no place.
+        if self
+            .orphans
+            .iter()
+            .chain(self.deferred_orphans.iter())
+            .any(|(seen, held, _, _, _)| *seen == id && held.proposer_sig == env.proposer_sig)
         {
-            return;
+            return false;
+        }
+        // Another envelope with a held id.
+        if !self.room_beside_same_id(&id, src, authentication.as_ref()) {
+            return false;
         }
         // Promotion must not reopen a source's share: count both the blocked
         // and ready FIFOs. This is retention fairness only; dropping at the
@@ -6086,7 +6589,7 @@ impl Engine {
                 >= ORPHANS_PER_SOURCE
         {
             self.orphans_evicted = self.orphans_evicted.saturating_add(1);
-            return;
+            return false;
         }
         // Charge exact codec bytes only after deduplication and the cheaper
         // entry-count share. The length helper does not allocate another
@@ -6099,7 +6602,7 @@ impl Engine {
                 .fold(0usize, |sum, (_, _, _, _, bytes)| sum.saturating_add(*bytes));
             if !retention_bytes_fit(source_bytes, retained_bytes, ORPHAN_BYTES_PER_SOURCE) {
                 self.orphans_evicted = self.orphans_evicted.saturating_add(1);
-                return;
+                return false;
             }
         }
         // An internally constructed object larger than the whole budget can
@@ -6107,7 +6610,7 @@ impl Engine {
         // waiting entry and then be refused anyway.
         if retained_bytes > ORPHAN_BYTES_MAX {
             self.orphans_evicted = self.orphans_evicted.saturating_add(1);
-            return;
+            return false;
         }
         // Ready-to-promote work is deliberately immutable under new
         // admission. If it leaves no possible room for this entry, refuse
@@ -6118,7 +6621,7 @@ impl Engine {
             || !retention_bytes_fit(deferred_bytes, retained_bytes, ORPHAN_BYTES_MAX)
         {
             self.orphans_evicted = self.orphans_evicted.saturating_add(1);
-            return;
+            return false;
         }
         // Compute the combined byte charge once. Re-summing both queues after
         // every FIFO pop made one admissible large orphan turn a full
@@ -6155,18 +6658,18 @@ impl Engine {
                 self.orphans_evicted = self.orphans_evicted.saturating_add(1);
             } else {
                 self.orphans_evicted = self.orphans_evicted.saturating_add(1);
-                return;
+                return false;
             }
         }
-        let authenticated = authentication.is_some();
         self.orphans.push_back((id, env, src, authentication, retained_bytes));
         // The gap is real and the sync loop is the thing that closes it —
         // but only a verified proposer signature makes it real. An
         // unauthenticated envelope is held so it can be judged if its branch
         // arrives; it does not get to request history on its own word.
-        if authenticated {
+        if asks_for_gap {
             self.needs_sync = true;
         }
+        true
     }
 
     /// Hold a block whose proposer signature was not checked only because
@@ -6174,13 +6677,9 @@ impl Engine {
     /// unauthenticated under the orphan pool's own count and byte shares, and
     /// [`Self::requeue_budget_parked_blocks`] re-offers it next slot.
     fn park_budget_limited_block(&mut self, id: [u8; 32], env: BlockEnvelope, src: Source) {
-        if self.orphans.iter().any(|(seen, _, _, _, _)| *seen == id)
-            || self.deferred_orphans.iter().any(|(seen, _, _, _, _)| *seen == id)
-        {
-            return;
-        }
-        self.park_orphan(id, env, src);
-        if self.orphans.back().is_some_and(|(seen, _, _, _, _)| *seen == id) {
+        // Held beside another envelope with its id like any other
+        // (`park_envelope`): only an exact repeat takes no place.
+        if self.park_orphan(id, env, src) {
             self.gossip_verifier.note_budget_parked_block(self.wall_slot(), id, ORPHAN_MAX);
         }
     }
@@ -6188,15 +6687,94 @@ impl Engine {
     /// Move blocks parked by a spent allowance in a slot before `slot` to the
     /// ready-to-promote tail. Promotion repeats the whole door, including the
     /// proposer signature, under the renewed allowance.
+    ///
+    /// The record is per block id, so every waiting envelope with the id
+    /// is moved (at most [`ORPHAN_AUTHENTICATED_PER_ID`] plus
+    /// [`ORPHAN_UNAUTHENTICATED_PER_ID`]): moving only the first one found
+    /// could leave the very envelope the allowance refused behind another
+    /// with its id.
     fn requeue_budget_parked_blocks(&mut self, slot: u64) {
         for id in self.gossip_verifier.take_budget_parked_blocks_before(slot) {
-            let Some(at) = self.orphans.iter().position(|(seen, _, _, _, _)| *seen == id) else {
-                continue;
-            };
-            if let Some(parked) = self.orphans.remove(at) {
+            while let Some(at) = self.orphans.iter().position(|(seen, _, _, _, _)| *seen == id) {
+                let Some(parked) = self.orphans.remove(at) else { break };
                 self.deferred_orphans.push_back(parked);
             }
         }
+    }
+
+    /// Queue every waiting envelope with block id `id` for the door again.
+    ///
+    /// Called when the door has an answer for that id that it did not have
+    /// when they were parked: the stored envelope with the id failed the
+    /// transition and left the store ([`Self::side_block_failed`]), or the
+    /// near-future block with the id was released and is not stored
+    /// ([`Self::release_future_blocks`]). An envelope held only because
+    /// the one place of its id was taken has no other event to release it.
+    /// Bounded by the per-id caps; each promotion runs the whole door.
+    fn release_parked_envelopes_of(&mut self, id: &[u8; 32]) {
+        while let Some(at) = self.orphans.iter().position(|(seen, _, _, _, _)| seen == id) {
+            let Some(parked) = self.orphans.remove(at) else { break };
+            // Queued, so no longer wanted (as `rejudge_parked_on`).
+            self.reorg_anchors.side.wanting.remove(&parked.0);
+            self.orphans_admitted = self.orphans_admitted.saturating_add(1);
+            self.deferred_orphans.push_back(parked);
+        }
+    }
+
+    /// A stored, non-canonical block was run through the state transition
+    /// on its parent's own post-state and failed it: it leaves the store,
+    /// the verdict is remembered as exactly as it is known
+    /// ([`SideValidation::failed`]), and the envelopes parked under its id
+    /// are offered to the door again.
+    ///
+    /// `remember_block`: whether a refusal the block id fixes is remembered
+    /// (the side-branch fold and the block door do; `advance` and
+    /// `do_reorg` never did, and still do not). A refused proposer
+    /// signature is always remembered, as that envelope and not as the id.
+    fn side_block_failed(&mut self, id: [u8; 32], failure: BlockFailure, remember_block: bool) {
+        if self.canonical.contains(&id) {
+            // Never reached: every caller names a block beside the chain.
+            // A canonical envelope is never removed from the store.
+            return;
+        }
+        let removed = self.blocks.remove(&id);
+        match (failure, removed) {
+            (BlockFailure::ProposerSignature, Some(env)) => {
+                let authority = self.door_authority_admitting(&env);
+                self.reorg_anchors.side.remember_failed_signature(
+                    id,
+                    proposer_signature_digest(&env.proposer_sig),
+                    authority,
+                );
+            }
+            // Not stored (any more): there is no envelope to name.
+            (BlockFailure::ProposerSignature, None) => {}
+            (BlockFailure::Block, _) if remember_block => self.reorg_anchors.side.remember_failed(id),
+            (BlockFailure::Block, _) => {}
+        }
+        self.release_parked_envelopes_of(&id);
+    }
+
+    /// The authority of the state the block door reads for `env` now
+    /// ([`Self::proposer_authority_state`]), if `env`'s proposer signature
+    /// verifies under it. Asked about an envelope the transition has just
+    /// refused for that signature: `Some` means the door, on that state,
+    /// accepts what the transition refuses for this block
+    /// ([`SideValidation::authority_failed`]). One verification per refused
+    /// envelope, each of which passed the door's own check to be stored.
+    fn door_authority_admitting(&self, env: &BlockEnvelope) -> Option<[u8; 32]> {
+        let epoch = epoch_of(env.header.slot);
+        let state = self.proposer_authority_state(&env.header.parent);
+        let authority = bloch_pos_committee::kes::authority_fingerprint(&*state, env.header.proposer_index, epoch)?;
+        let verifies = bloch_pos_committee::kes::verify_validator(
+            &*state,
+            &bloch_pos_committee::PolicyVerifier::consensus(&self.gossip_verifier, epoch),
+            env.header.proposer_index,
+            epoch,
+            &env.header.proposal_signing_root(),
+            &env.proposer_sig,
+        ) == Some(true);
+        verifies.then_some(authority)
     }
 
     /// Record one authenticated proposal, returning false only when gossip
@@ -6585,9 +7163,18 @@ impl Engine {
             .collect();
         for id in ready {
             if let Some((block, source, authentication, _)) = self.future_blocks.remove(&id) {
+                // Another envelope with this id that arrived while this one
+                // held the id's one place among the near-future blocks
+                // waits in the orphan pool.
+                let another_waits = self.orphans.iter().any(|(seen, _, _, _, _)| *seen == id);
                 let (_, landing) = self.ingest_one_deferred(block, source, authentication);
                 if let Some((landed, grew_registry)) = landing {
                     self.schedule_unblocked_orphans(landed, grew_registry);
+                } else if another_waits {
+                    // Not stored, so nothing else would have that one
+                    // judged (were it stored, the transition's verdict on
+                    // it would: `side_block_failed`).
+                    self.release_parked_envelopes_of(&id);
                 }
             }
         }
@@ -6681,8 +7268,13 @@ impl Engine {
                 // Pure extension: apply in order, no replay needed.
                 let mut progressed = false;
                 for env in &branch {
-                    if !self.apply_canonical(env) {
-                        self.blocks.remove(env.block_id().as_bytes());
+                    if let Err(failure) = self.apply_canonical_judged(env) {
+                        // Removed, as before, and not remembered by id, as
+                        // before. A refused proposer signature is
+                        // remembered as that envelope, and what is parked
+                        // under the id is judged again: see
+                        // `side_block_failed`.
+                        self.side_block_failed(*env.block_id().as_bytes(), failure, false);
                         break;
                     }
                     progressed = true;
@@ -7657,6 +8249,12 @@ impl Engine {
 
     /// Apply one block that extends the current head. True on success.
     fn apply_canonical(&mut self, env: &BlockEnvelope) -> bool {
+        self.apply_canonical_judged(env).is_ok()
+    }
+
+    /// [`Self::apply_canonical`], with a refusal told apart as
+    /// [`BlockFailure`] tells it.
+    fn apply_canonical_judged(&mut self, env: &BlockEnvelope) -> Result<(), BlockFailure> {
         let id = env.block_id();
         let envelope = ProposalEnvelope {
             header: env.header.clone(),
@@ -7668,7 +8266,7 @@ impl Engine {
             Ok(t) => t,
             Err(e) => {
                 crate::net::rejection_log::emit(crate::net::rejection_log::Class::Block, || eprintln!("apply refused: {e}"));
-                return false;
+                return Err(BlockFailure::Block);
             }
         };
         match self
@@ -7819,7 +8417,7 @@ impl Engine {
                 // after all synchronous apply work (including the durable
                 // live append) has completed successfully.
                 self.publish_block_count();
-                true
+                Ok(())
             }
             Err(err) => {
                 crate::metrics::NodeMetrics::inc(&crate::metrics::NODE.blocks_rejected_total);
@@ -7830,7 +8428,7 @@ impl Engine {
                         env.header.slot
                     ));
                 }
-                false
+                Err(BlockFailure::of(&err))
             }
         }
     }
@@ -8384,7 +8982,11 @@ impl Engine {
                         crate::codec::hex8(env.block_id().as_bytes()),
                         env.header.slot
                     ));
-                    self.blocks.remove(env.block_id().as_bytes());
+                    // Removed, as before, and not remembered by id, as
+                    // before. A refused proposer signature is remembered
+                    // as that envelope, and what is parked under the id is
+                    // judged again: see `side_block_failed`.
+                    self.side_block_failed(*env.block_id().as_bytes(), BlockFailure::of(&err), false);
                     // The blocks before the offender each passed the full
                     // transition from the fork point. Their attestations are
                     // verified, so their votes count from now on (FC-1) even
@@ -8532,14 +9134,39 @@ impl Engine {
     /// the same signature-checking verifier, that `apply_canonical` and
     /// `do_reorg` make. Nothing is adopted.
     fn transition_on(&self, pre: &CommittedState, env: &BlockEnvelope) -> Result<CommittedState, String> {
+        self.transition_judged(pre, env).map_err(|(_, why)| why)
+    }
+
+    /// [`Self::transition_on`], with a refusal told apart as the memory of
+    /// failed side blocks needs it ([`BlockFailure`]): the proposer
+    /// signature of this envelope, or something its block id fixes.
+    fn transition_judged(
+        &self,
+        pre: &CommittedState,
+        env: &BlockEnvelope,
+    ) -> Result<CommittedState, (BlockFailure, String)> {
         let envelope = ProposalEnvelope {
             header: env.header.clone(),
             proposer_sig: env.proposer_sig.clone(),
         };
-        let txs = body_transactions(env).map_err(|e| e.to_string())?;
+        // The body is fixed by the header's roots: undecodable for one
+        // envelope with this id, undecodable for all.
+        let txs = body_transactions(env).map_err(|e| (BlockFailure::Block, e.to_string()))?;
         self.tr
             .apply_block(pre, &envelope, &env.body.attestations, &txs)
-            .map_err(|e| format!("{e:?}"))
+            .map_err(|e| (BlockFailure::of(&e), format!("{e:?}")))
+    }
+
+    /// Whether the stored block `id` is remembered as failing the
+    /// transition ([`SideValidation::failed`]): no envelope with its id
+    /// passes, or the STORED envelope is one that was refused for its
+    /// proposer signature. Another envelope stored under an id that only
+    /// has refused signatures is not remembered: it was never judged.
+    fn stored_block_failed(&self, id: &[u8; 32]) -> bool {
+        let side = &self.reorg_anchors.side;
+        side.failed_index.contains(id)
+            || (side.failed_signatures.contains_key(id)
+                && self.blocks.get(id).is_some_and(|env| side.signature_failed(id, &env.proposer_sig)))
     }
 
     /// The stored side branch to validate next: the canonical height it
@@ -8570,14 +9197,14 @@ impl Engine {
         };
         let latch = self.finalized_latch.map_or(0, |(h, _)| usize::try_from(h).unwrap_or(usize::MAX));
         let floor = latch.max(height(&self.state.finality().justified.root));
-        // W2-5: a block that already failed the transition here is not
-        // judged again, and nothing above it is reachable.
-        let failed = &self.reorg_anchors.side.failed_index;
+        // W2-5: a stored block that already failed the transition here is
+        // not judged again, and nothing above it is reachable. "That
+        // block" is the stored ENVELOPE: see `stored_block_failed`.
         type Rank = (usize, usize, std::cmp::Reverse<[u8; 32]>);
         let mut best: Option<(Rank, usize, Vec<[u8; 32]>)> = None;
         for (fork_height, (_, fork)) in self.chain.iter().enumerate().skip(floor) {
             for child in self.blocks.children_of(fork.as_bytes()) {
-                if self.canonical.contains(child) || failed.contains(child) {
+                if self.canonical.contains(child) || self.stored_block_failed(child) {
                     continue;
                 }
                 // Depth-first below `child`. `path` is the branch from the
@@ -8607,7 +9234,7 @@ impl Engine {
                         if let Some(top) = stack.last_mut() {
                             top.1 = next.saturating_add(1);
                         }
-                        if !failed.contains(kid) {
+                        if !self.stored_block_failed(kid) {
                             enter = Some(*kid);
                         }
                         continue;
@@ -8615,7 +9242,7 @@ impl Engine {
                     // Leaving `id`. It ends a branch when it has no stored
                     // child (one that failed before counts as none), or when
                     // the depth limit stops the walk here.
-                    if (kids.iter().all(|kid| failed.contains(kid)) || !within_depth) && unvalidated > 0 {
+                    if (kids.iter().all(|kid| self.stored_block_failed(kid)) || !within_depth) && unvalidated > 0 {
                         let rank: Rank = (proposers.len(), path.len(), std::cmp::Reverse(id));
                         if best.as_ref().is_none_or(|(held, ..)| rank > *held) {
                             best = Some((rank, fork_height, path.clone()));
@@ -8921,7 +9548,7 @@ impl Engine {
                 }
             } else if let Some(id) = path.get(next_side).copied() {
                 let verdict = match self.blocks.get(&id) {
-                    Some(env) => self.transition_on(&state, env),
+                    Some(env) => self.transition_judged(&state, env),
                     None => break,
                 };
                 done = done.saturating_add(1);
@@ -8936,13 +9563,15 @@ impl Engine {
                         stopped_at = Some(id);
                         next_side = next_side.saturating_add(1);
                     }
-                    Err(why) => {
+                    Err((failure, why)) => {
                         crate::net::rejection_log::emit(crate::net::rejection_log::Class::Block, || eprintln!(
                             "side-branch candidate {} invalid: {why}",
                             crate::codec::hex8(&id),
                         ));
-                        self.blocks.remove(&id);
-                        self.reorg_anchors.side.remember_failed(id);
+                        // Removed, remembered as exactly what failed (the
+                        // id, or this envelope's proposer signature), and
+                        // the envelopes parked under its id judged again.
+                        self.side_block_failed(id, failure, true);
                         break;
                     }
                 }
@@ -9040,7 +9669,7 @@ impl Engine {
                 && engine.blocks.is_validated(parent)
                 && !engine.canonical.contains(parent)
                 && !engine.blocks.is_hollow(parent)
-                && !engine.reorg_anchors.side.failed_index.contains(parent)
+                && !engine.stored_block_failed(parent)
         };
         // A recomputation under way is finished first, even once the block
         // that asked for it has been queued (on its grandparent's state):
@@ -9126,7 +9755,7 @@ impl Engine {
             if self.canonical.contains(&id) {
                 break Some(id);
             }
-            if path.len() >= SIDE_BRANCH_MAX_DEPTH || self.reorg_anchors.side.failed_index.contains(&id) {
+            if path.len() >= SIDE_BRANCH_MAX_DEPTH || self.stored_block_failed(&id) {
                 break None;
             }
             let Some(env) = self.blocks.get(&id) else { break None };
