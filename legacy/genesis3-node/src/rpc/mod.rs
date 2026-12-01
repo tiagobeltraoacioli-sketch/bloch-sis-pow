@@ -1250,9 +1250,9 @@ async fn dispatch(method: &str, params: Option<&Value>, state: &AppState) -> Val
         // Namecoin-style light-pool RPCs. The NODE builds + caches the candidate
         // Bloch block (so it owns the exact `block_hash()` the pool commits into
         // the parent Bitcoin coinbase) and accepts the AuxPoW proof back. Merged
-        // mining is INERT until AUXPOW_ACTIVATION_HEIGHT: `validate_pow` fails a
-        // pre-activation auxpow CLOSED, so on mainnet these build a candidate but
-        // the submit is rejected until a coordinated flag-day. See the pool side
+        // mining is active from AUXPOW_ACTIVATION_HEIGHT (8500 on Genesis-3):
+        // `validate_pow` fails a pre-activation auxpow CLOSED, so below that
+        // height these build a candidate but the submit is rejected. See the pool side
         // in pool-proxy/src/mergedmining.rs and docs/MERGED-MINING.md.
         "createauxblock" => {
             let addr = params.and_then(|p| p.get(0)).and_then(|v| v.as_str()).unwrap_or("");

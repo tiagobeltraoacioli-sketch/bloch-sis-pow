@@ -2146,7 +2146,7 @@ const _: () = assert!(
 ///
 /// 1. eUTXO spend witnesses are verified through
 ///    `SignatureVerifier::verify_spend_at_epoch`, whose production
-///    implementation (`bloch_crypto::crypto::verify_at_epoch`) accepts a
+///    implementation (`bloch_crypto::crypto::verify_spend`) accepts a
 ///    suite-0x0003 witness — below the gate it is exactly `verify_with_key`;
 /// 2. each witness's verify term is priced by its own envelope suite
 ///    (`fee_market::eutxo_class_for_keys`) instead of the suite-blind

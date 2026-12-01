@@ -18,8 +18,13 @@
 //!   - Validates checksum on parse
 //!   - Zeroes sensitive data on drop
 //!
-//! Not implemented (intentional):
-//!   - BIP39 passphrase (25th word). User-facing complexity; no clear win.
+//! Limits (intentional):
+//!   - BIP39 passphrase (25th word). Taken only by
+//!     `SeedPhrase::to_seed_bytes_versioned`, and hashed as raw UTF-8 with NO
+//!     NFKD pass. A non-ASCII passphrase therefore gives a different seed here
+//!     than in a normalizing BIP39 tool, this crate's `hd_wallet` included
+//!     (`bip39::Mnemonic::to_seed` normalizes). No wallet entry point in this
+//!     crate passes one (review of 2026-11-27, BC-11).
 //!   - Multi-language wordlists. English only for v0.5.4; consider for v0.6.
 
 use super::errors::WalletError;
@@ -137,8 +142,9 @@ impl SeedPhrase {
     /// `bloch_pq_vault::derive_new_vault_keys`). Pinned to the official vectors in
     /// the tests below.
     ///
-    /// The optional BIP39 passphrase ("25th word") is not implemented, so the
-    /// salt is the bare `"mnemonic"`. The phrase is hashed as UTF-8 with no
+    /// This entry point takes no BIP39 passphrase ("25th word"), so the salt
+    /// is the bare `"mnemonic"`; [`Self::to_seed_bytes_versioned`] takes one,
+    /// with the limit stated in the module header. The phrase is hashed as UTF-8 with no
     /// explicit NFKD pass: every phrase here comes from `bip39::Mnemonic` over
     /// the English wordlist, which is ASCII and hence already NFKD. Adding a
     /// non-ASCII wordlist (see the module header) would make normalization

@@ -53,7 +53,8 @@ mainnet = []
 # AUXPOW_ACTIVATION_HEIGHT to 0 (core/mod.rs) so a LOCAL, off-mainnet build
 # accepts merged-mined (AuxPoW) blocks — for exercising the end-to-end BTC↔Bloch
 # dual-mining loop against `bitcoind -regtest`. A mainnet artifact NEVER enables
-# it (default keeps AUXPOW_ACTIVATION_HEIGHT = u64::MAX, merged mining INERT).
+# it (the default is AUXPOW_ACTIVATION_HEIGHT = 8500, the height merged mining
+# activated at on Genesis-3, a chain that is now closed; see core/mod.rs).
 auxpow-rehearsal = []
 
 [dependencies]

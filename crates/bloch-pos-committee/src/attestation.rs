@@ -165,7 +165,7 @@ pub trait SignatureVerifier {
     /// inputs, V2 key-table entries) — once `params::hf3_slh_suite_active`
     /// holds; below that gate it calls [`Self::verify_with_key`] directly, so
     /// no implementation can change a pre-HF3 verdict. The production
-    /// verifier maps it to `bloch_crypto::crypto::verify_at_epoch`, which
+    /// verifier maps it to `bloch_crypto::crypto::verify_spend`, which
     /// additionally accepts suite 0x0003 (SLH-DSA-SHAKE-128s ‖ Falcon-1024,
     /// both halves). Validator keys (attestations, proposals, deposits,
     /// funded flows) stay on `verify_with_key`: HF3 opens the suite for

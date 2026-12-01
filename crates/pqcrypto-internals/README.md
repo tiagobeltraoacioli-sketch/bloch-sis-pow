@@ -45,11 +45,19 @@ change for any external consumer of this internal fork; every workspace caller
 was inventoried and migrated. Do not put signing operations under deterministic
 key-generation scopes.
 
-CR-08 remains **partial**: `rand_chacha` 0.9 exposes no guaranteed zeroization
-of its opaque RNG state. Removing an entry drops it but does not promise to
-wipe its internal key, buffered output or compiler copies. This patch does not
-use layout-dependent unsafe wiping or replace the derivation stream. Aborts
-and forced termination do not execute scope destructors.
+When a scope ends (return, unwind or thread exit) its generator is overwritten
+before it is freed: `wipe_rng` stores a complete zero-seeded `ChaCha20Rng` over
+the old value with a volatile write, so the key, the counter and the buffered
+keystream block are gone (review of 2026-11-25; `rand_chacha` 0.9 itself offers
+no erasure). The generator lives in one heap allocation for its whole life.
+`seeded_rng_active()` reports whether a scope is active on the current thread;
+the wallet's signing entry points use it to refuse to sign under a seed.
+
+CR-08 remains **partial** in what that wipe cannot reach: the caller's own copy
+of the seed, any stack temporary the generator is built in before it is moved
+to the heap, and compiler copies. The wipe stores a valid value of the type, so
+it assumes nothing about the type's layout, and the derivation stream is
+unchanged. Aborts and forced termination do not execute scope destructors.
 
 ## Validation
 

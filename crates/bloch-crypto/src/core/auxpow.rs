@@ -16,14 +16,25 @@
 //!      appearing exactly once, whose `aux_root` folds from this Bloch block
 //!      hash via the (single-chain) chain merkle branch.
 //!
-//! **NOT YET CONSENSUS-WIRED.** This is the verifier + its tests; accepting an
-//! AuxPoW block into the chain is a flag-day consensus change (an activation
-//! height), wired separately, exactly like the earlier SHA-256d-LE fork.
+//! **CONSENSUS-WIRED on Genesis-3 from height 8500** (2026-08-01): block
+//! validation accepts an AuxPoW proof from `AUXPOW_ACTIVATION_HEIGHT`
+//! (core/mod.rs) and fails one below it closed. Genesis-3 is closed; the
+//! proof-of-stake chain has no AuxPoW and does not import this module.
 //!
 //! Honest caveat: merged mining only secures Bloch with the FRACTION of BTC
 //! hashrate that opts in, and lets a large BTC miner attack at ~zero marginal
 //! cost — for a young chain this can worsen the 51% risk, not fix it. It is a
 //! bootstrap lever, not a security guarantee.
+//!
+//! Known limit (review of 2026-11-27, BC-04): nothing here requires the parent
+//! to be a FOREIGN chain. `AUXPOW_CHAIN_ID` enters only the expected-slot
+//! formula; the parent header's version and chain are never inspected and the
+//! coinbase is scanned for the marker, not parsed. A native Bloch header has
+//! the same 80-byte layout, merkle rule and target rule, so by reading (no
+//! proof of concept was run) one Bloch block could serve as the parent of
+//! another. Not corrected: the only chain that
+//! used this verifier is closed, and a rule change would alter the verdict on
+//! its history. Anyone reusing this verifier must add that check first.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
