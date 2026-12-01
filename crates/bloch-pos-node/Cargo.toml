@@ -162,3 +162,8 @@ pqcrypto-internals = { path = "../pqcrypto-internals" }
 pqcrypto-mldsa = { version = "=0.1.2", features = ["avx2", "neon", "std"] }
 pqcrypto-traits = "0.3"
 bloch-mldsa-clean = { path = "../bloch-mldsa-clean" }
+# The browser wallet's suite-0x0003 module, natively: this crate's mempool door
+# judges the transfers it builds (engine/slh_wallet_module_tests.rs). Tests
+# only; the node binary does not link it.
+bloch-slh-wallet-wasm = { path = "../../tools/slh-wallet-wasm" }
+serde_json = "1"
