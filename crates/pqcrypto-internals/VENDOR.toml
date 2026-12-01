@@ -2,8 +2,9 @@
 #
 # This fork is based on upstream pqcrypto-internals 0.2.11. Local changes
 # include Rust sources, Cargo metadata, the build script and documentation;
-# see README.md. This manifest pins only this repository's recorded cfiles/
-# and include/ baseline, not an independently verified upstream release.
+# see README.md. This manifest pins this repository's recorded cfiles/ and
+# include/ baseline; `[meta] upstream_crate_sha256` names the upstream release
+# that baseline is compared with (see the end of this header).
 #
 # The recorded baseline provides an integrity tripwire — otherwise nothing
 # would notice if one of these files were edited, replaced, or corrupted by a
@@ -18,12 +19,24 @@
 # to change (a deliberate upstream sync), update BOTH the file and this
 # manifest in the same commit, with the reason in the commit message.
 #
+# The match with upstream is a separate, repeatable step (review of
+# 2026-11-27, I3): `scripts/check-pqcrypto-internals-upstream.py` requires a
+# copy of the upstream release to hash to `upstream_crate_sha256` below, then
+# requires every pin here to equal the same file inside that release and the
+# two file sets to be equal. A vendor bump must therefore name a release that
+# really holds the new bytes. Run it on every change to this file. It is not
+# part of `cargo test`, which must not need the network.
+#
 # Format: one [[file]] table per vendored path, relative to this crate's root.
 
 [meta]
 # Upstream this fork is based on (see README.md).
 upstream_crate = "pqcrypto-internals"
 upstream_version = "0.2.11"
+# SHA-256 of pqcrypto-internals-0.2.11.crate as served by crates.io: the
+# `cksum` the crates.io index publishes for that version. Compared on
+# 2026-12-01: all 23 files pinned below are byte-identical to that release.
+upstream_crate_sha256 = "b4a326caf27cbf2ac291ca7fd56300497ba9e76a8cc6a7d95b7a18b57f22b61d"
 generated_by = "scripted sha256 over cfiles/ and include/, recorded in this file"
 
 [[file]]

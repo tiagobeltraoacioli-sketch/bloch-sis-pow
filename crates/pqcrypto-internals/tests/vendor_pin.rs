@@ -58,7 +58,17 @@ fn hex_encode(bytes: &[u8]) -> String {
 
 #[derive(serde::Deserialize)]
 struct VendorManifest {
+    meta: Meta,
     file: Vec<PinnedFile>,
+}
+
+/// The upstream release the pinned baseline is compared with by
+/// `scripts/check-pqcrypto-internals-upstream.py` (review I3).
+#[derive(serde::Deserialize)]
+struct Meta {
+    upstream_crate: String,
+    upstream_version: String,
+    upstream_crate_sha256: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -118,4 +128,26 @@ fn vendor_toml_file_list_matches_disk_exactly() {
 
     assert!(unpinned.is_empty(), "file(s) under cfiles//include/ with NO VENDOR.toml pin: {:?}", unpinned);
     assert!(missing.is_empty(), "VENDOR.toml pins file(s) that no longer exist: {:?}", missing);
+}
+
+/// Review I3: the manifest must keep naming the upstream release its pins are
+/// compared with. Without `upstream_crate_sha256` the comparison script has
+/// nothing to hold a vendor bump to, and the pins are a tripwire only. The
+/// comparison itself needs the release file and is not run here.
+#[test]
+fn vendor_toml_names_the_upstream_release_it_is_compared_with() {
+    let meta = load_manifest().meta;
+    assert_eq!(meta.upstream_crate, "pqcrypto-internals");
+    assert!(
+        !meta.upstream_version.is_empty()
+            && meta.upstream_version.chars().all(|c| c.is_ascii_digit() || c == '.'),
+        "upstream_version must be a plain release number, got {:?}",
+        meta.upstream_version
+    );
+    assert!(
+        meta.upstream_crate_sha256.len() == 64
+            && meta.upstream_crate_sha256.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')),
+        "upstream_crate_sha256 must be 64 lowercase hex digits, got {:?}",
+        meta.upstream_crate_sha256
+    );
 }

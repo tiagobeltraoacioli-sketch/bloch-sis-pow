@@ -18,10 +18,16 @@ The fork is **not** limited to `src/lib.rs`. This checkout contains:
 
 `VENDOR.toml` pins only the files under `cfiles/` and `include/`. Its test checks
 file contents and the file set against this repository's recorded baseline.
-It does not prove equivalence to an authenticated upstream release, cover
-`build.rs` or `Cargo.toml`, or establish algorithm conformance. No external
-upstream comparison or new cryptographic known-answer certification is claimed
-by the CR-09 correction. See `NOTICE` for attribution and licensing basis.
+The test alone does not prove equivalence to an upstream release: a commit
+that changes a file and its pin together keeps it green. That comparison is a
+separate step, `scripts/check-pqcrypto-internals-upstream.py`, which requires
+the upstream `.crate` to hash to `[meta] upstream_crate_sha256` (the checksum
+the crates.io index publishes for 0.2.11) and every pin to equal the same file
+inside it. Run on 2026-12-01: all 23 pinned files are byte-identical to
+upstream 0.2.11. Neither step covers `build.rs`, `Cargo.toml` or the Rust
+sources, which are this fork's own, or establishes algorithm conformance; no
+new cryptographic known-answer certification is claimed. See `NOTICE` for
+attribution and licensing basis.
 
 ## Scoped deterministic generation (CR-08)
 
