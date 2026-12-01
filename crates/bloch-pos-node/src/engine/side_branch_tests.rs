@@ -181,7 +181,7 @@ fn a_heavier_branch_this_node_cannot_weigh_by_gossip_is_validated_and_adopted() 
 /// never-applied side branch of `len` valid blocks on the fork point. One
 /// pool vote holds the head on `a2`, so the side branch is never the
 /// heavier one and nothing but validation touches it.
-fn held_head_with_side_branch(len: u64) -> (Engine, perf_support::TestDir, [u8; 32], Vec<[u8; 32]>) {
+pub(super) fn held_head_with_side_branch(len: u64) -> (Engine, perf_support::TestDir, [u8; 32], Vec<[u8; 32]>) {
     let (mut engine, dir) = perf_support::proposing_engine();
     engine.propose(1);
     let fork_point = *engine.head_id().as_bytes();

@@ -2618,6 +2618,8 @@ pub(crate) use reject_roots::{parse_reject_block_root, ENV_REJECT_BLOCK_ROOTS};
 #[cfg(test)]
 mod side_branch_tests;
 #[cfg(test)]
+mod same_id_envelope_tests;
+#[cfg(test)]
 mod orphaned_head_tests;
 mod kes_local_check;
 #[cfg(test)]

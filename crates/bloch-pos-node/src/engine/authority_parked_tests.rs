@@ -7,7 +7,7 @@ use crate::genesis::ManifestValidator;
 
 /// An engine at block 1 and the real, validly signed block 2 built on it
 /// (produced, then rewound and forgotten).
-fn engine_and_next_block() -> (Engine, perf_support::TestDir, BlockEnvelope) {
+pub(super) fn engine_and_next_block() -> (Engine, perf_support::TestDir, BlockEnvelope) {
     let (mut engine, dir) = perf_support::proposing_engine();
     engine.propose(1);
     let parent = *engine.head_id().as_bytes();
@@ -22,7 +22,7 @@ fn engine_and_next_block() -> (Engine, perf_support::TestDir, BlockEnvelope) {
 
 /// A state whose registry holds another key at index 0: what a head on a
 /// branch with a different registration for that index looks like.
-fn state_with_another_key(engine: &Engine) -> CommittedState {
+pub(super) fn state_with_another_key(engine: &Engine) -> CommittedState {
     let (other_key, _) = bloch_crypto::crypto::generate_keypair_from_seed(&[0x4B; 32]).unwrap();
     let manifest = Manifest {
         genesis_time_ms: engine.manifest.genesis_time_ms,
