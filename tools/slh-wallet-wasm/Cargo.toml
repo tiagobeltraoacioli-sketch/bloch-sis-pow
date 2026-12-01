@@ -1,19 +1,52 @@
 [package]
 name = "bloch-slh-wallet-wasm"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 publish = false
 license = "AGPL-3.0-or-later"
-description = "Browser wallet module for the optional HF3 suite 0x0003 (SLH-DSA-SHAKE-128s + Falcon-1024): seeded keygen, address derivation, bounded signing. Built from the node's own bloch-crypto; consensus-inert until HF3 activates."
+description = "Browser wallet module for the optional HF3 suite 0x0003 (SLH-DSA-SHAKE-128s + Falcon-1024): seeded keygen, address derivation, and a typed review-then-sign builder for the Genesis-4 transfer. Built from the node's own bloch-crypto and bloch-pos-committee; signs no caller-supplied bytes."
 
 [lib]
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 bloch-crypto = { path = "../../crates/bloch-crypto", default-features = false }
+# The transfer type, its canonical encoding, the signing root, the txid and
+# the fee arithmetic: the node's own consensus crate, nothing re-implemented.
+bloch-pos-committee = { path = "../../crates/bloch-pos-committee" }
+# The workspace patches this to the vendored fork (crates/pqcrypto-internals),
+# the same instance bloch-crypto uses; called only to overwrite the seeded RNG
+# slot after key derivation (as tools/l2-deposit-wallet-wasm, review R503-2).
+pqcrypto-internals = "0.2"
 bip39 = "2"
 sha3 = "0.10"
 zeroize = "1"
 hex = "0.4"
 serde_json = "1"
 rand = "0.9"
+
+# THE SIGNING-PLATFORM DECISION (review F2, bloch-crypto 0d092199).
+#
+# bloch-crypto's wallet signing entry points refuse to sign on a target where
+# the constant-time argument of the integer-only Falcon signer has not been
+# reviewed (it needs constant-time 32x32->64 integer multiplication; reviewed
+# on x86_64 and aarch64). wasm32 is not reviewed, and this module exists to
+# sign there, so the build opts in, for the wasm32 target ONLY: a native build
+# of this crate (its tests) stays on the reviewed rule.
+#
+# Why opting in is acceptable for THIS module, and what it does not claim:
+#   * Every browser wallet signer already shipped signs Falcon on wasm32 (the
+#     production core, the delegation and L2 deposit signers); they were built
+#     before the rule existed. This is the same signer on the same platform,
+#     with the decision written down instead of implicit.
+#   * A suite 0x0003 signature needs BOTH halves. The SLH-DSA half is
+#     hash-based and has no secret-dependent multiplication, so a timing leak
+#     of the Falcon key alone does not let anyone spend from the account; it
+#     removes the lattice half's contribution and leaves SLH-DSA-SHAKE-128s.
+#   * The wasm `i64.mul` a browser JIT emits on x86_64 and aarch64 hosts is the
+#     native multiply the review covers; on a 32-bit host, or in an
+#     interpreter tier, it is not. NO constant-time claim is made for wasm32.
+# The module reports the platform (`suite_info.signingPlatform`) so the wallet
+# can say so. Removing these lines makes every signature refuse.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+bloch-crypto = { path = "../../crates/bloch-crypto", default-features = false, features = ["allow-unvetted-signing-arch"] }
