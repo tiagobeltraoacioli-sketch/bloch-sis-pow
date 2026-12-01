@@ -96,6 +96,23 @@ mod wallet_input_budget_tests {
 /// atomic_write(Path::new("/path/to/wallet.json"), b"...json bytes...")?;
 /// ```
 pub fn atomic_write(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp_path = write_synced_temp_sibling(path, contents)?;
+
+    // Atomic rename into place.
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        // Best-effort cleanup of orphan temp file on failure.
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    sync_parent_directory(parent);
+    Ok(())
+}
+
+/// Steps 1 and 2 of [`atomic_write`]: the full contents in a sibling temp
+/// file of `path`, owner-only, fsynced. Returns the temp file's path.
+fn write_synced_temp_sibling(path: &Path, contents: &[u8]) -> io::Result<std::path::PathBuf> {
     // Temp filename: sibling of target. Using PID + time as uniqueness source
     // avoids collisions if multiple Bloch-SIS Protocol processes touch the same path.
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
@@ -112,45 +129,106 @@ pub fn atomic_write(path: &Path, contents: &[u8]) -> io::Result<()> {
     let tmp_name = format!("{}.tmp.{}.{}", file_name.to_string_lossy(), pid, nonce);
     let tmp_path = parent.join(&tmp_name);
 
-    // Write + fsync the temp file.
-    {
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true)
-            .create_new(true);  // explicit: fail if collision
-        // SECURITY (audit M): every current caller writes wallet keystore
-        // material through this helper. Create the file with owner-only
-        // permissions (0600) BEFORE the first secret byte is written, so
-        // there is never a window where the keystore is group/world-readable
-        // under a permissive umask. rename(2) preserves the temp file's mode,
-        // so the final file ends up 0600 as well (including when it replaces
-        // an older, more permissive keystore).
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp_path)?;
-        f.write_all(contents)?;
-        f.sync_all()?; // fsync the data before rename
-    }
-
-    // Atomic rename into place.
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        // Best-effort cleanup of orphan temp file on failure.
+    // Write + fsync the temp file. A failure to CREATE it (a name collision
+    // included) removes nothing: that file is not this call's.
+    let mut f = owner_only_create_new(&tmp_path)?;
+    // fsync the data before it is given its final name
+    if let Err(e) = f.write_all(contents).and_then(|()| f.sync_all()) {
+        drop(f);
         let _ = fs::remove_file(&tmp_path);
         return Err(e);
     }
+    Ok(tmp_path)
+}
 
-    // Best-effort: fsync the parent directory so the rename itself is durable.
-    // Some filesystems (ext4 with default options, APFS) order rename-with-
-    // previous-fsync conservatively already, so failure here is not fatal.
+/// Open `path` for writing, failing if anything already has that name.
+fn owner_only_create_new(path: &Path) -> io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true)
+        .create_new(true);  // explicit: fail if collision
+    // SECURITY (audit M): every current caller writes wallet keystore
+    // material through this helper. Create the file with owner-only
+    // permissions (0600) BEFORE the first secret byte is written, so
+    // there is never a window where the keystore is group/world-readable
+    // under a permissive umask. rename(2) and link(2) preserve the temp
+    // file's mode, so the final file ends up 0600 as well (including when
+    // it replaces an older, more permissive keystore).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+/// Best-effort: fsync the parent directory so the new name itself is durable.
+/// Some filesystems (ext4 with default options, APFS) order rename-with-
+/// previous-fsync conservatively already, so failure here is not fatal.
+fn sync_parent_directory(parent: &Path) {
     #[cfg(unix)]
     {
         if let Ok(dir) = fs::File::open(parent) {
             let _ = dir.sync_all();
         }
     }
+    #[cfg(not(unix))]
+    let _ = parent;
+}
 
+/// Write `contents` to `path` only if NOTHING has that name yet.
+///
+/// [`atomic_write`] replaces its target on purpose (saving a wallet file
+/// again must replace the older copy). A file that holds a newly generated
+/// key is different: replacing another keystore with it destroys the other
+/// key for good. This is the create-new counterpart for that case.
+///
+/// The refusal does not depend on a check made earlier: the complete, fsynced
+/// temp file is given its final name with `link(2)`, which fails with
+/// `AlreadyExists` if anything (a file, a directory, a symlink, dangling or
+/// not) has the name at that instant. Two concurrent writers therefore cannot
+/// both succeed, and the loser's target is untouched. As with
+/// [`atomic_write`], the target is either absent or complete, never partial.
+///
+/// On a filesystem without hard links the name is taken with an exclusive
+/// create instead (`O_EXCL`), which keeps the no-replace guarantee; only the
+/// "never partial" property is lost there (a crash mid-write can leave a
+/// truncated NEW file, never a damaged old one).
+///
+/// # Errors
+///
+/// `io::ErrorKind::AlreadyExists` when the name is taken; otherwise the I/O
+/// error of the failing step. Nothing is left behind on failure.
+pub fn atomic_write_new(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let taken = || io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("{} already exists and was left untouched", path.display()),
+    );
+    // Cheap early answer; the link below is what actually decides.
+    if fs::symlink_metadata(path).is_ok() {
+        return Err(taken());
+    }
+    let tmp_path = write_synced_temp_sibling(path, contents)?;
+    let linked = fs::hard_link(&tmp_path, path);
+    let _ = fs::remove_file(&tmp_path);
+    match linked {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(taken()),
+        Err(_) => {
+            // No hard links here (FAT, some network mounts): take the name
+            // exclusively and write through it.
+            let mut f = owner_only_create_new(path).map_err(|e| {
+                if e.kind() == io::ErrorKind::AlreadyExists { taken() } else { e }
+            })?;
+            if let Err(e) = f.write_all(contents).and_then(|()| f.sync_all()) {
+                // This call created the file, so removing it destroys nothing.
+                drop(f);
+                let _ = fs::remove_file(path);
+                return Err(e);
+            }
+        }
+    }
+    sync_parent_directory(parent);
     Ok(())
 }
 
@@ -231,5 +309,103 @@ mod tests {
         // Only wallet.json should remain — no .tmp.* siblings.
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0], "wallet.json");
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir).unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn atomic_write_new_creates_a_fresh_file_and_leaves_no_temp_files() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("wallet.json");
+        atomic_write_new(&path, b"first keystore").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"first keystore");
+        assert_eq!(names_in(dir.path()), ["wallet.json"]);
+    }
+
+    /// The property the keystore-creating commands rely on: an existing file
+    /// is never replaced, and it is byte-for-byte what it was.
+    #[test]
+    fn atomic_write_new_refuses_an_existing_file_and_leaves_it_untouched() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("wallet.json");
+        fs::write(&path, b"the only copy of a key").unwrap();
+
+        let refusal = atomic_write_new(&path, b"a different key").unwrap_err();
+        assert_eq!(refusal.kind(), io::ErrorKind::AlreadyExists);
+        assert!(refusal.to_string().contains("already exists"), "{refusal}");
+        assert_eq!(fs::read(&path).unwrap(), b"the only copy of a key");
+        assert_eq!(names_in(dir.path()), ["wallet.json"], "no temp file left behind");
+
+        // A second refusal changes nothing either, and the replacing helper
+        // still replaces: the two are deliberately different.
+        assert!(atomic_write_new(&path, b"again").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"the only copy of a key");
+        atomic_write(&path, b"replaced on purpose").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"replaced on purpose");
+    }
+
+    /// The name is what is protected, whatever holds it: a directory, or a
+    /// symlink that points nowhere (which `Path::exists` reports as absent).
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_new_refuses_a_directory_and_a_dangling_symlink() {
+        let dir = TempDir::new().unwrap();
+        let as_dir = dir.path().join("taken-by-a-directory");
+        fs::create_dir(&as_dir).unwrap();
+        assert_eq!(atomic_write_new(&as_dir, b"x").unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert!(as_dir.is_dir());
+
+        let link = dir.path().join("dangling");
+        let elsewhere = dir.path().join("not-created");
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        assert!(!link.exists(), "the fixture is a dangling link");
+        assert_eq!(atomic_write_new(&link, b"x").unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert!(!elsewhere.exists(), "nothing was written through the link");
+        assert_eq!(names_in(dir.path()), ["dangling", "taken-by-a-directory"]);
+    }
+
+    /// The decision is made by the final link, not by the early look: with
+    /// many writers racing for one fresh name exactly one wins, and the file
+    /// holds that writer's complete contents.
+    #[test]
+    fn atomic_write_new_lets_exactly_one_of_many_concurrent_writers_win() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("wallet.json");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8u8)
+            .map(|i| {
+                let (path, barrier) = (path.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    atomic_write_new(&path, &vec![b'a' + i; 4096]).map(|()| i)
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let winners: Vec<u8> = results.iter().filter_map(|r| r.as_ref().ok().copied()).collect();
+        assert_eq!(winners.len(), 1, "{results:?}");
+        for refused in results.iter().filter_map(|r| r.as_ref().err()) {
+            assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists);
+        }
+        assert_eq!(fs::read(&path).unwrap(), vec![b'a' + winners[0]; 4096]);
+        assert_eq!(names_in(dir.path()), ["wallet.json"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_new_creates_owner_only_keystore_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("wallet.json");
+        atomic_write_new(&path, b"{\"cipher\":\"secret keystore bytes\"}").unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "keystore file must be 0600, got {:o}", mode & 0o777);
     }
 }

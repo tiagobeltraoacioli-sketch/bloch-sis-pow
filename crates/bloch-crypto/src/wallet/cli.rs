@@ -84,6 +84,12 @@ enum Cmd {
     New {
         #[arg(long, default_value = "./bloch-wallet.json")]
         output: PathBuf,
+        /// Replace whatever already exists at --output. Without this flag
+        /// `new` refuses when the destination exists: the keystore that is
+        /// replaced is destroyed, and so is the only copy of its key unless
+        /// you kept another.
+        #[arg(long)]
+        overwrite_existing_keystore: bool,
     },
     /// Show address of a keystore
     Address { keystore: PathBuf },
@@ -151,7 +157,12 @@ pub fn main() {
 
     match cli.cmd {
 
-        Cmd::New { output } => {
+        Cmd::New { output, overwrite_existing_keystore } => {
+            // Before any key is generated and before any prompt: running
+            // `new` twice in one directory must not destroy the first key.
+            if let Some(refusal) = keystore_destination_refusal(&output, overwrite_existing_keystore) {
+                err(&refusal);
+            }
             println!("  {}Generating hybrid ML-DSA-65 + Falcon-1024 keypair...{}", MUTED, RESET);
             println!("  {}(post-quantum key generation may take a moment){}",
                 DIM, RESET);
@@ -169,7 +180,7 @@ pub fn main() {
 
             let pw = prompt_new_password();
             println!();
-            let saved = kp.save_encrypted(&output, &pw);
+            let saved = save_new_keystore(&kp, &output, &pw, overwrite_existing_keystore);
             drop(pw);
             match saved {
                 Ok(()) => {
@@ -500,6 +511,55 @@ fn read_disclosure_bundle_with_limit(
     serde_json::from_slice(&bytes).map_err(|error| format!("Bundle parse failed: {}", error))
 }
 
+/// Why `new` must not write to `output`, if it must not: something already
+/// has that name and the user did not ask for it to be replaced.
+///
+/// `new` used to hand the path straight to `atomic_write`, which replaces its
+/// target, so a second `new` in the same directory silently destroyed the
+/// first keystore and the only copy of its key. The destination is looked at
+/// with `symlink_metadata`, so a symlink counts as taken even when it points
+/// nowhere, and an error other than "not found" refuses too: a destination
+/// that cannot be inspected is not known to be free.
+///
+/// This is the early, friendly answer (before key generation and the password
+/// prompts). The write itself decides again ([`save_new_keystore`]).
+fn keystore_destination_refusal(output: &Path, overwrite_existing_keystore: bool) -> Option<String> {
+    if overwrite_existing_keystore {
+        return None;
+    }
+    match std::fs::symlink_metadata(output) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Ok(_) => Some(format!(
+            "{} already exists. Nothing was generated and the file was not touched. `new` does not \
+             replace an existing file: a keystore that is overwritten is gone, with the only copy \
+             of its key. Choose another --output or move the file away; to destroy it on purpose \
+             pass --overwrite-existing-keystore",
+            output.display()
+        )),
+        Err(error) => Some(format!(
+            "cannot tell whether {} already exists ({error}); nothing was generated",
+            output.display()
+        )),
+    }
+}
+
+/// Write a newly generated keystore. Without the explicit flag the file is
+/// created with create-new semantics (`Keypair::save_encrypted_new`), so a
+/// destination that appeared after [`keystore_destination_refusal`] looked,
+/// while the key was generated or the password typed, is still not replaced.
+fn save_new_keystore(
+    keypair: &crate::wallet::Keypair,
+    output: &Path,
+    password: &str,
+    overwrite_existing_keystore: bool,
+) -> Result<(), String> {
+    if overwrite_existing_keystore {
+        keypair.save_encrypted(output, password)
+    } else {
+        keypair.save_encrypted_new(output, password)
+    }
+}
+
 fn load_kp(path: &PathBuf) -> crate::wallet::Keypair {
     let pw = prompt_password(&format!("  {}password:{} ", MUTED, RESET));
     let loaded = crate::wallet::Keypair::load_encrypted(path, &pw);
@@ -634,6 +694,104 @@ fn parse_send_utxos(response: &serde_json::Value) -> Result<Vec<(Vec<u8>, u32, c
             .map_err(|_| "invalid UTXO script hex")?;
         Ok((txid, index, crate::core::TxOutput { value, script_pubkey }))
     }).collect()
+}
+
+/// `new` never replaces an existing keystore unless told to, in so many
+/// words. Before this, a second `new` in one directory destroyed the first
+/// key (the default --output is a fixed name).
+#[cfg(test)]
+mod new_keystore_destination_tests {
+    use super::*;
+
+    const PASSWORD: &str = "correct-horse-battery-9!";
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn new_refuses_an_existing_destination_and_leaves_it_untouched() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let output = dir.path().join("bloch-wallet.json");
+        let first = b"{\"the\":\"only copy of the first key\"}";
+        std::fs::write(&output, first).unwrap();
+
+        // The early answer, given before a key is generated or a password asked.
+        let refusal = keystore_destination_refusal(&output, false).expect("an existing file is refused");
+        assert!(refusal.contains("already exists"), "{refusal}");
+        assert!(refusal.contains("--overwrite-existing-keystore"), "{refusal}");
+        assert!(refusal.contains("was not touched"), "{refusal}");
+
+        // The write decides again by itself (a file that appeared after the
+        // early look), and the first keystore is byte-for-byte what it was.
+        let second = crate::wallet::generate_keypair(true);
+        let refused = save_new_keystore(&second, &output, PASSWORD, false).unwrap_err();
+        assert!(refused.contains("already exists"), "{refused}");
+        assert_eq!(std::fs::read(&output).unwrap(), first);
+        assert_eq!(names_in(dir.path()), ["bloch-wallet.json"], "no temp file left behind");
+    }
+
+    #[test]
+    fn new_succeeds_on_a_fresh_path() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let output = dir.path().join("bloch-wallet.json");
+        assert_eq!(keystore_destination_refusal(&output, false), None);
+        let keypair = crate::wallet::generate_keypair(true);
+        save_new_keystore(&keypair, &output, PASSWORD, false).unwrap();
+        let loaded = crate::wallet::Keypair::load_encrypted(&output, PASSWORD).unwrap();
+        assert_eq!(loaded.address, keypair.address);
+        assert_eq!(loaded.public_key, keypair.public_key);
+        assert_eq!(names_in(dir.path()), ["bloch-wallet.json"]);
+    }
+
+    #[test]
+    fn new_replaces_an_existing_keystore_only_with_the_explicit_flag() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let output = dir.path().join("bloch-wallet.json");
+        let first = crate::wallet::generate_keypair(true);
+        save_new_keystore(&first, &output, PASSWORD, false).unwrap();
+
+        let second = crate::wallet::generate_keypair(true);
+        assert_ne!(first.address, second.address);
+        assert!(keystore_destination_refusal(&output, false).is_some());
+        assert!(save_new_keystore(&second, &output, PASSWORD, false).is_err());
+        assert_eq!(crate::wallet::Keypair::load_encrypted(&output, PASSWORD).unwrap().address, first.address);
+
+        assert_eq!(keystore_destination_refusal(&output, true), None);
+        save_new_keystore(&second, &output, PASSWORD, true).unwrap();
+        assert_eq!(crate::wallet::Keypair::load_encrypted(&output, PASSWORD).unwrap().address, second.address);
+    }
+
+    /// `Path::exists` follows symlinks and calls a dangling one absent; the
+    /// name is taken all the same, and a directory is not a free name either.
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_or_a_directory_at_the_destination_is_refused() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let link = dir.path().join("bloch-wallet.json");
+        std::os::unix::fs::symlink(dir.path().join("nowhere"), &link).unwrap();
+        assert!(!link.exists());
+        assert!(keystore_destination_refusal(&link, false).is_some());
+        let directory = dir.path().join("a-directory");
+        std::fs::create_dir(&directory).unwrap();
+        assert!(keystore_destination_refusal(&directory, false).is_some());
+    }
+
+    #[test]
+    fn the_overwrite_flag_is_off_unless_spelled_out() {
+        let plain = Cli::try_parse_from(["postern-wallet", "new"]).unwrap();
+        assert!(matches!(plain.cmd, Cmd::New { overwrite_existing_keystore: false, .. }));
+        let explicit = Cli::try_parse_from(["postern-wallet", "new", "--overwrite-existing-keystore"]).unwrap();
+        assert!(matches!(explicit.cmd, Cmd::New { overwrite_existing_keystore: true, .. }));
+        // No short or vague spelling destroys a key.
+        for vague in ["--force", "-f", "--overwrite", "--yes"] {
+            assert!(Cli::try_parse_from(["postern-wallet", "new", vague]).is_err(), "{vague}");
+        }
+    }
 }
 
 #[cfg(test)]

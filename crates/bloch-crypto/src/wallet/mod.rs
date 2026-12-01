@@ -1019,6 +1019,25 @@ impl Keypair {
     // ── Keystore ──────────────────────────────────────────────────────────────
 
     pub fn save_encrypted(&self, path: &Path, password: &str) -> Result<(), String> {
+        let json = self.encrypted_keystore_json(password)?;
+        // Sprint T.5 — Audit L-4: atomic write (temp + fsync + rename).
+        crate::util::atomic_write(path, json.as_bytes()).map_err(|e| e.to_string())
+    }
+
+    /// [`Self::save_encrypted`] for a keystore that must not replace anything:
+    /// fails, leaving `path` untouched, if a file, directory or symlink
+    /// already has that name. Use it for a NEWLY GENERATED key, where
+    /// replacing an older keystore would destroy the older key for good;
+    /// `save_encrypted` replaces its target by design. The refusal is decided
+    /// when the file is given its name (`util::atomic_write_new`), not by an
+    /// earlier look, so two concurrent creations cannot both succeed.
+    pub fn save_encrypted_new(&self, path: &Path, password: &str) -> Result<(), String> {
+        let json = self.encrypted_keystore_json(password)?;
+        crate::util::atomic_write_new(path, json.as_bytes()).map_err(|e| e.to_string())
+    }
+
+    /// The encrypted keystore file contents both save paths write.
+    fn encrypted_keystore_json(&self, password: &str) -> Result<String, String> {
         // SECURITY (A4 lows): enforce the SAME blocking password policy as
         // the new-style `EncryptedKeyfile` (length + breach denylist) here
         // too — this legacy path is reachable directly (e.g. the CLI's `New`
@@ -1057,9 +1076,7 @@ impl Keypair {
             created_at:  chrono::Utc::now().to_rfc3339(),
             description: "Bloch-SIS Protocol ML-DSA-65 Keystore v2".into(),
         };
-        let json = serde_json::to_string_pretty(&ks).map_err(|e| e.to_string())?;
-        // Sprint T.5 — Audit L-4: atomic write (temp + fsync + rename).
-        crate::util::atomic_write(path, json.as_bytes()).map_err(|e| e.to_string())
+        serde_json::to_string_pretty(&ks).map_err(|e| e.to_string())
     }
 
     pub fn load_encrypted(path: &Path, password: &str) -> Result<Self, String> {
