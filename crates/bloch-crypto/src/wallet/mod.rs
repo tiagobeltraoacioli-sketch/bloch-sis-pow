@@ -45,6 +45,7 @@ pub mod client;
 pub mod errors;
 pub mod http_rpc;
 pub mod disclosure;
+pub mod slh_account;
 
 pub use seed::{SeedPhrase, SeedVersion};
 pub use errors::WalletError;
@@ -1074,7 +1075,13 @@ impl Keypair {
                     salt: b64::STANDARD.encode(&salt), output_len: 32 },
             },
             created_at:  chrono::Utc::now().to_rfc3339(),
-            description: "Bloch-SIS Protocol ML-DSA-65 Keystore v2".into(),
+            // Free text, not read back by `load_encrypted`. It names the key
+            // it holds: a suite 0x0003 keystore must not call itself ML-DSA.
+            description: if slh_account::is_account_key(&self.public_key) {
+                "Bloch-SIS Protocol SLH-DSA-SHAKE-128s + Falcon-1024 (suite 0x0003) Keystore v2"
+            } else {
+                "Bloch-SIS Protocol ML-DSA-65 Keystore v2"
+            }.into(),
         };
         serde_json::to_string_pretty(&ks).map_err(|e| e.to_string())
     }

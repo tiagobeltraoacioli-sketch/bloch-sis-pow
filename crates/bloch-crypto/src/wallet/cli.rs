@@ -90,6 +90,21 @@ enum Cmd {
         /// you kept another.
         #[arg(long)]
         overwrite_existing_keystore: bool,
+        /// Signature suite of the new key. `standard` (the default):
+        /// ML-DSA-65 + Falcon-1024, suite 0x0001. `slh-dsa-falcon`:
+        /// SLH-DSA-SHAKE-128s + Falcon-1024, suite 0x0003 (the "Vault" account
+        /// type of the Postern wallet): hash-based plus lattice, slower to
+        /// sign, larger signatures, higher fees, and its own 24-word recovery
+        /// phrase. Created only after the Genesis-4 node at --rpc confirms
+        /// the network accepts the suite.
+        #[arg(long, value_enum, default_value_t = SuiteChoice::Standard)]
+        suite: SuiteChoice,
+        /// Create a suite 0x0003 key although the node at --rpc did NOT
+        /// confirm that its network accepts that suite (offline, an older
+        /// node, or the suite is inactive there). Coins sent to the address
+        /// CANNOT BE SPENT on a network where the suite is not active.
+        #[arg(long)]
+        allow_unconfirmed_suite_activation: bool,
     },
     /// Show address of a keystore
     Address { keystore: PathBuf },
@@ -151,17 +166,40 @@ enum Cmd {
     },
 }
 
+/// The signature suite `new` creates a key for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum SuiteChoice {
+    /// ML-DSA-65 + Falcon-1024 (suite 0x0001), the default
+    #[value(name = "standard", alias = "ml-dsa-falcon", alias = "0x0001")]
+    Standard,
+    /// SLH-DSA-SHAKE-128s + Falcon-1024 (suite 0x0003)
+    #[value(name = "slh-dsa-falcon", alias = "vault", alias = "0x0003")]
+    SlhDsaFalcon,
+}
+
 pub fn main() {
     let cli = Cli::parse();
     banner();
 
     match cli.cmd {
 
-        Cmd::New { output, overwrite_existing_keystore } => {
+        Cmd::New { output, overwrite_existing_keystore, suite, allow_unconfirmed_suite_activation } => {
             // Before any key is generated and before any prompt: running
             // `new` twice in one directory must not destroy the first key.
             if let Some(refusal) = keystore_destination_refusal(&output, overwrite_existing_keystore) {
                 err(&refusal);
+            }
+            if suite == SuiteChoice::SlhDsaFalcon {
+                slh_new::run(
+                    cli.testnet, &cli.rpc, cli.allow_insecure_rpc, &output,
+                    overwrite_existing_keystore, allow_unconfirmed_suite_activation,
+                );
+                println!();
+                return;
+            }
+            if allow_unconfirmed_suite_activation {
+                err("--allow-unconfirmed-suite-activation only applies to --suite slh-dsa-falcon; \
+                     nothing was generated");
             }
             println!("  {}Generating hybrid ML-DSA-65 + Falcon-1024 keypair...{}", MUTED, RESET);
             println!("  {}(post-quantum key generation may take a moment){}",
@@ -196,6 +234,9 @@ pub fn main() {
         Cmd::Address { keystore } => {
             let kp = load_kp(&keystore);
             println!("  {}", amber(&kp.address));
+            if crate::wallet::slh_account::is_account_key(&kp.public_key) {
+                println!("  {}suite 0x0003 · SLH-DSA-SHAKE-128s + Falcon-1024{}", MUTED, RESET);
+            }
         }
 
         Cmd::Pubkey { keystore } => {
@@ -232,6 +273,9 @@ pub fn main() {
 
         Cmd::Send { keystore, to, amount, fee } => {
             let kp          = load_kp(&keystore);
+            if let Some(refusal) = legacy_send_refusal(&kp.public_key) {
+                err(&refusal);
+            }
             let amount_sats = checked_cli_satoshis(&amount, false).unwrap_or_else(|message| err(message));
             let fee_sats = checked_cli_satoshis(&fee, true).unwrap_or_else(|message| err(message));
             let total_needed = amount_sats.checked_add(fee_sats)
@@ -476,10 +520,228 @@ fn verify_message_with_policy(
     signature: &[u8],
     canonical: bool,
 ) -> bool {
+    // A suite 0x0003 key: none of the verifiers behind `verify_message` knows
+    // that suite, so a correct signature made by `sign` with such a keystore
+    // was reported as NOT verifying. Its one verifier is the spend verifier
+    // with the suite enabled (both halves must verify, and the Falcon half
+    // must be the canonical compact encoding, so there is no looser policy to
+    // offer and `canonical` changes nothing). The digest is the same
+    // domain-separated one. Whether a NETWORK accepts the suite is not this
+    // command's question: it checks a signature, not a spend.
+    if crate::wallet::slh_account::is_account_key(public_key) {
+        let digest = crate::crypto::signed_message_digest(message);
+        return crate::crypto::verify_spend(public_key, &digest, signature, true);
+    }
     if canonical {
         crate::wallet::Keypair::verify_message_canonical(public_key, message, signature)
     } else {
         crate::wallet::Keypair::verify_message(public_key, message, signature)
+    }
+}
+
+/// Why `send` cannot be used with this key, if it cannot.
+///
+/// `send` builds the Genesis-3 (proof-of-work, closed) transaction and speaks
+/// that node's RPC dialect; the live Genesis-4 node refuses both, for every
+/// key. For a suite 0x0001 key the command is left as it was. A suite 0x0003
+/// key never existed on Genesis-3 at all (the suite was activated on
+/// Genesis-4, at epoch 7360), so there is no network on which this command
+/// could spend from it, and the Genesis-3 fee and size arithmetic was written
+/// for signatures half the size. It refuses before any network request.
+fn legacy_send_refusal(public_key: &[u8]) -> Option<String> {
+    crate::wallet::slh_account::is_account_key(public_key).then(|| {
+        format!(
+            "this keystore holds a suite 0x0003 (SLH-DSA-SHAKE-128s + Falcon-1024) key, and `send` \
+             cannot spend from it: `send` builds Genesis-3 transactions, which the live network \
+             does not accept and which never knew this suite. Nothing was built and nothing was \
+             sent. {SLH_SPEND_PATH}"
+        )
+    })
+}
+
+/// Where a suite 0x0003 key CAN be spent from. One sentence, used by `new`
+/// and by the `send` refusal, so the two cannot drift.
+const SLH_SPEND_PATH: &str = "To spend, restore the account's 24-word recovery phrase as a Vault \
+    account in the Postern wallet, which builds the Genesis-4 transfer for this suite.";
+
+/// `new --suite slh-dsa-falcon`.
+mod slh_new {
+    use super::*;
+    use crate::wallet::slh_account::{self, SpendAdmission};
+
+    /// Ask the Genesis-4 node at `endpoint` whether its network accepts a
+    /// suite 0x0003 spend now. Never exits the process: the caller decides.
+    pub(super) fn confirm_suite_admission(endpoint: &str, allow_insecure: bool) -> Result<SpendAdmission, String> {
+        let authority = checked_rpc_authority(endpoint, allow_insecure)?;
+        let info = crate::wallet::http_rpc::call(authority, "getchaininfo", &serde_json::json!([]), None)
+            .map_err(|error| format!("getchaininfo on {authority} did not answer ({error})"))?;
+        slh_account::spend_admission(&info)
+    }
+
+    /// The refusal `new` gives when the suite could not be confirmed.
+    pub(super) fn unconfirmed_refusal(endpoint: &str, why: &str) -> String {
+        format!(
+            "refusing to create a suite 0x0003 wallet: the node at {endpoint} did not confirm that \
+             its network accepts this suite ({why}). Coins sent to a suite 0x0003 address on a \
+             network where the suite is not active CANNOT BE SPENT, so no address is handed out \
+             without that confirmation. Nothing was generated. Point --rpc at a synced Genesis-4 \
+             node of the network this wallet is for (bloch-pos listens on port 16310 by default; \
+             this wallet's default --rpc is the retired Genesis-3 port). To create the key anyway, \
+             knowing that, pass --allow-unconfirmed-suite-activation"
+        )
+    }
+
+    /// What differs from a standard wallet, said before the key exists.
+    pub(super) fn differences() -> Vec<(&'static str, String)> {
+        // Rounded to one decimal: 1,067,610 / 72,748 = 14.675 -> "14.7".
+        let ratio_tenths = (slh_account::VERIFY_GAS * 10 + slh_account::STANDARD_VERIFY_GAS / 2)
+            / slh_account::STANDARD_VERIFY_GAS;
+        vec![
+            ("signing", "each signature takes seconds, not milliseconds (well under a second to a \
+                         few seconds on a desktop, more on a slow or busy machine)".into()),
+            ("signature", format!(
+                "up to {} bytes instead of {}",
+                crate::crypto::max_slhdsa_suite_signature_len(),
+                crate::crypto::max_signature_len()
+            )),
+            ("fee", format!(
+                "higher on every spend: verification is priced about {}.{} times a standard \
+                 signature's ({} gas instead of {}), and the larger signature pays for its bytes",
+                ratio_tenths / 10, ratio_tenths % 10,
+                slh_account::VERIFY_GAS, slh_account::STANDARD_VERIFY_GAS
+            )),
+            ("backup", "its own 24-word recovery phrase, shown once below. It is NOT the phrase \
+                        of any other wallet".into()),
+        ]
+    }
+
+    /// Three distinct word positions (0-based), ascending, from fresh
+    /// randomness.
+    pub(super) fn check_positions(word_count: usize) -> Vec<usize> {
+        use rand::Rng as _;
+        let mut rng = rand::rng();
+        let mut positions = std::collections::BTreeSet::new();
+        while positions.len() < 3.min(word_count) {
+            positions.insert(rng.random_range(0..word_count));
+        }
+        positions.into_iter().collect()
+    }
+
+    /// Whether the words typed back are the phrase's words at `positions`.
+    /// Case and surrounding space are forgiven; nothing else is.
+    pub(super) fn check_passes(words: &[&str], positions: &[usize], answers: &[String]) -> bool {
+        positions.len() == answers.len()
+            && !positions.is_empty()
+            && positions.iter().zip(answers).all(|(position, answer)| {
+                words.get(*position).is_some_and(|word| answer.trim().eq_ignore_ascii_case(word))
+            })
+    }
+
+    pub(super) fn run(
+        testnet: bool,
+        rpc: &str,
+        allow_insecure_rpc: bool,
+        output: &Path,
+        overwrite_existing_keystore: bool,
+        allow_unconfirmed: bool,
+    ) {
+        // 1. Would the network let this address be spent from? Asked before
+        //    anything is generated.
+        match confirm_suite_admission(rpc, allow_insecure_rpc) {
+            Ok(admission) => ok(&format!(
+                "suite 0x0003 is accepted on the network of the node at {rpc}: active since epoch \
+                 {}, node at epoch {}",
+                admission.activation_epoch, admission.epoch
+            )),
+            Err(why) if allow_unconfirmed => {
+                println!("  {} {}", red("!"), red(&format!(
+                    "NOT CONFIRMED: the node at {rpc} did not confirm that its network accepts \
+                     suite 0x0003 ({why})."
+                )));
+                println!("  {}", red("  Continuing because --allow-unconfirmed-suite-activation was given. Coins sent"));
+                println!("  {}", red("  to this address cannot be spent on a network where the suite is not active."));
+            }
+            Err(why) => err(&unconfirmed_refusal(rpc, &why)),
+        }
+        println!();
+
+        // 2. What the user is choosing, before the key exists.
+        println!("  {}what differs from a standard (ML-DSA-65 + Falcon-1024) wallet{}", BOLD, RESET);
+        for (name, text) in differences() {
+            label(name, &text);
+        }
+        println!();
+        println!("  {}spending{}", BOLD, RESET);
+        println!("  This command-line wallet cannot spend on the live network, for any key: its");
+        println!("  `send` and `balance` commands speak the retired Genesis-3 dialect, and no");
+        println!("  released command-line tool builds a suite 0x0003 transfer.");
+        println!("  {}", SLH_SPEND_PATH);
+        println!("  Before you send coins to the new address, check that your Postern wallet");
+        println!("  offers the Vault account type and restores the phrase to this same address.");
+        println!();
+
+        println!("  {}Generating SLH-DSA-SHAKE-128s + Falcon-1024 keypair (suite 0x0003)...{}", MUTED, RESET);
+        let (kp, phrase) = match slh_account::generate(testnet) {
+            Ok(pair) => pair,
+            Err(e) => err(&format!("Key generation failed: {}", e)),
+        };
+        println!();
+        println!("  {} {}", amber("address"), bold(&kp.address));
+        println!();
+        label("pubkey size",  &format!("{} bytes", kp.public_key.len()));
+        label("privkey size", &format!("{} bytes (never share!)", kp.private_key.len()));
+        label("algorithm",    "SLH-DSA-SHAKE-128s + Falcon-1024 (suite 0x0003)");
+        label("network",      if testnet { "testnet" } else { "mainnet" });
+        println!();
+
+        // 3. The phrase is the spend path: shown once, then asked back.
+        println!("  {}recovery phrase{} {}(24 words, shown ONCE; write it on paper, in order){}", BOLD, RESET, MUTED, RESET);
+        println!();
+        let words = phrase.words();
+        for (row, chunk) in words.chunks(4).enumerate() {
+            let line: Vec<String> = chunk.iter().enumerate()
+                .map(|(i, word)| format!("{:>2}. {:<10}", row * 4 + i + 1, word))
+                .collect();
+            println!("    {}", line.join(" "));
+        }
+        println!();
+        println!("  {}Anyone who reads these words can take the coins. Without them, and without{}", MUTED, RESET);
+        println!("  {}a wallet that restores them, coins sent to this address cannot be moved.{}", MUTED, RESET);
+        println!();
+        let _ = prompt_password(&format!(
+            "  {}press Enter when all 24 words are on paper (the screen is then cleared):{} ", MUTED, RESET
+        ));
+        // Clear the screen and the scrollback, so the check below is a check.
+        print!("\x1b[2J\x1b[3J\x1b[H");
+        let positions = check_positions(words.len());
+        let answers: Vec<String> = positions.iter()
+            .map(|position| prompt_password(&format!("  {}word #{}:{} ", MUTED, position + 1, RESET)).to_string())
+            .collect();
+        let passed = check_passes(&words, &positions, &answers);
+        drop(answers);
+        if !passed {
+            err("Those words do not match the recovery phrase. Nothing was saved, and the address \
+                 shown must not be used: run `new` again and write the new phrase down.");
+        }
+        ok("recovery phrase confirmed");
+        println!();
+        println!("  {} {}", amber("address"), bold(&kp.address));
+        println!();
+
+        let pw = prompt_new_password();
+        println!();
+        let saved = save_new_keystore(&kp, output, &pw, overwrite_existing_keystore);
+        drop(pw);
+        match saved {
+            Ok(()) => {
+                ok(&format!("Keystore saved: {}", amber(&output.display().to_string())));
+                println!();
+                println!("  {}Keep your password safe — it cannot be recovered.{}", MUTED, RESET);
+                println!("  {}The keystore signs messages (`sign`). Spending needs the recovery phrase:{}", MUTED, RESET);
+                println!("  {}{}{}", MUTED, SLH_SPEND_PATH, RESET);
+            }
+            Err(e) => err(&format!("Save failed: {}", e)),
+        }
     }
 }
 
@@ -791,6 +1053,217 @@ mod new_keystore_destination_tests {
         for vague in ["--force", "-f", "--overwrite", "--yes"] {
             assert!(Cli::try_parse_from(["postern-wallet", "new", vague]).is_err(), "{vague}");
         }
+    }
+}
+
+/// `new --suite slh-dsa-falcon` and what the rest of the CLI does with a
+/// suite 0x0003 keystore.
+#[cfg(test)]
+mod slh_suite_cli_tests {
+    use super::*;
+    use crate::wallet::slh_account;
+    use std::io::{Read, Write};
+
+    const PASSWORD: &str = "correct-horse-battery-9!";
+
+    /// A loopback HTTP server that answers ONE JSON-RPC request with `result`
+    /// and reports the method it was asked.
+    fn node_answering(result: serde_json::Value) -> (String, std::thread::JoinHandle<String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let count = stream.read(&mut chunk).unwrap();
+                request.extend_from_slice(&chunk[..count]);
+                let text = String::from_utf8_lossy(&request);
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let length: usize = text[..end].lines()
+                        .find_map(|line| line.strip_prefix("Content-Length: "))
+                        .unwrap().trim().parse().unwrap();
+                    if request.len() >= end + 4 + length || count == 0 { break; }
+                } else if count == 0 { break; }
+            }
+            let asked: serde_json::Value =
+                serde_json::from_slice(&request[request.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4..]).unwrap();
+            let body = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": result }).to_string();
+            stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
+            asked["method"].as_str().unwrap_or_default().to_owned()
+        });
+        (endpoint, worker)
+    }
+
+    fn chain_info(active: bool, spend_allowed: bool, activation: serde_json::Value, epoch: u64) -> serde_json::Value {
+        serde_json::json!({ "epoch": epoch, "signature_suites": [
+            { "suite": "0x0001", "name": "ML-DSA-65+Falcon-1024", "activation_epoch": 0, "active": true, "spend_allowed": true },
+            { "suite": "0x0003", "name": slh_account::SUITE_NAME, "activation_epoch": activation, "active": active, "spend_allowed": spend_allowed },
+        ]})
+    }
+
+    #[test]
+    fn the_suite_choice_defaults_to_standard_and_has_no_vague_spelling() {
+        let default = Cli::try_parse_from(["postern-wallet", "new"]).unwrap();
+        assert!(matches!(default.cmd, Cmd::New { suite: SuiteChoice::Standard, allow_unconfirmed_suite_activation: false, .. }));
+        for spelling in ["standard", "ml-dsa-falcon", "0x0001"] {
+            let cli = Cli::try_parse_from(["postern-wallet", "new", "--suite", spelling]).unwrap();
+            assert!(matches!(cli.cmd, Cmd::New { suite: SuiteChoice::Standard, .. }), "{spelling}");
+        }
+        for spelling in ["slh-dsa-falcon", "vault", "0x0003"] {
+            let cli = Cli::try_parse_from(["postern-wallet", "new", "--suite", spelling]).unwrap();
+            assert!(matches!(cli.cmd, Cmd::New { suite: SuiteChoice::SlhDsaFalcon, allow_unconfirmed_suite_activation: false, .. }), "{spelling}");
+        }
+        for unknown in ["0x0002", "ml-dsa", "slh", "3", ""] {
+            assert!(Cli::try_parse_from(["postern-wallet", "new", "--suite", unknown]).is_err(), "{unknown}");
+        }
+        let overridden = Cli::try_parse_from(
+            ["postern-wallet", "new", "--suite", "vault", "--allow-unconfirmed-suite-activation"]).unwrap();
+        assert!(matches!(overridden.cmd, Cmd::New { allow_unconfirmed_suite_activation: true, .. }));
+        for vague in ["--force", "--offline", "--skip-check", "--yes"] {
+            assert!(Cli::try_parse_from(["postern-wallet", "new", "--suite", "vault", vague]).is_err(), "{vague}");
+        }
+    }
+
+    #[test]
+    fn a_node_that_confirms_the_suite_is_a_yes_and_was_asked_getchaininfo() {
+        let (endpoint, node) = node_answering(chain_info(true, true, serde_json::json!(7360), 9888));
+        let admission = slh_new::confirm_suite_admission(&endpoint, false).unwrap();
+        assert_eq!(admission, slh_account::SpendAdmission { activation_epoch: 7360, epoch: 9888 });
+        assert_eq!(node.join().unwrap(), "getchaininfo");
+    }
+
+    #[test]
+    fn an_inactive_suite_an_old_node_and_no_node_are_all_refusals_that_name_the_override() {
+        // Gate inert on that network.
+        let (endpoint, node) = node_answering(chain_info(false, false, serde_json::Value::Null, 9888));
+        let why = slh_new::confirm_suite_admission(&endpoint, false).unwrap_err();
+        assert!(why.contains("not active"), "{why}");
+        node.join().unwrap();
+        // Head past the gate, wall clock not: the mempool would refuse the spend.
+        let (endpoint, node) = node_answering(chain_info(true, false, serde_json::json!(7360), 9888));
+        assert!(slh_new::confirm_suite_admission(&endpoint, false).unwrap_err().contains("does not admit"));
+        node.join().unwrap();
+        // A node from before the release that reports suites (or a Genesis-3 node).
+        let (endpoint, node) = node_answering(serde_json::json!({ "epoch": 9888, "height": 316_000 }));
+        let why = slh_new::confirm_suite_admission(&endpoint, false).unwrap_err();
+        assert!(why.contains("does not report signature_suites"), "{why}");
+        node.join().unwrap();
+        // Nothing listening (offline): a port that was just released.
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+        let why = slh_new::confirm_suite_admission(&closed, false).unwrap_err();
+        assert!(why.contains("did not answer"), "{why}");
+        // A remote plain-HTTP node is not asked at all without the transport flag.
+        let why = slh_new::confirm_suite_admission("http://203.0.113.7:16310", false).unwrap_err();
+        assert!(why.contains("--allow-insecure-rpc"), "{why}");
+
+        let refusal = slh_new::unconfirmed_refusal("http://127.0.0.1:16210", &why);
+        for needed in ["refusing to create a suite 0x0003 wallet", "CANNOT BE SPENT", "Nothing was generated",
+            "16310", "--allow-unconfirmed-suite-activation", "http://127.0.0.1:16210"] {
+            assert!(refusal.contains(needed), "{needed}: {refusal}");
+        }
+    }
+
+    #[test]
+    fn the_differences_are_stated_with_the_real_sizes_and_the_fee_ratio() {
+        let text: String = slh_new::differences().into_iter().map(|(name, line)| format!("{name}: {line}\n")).collect();
+        assert_eq!(crate::crypto::max_slhdsa_suite_signature_len(), 9322);
+        assert_eq!(crate::crypto::max_signature_len(), 4775);
+        for needed in ["9322 bytes instead of 4775", "seconds", "about 14.7 times", "1067610 gas instead of 72748",
+            "24-word recovery phrase", "NOT the phrase"] {
+            assert!(text.contains(needed), "{needed}: {text}");
+        }
+        assert!(SLH_SPEND_PATH.contains("Postern wallet") && SLH_SPEND_PATH.contains("Vault"));
+    }
+
+    #[test]
+    fn the_phrase_check_asks_three_distinct_words_and_accepts_only_those_words() {
+        let (_keypair, phrase) = slh_account::generate(true).unwrap();
+        let words = phrase.words();
+        for _ in 0..64 {
+            let positions = slh_new::check_positions(words.len());
+            assert_eq!(positions.len(), 3);
+            assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{positions:?}");
+            assert!(positions.iter().all(|position| *position < 24));
+        }
+        let positions = vec![0, 11, 23];
+        let right: Vec<String> = positions.iter().map(|p| words[*p].to_string()).collect();
+        assert!(slh_new::check_passes(&words, &positions, &right));
+        let forgiving: Vec<String> = positions.iter().map(|p| format!("  {}\n", words[*p].to_uppercase())).collect();
+        assert!(slh_new::check_passes(&words, &positions, &forgiving));
+        let mut wrong = right.clone();
+        wrong[1] = "zoo-not-a-word".into();
+        assert!(!slh_new::check_passes(&words, &positions, &wrong));
+        assert!(!slh_new::check_passes(&words, &positions, &right[..2]), "an answer is missing");
+        assert!(!slh_new::check_passes(&words, &positions, &vec![String::new(); 3]), "no terminal: empty answers");
+        assert!(!slh_new::check_passes(&words, &[], &[]), "no question is not a pass");
+        assert!(!slh_new::check_passes(&words, &[24, 25, 26], &right), "out of range");
+    }
+
+    #[test]
+    fn a_suite_0x0003_keystore_round_trips_names_its_suite_and_signs_messages() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let output = dir.path().join("vault.json");
+        let (keypair, phrase) = slh_account::generate(false).unwrap();
+        save_new_keystore(&keypair, &output, PASSWORD, false).unwrap();
+
+        let file: serde_json::Value = serde_json::from_slice(&std::fs::read(&output).unwrap()).unwrap();
+        assert_eq!(file["description"], "Bloch-SIS Protocol SLH-DSA-SHAKE-128s + Falcon-1024 (suite 0x0003) Keystore v2");
+        assert_eq!(file["address"], keypair.address.as_str());
+        assert_eq!(file["network"], "mainnet");
+        let raw = String::from_utf8(std::fs::read(&output).unwrap()).unwrap();
+        for word in phrase.words() {
+            // Words of 3 letters could occur by chance in base64; none of the
+            // phrase may be stored in the clear as a phrase.
+            assert!(!raw.contains(&format!(" {word} ")), "the phrase is not in the keystore file");
+        }
+
+        let loaded = crate::wallet::Keypair::load_encrypted(&output, PASSWORD).unwrap();
+        assert_eq!(loaded.address, keypair.address);
+        assert_eq!(loaded.public_key, keypair.public_key);
+        assert!(slh_account::is_account_key(&loaded.public_key));
+        // The phrase alone gives the same account (the spend path).
+        assert_eq!(slh_account::keypair_from_phrase(&phrase, 0, false).unwrap().address, loaded.address);
+
+        // `sign` then `verify-message`, both policies; and the negatives.
+        let message = b"prove this vault is mine";
+        let signature = loaded.sign_message(message).unwrap();
+        assert!(signature.len() <= crate::crypto::max_slhdsa_suite_signature_len());
+        assert!(verify_message_with_policy(&loaded.public_key, message, &signature, false));
+        assert!(verify_message_with_policy(&loaded.public_key, message, &signature, true));
+        assert!(!verify_message_with_policy(&loaded.public_key, b"another message", &signature, false));
+        let mut damaged = signature.clone();
+        damaged[4000] ^= 1;
+        assert!(!verify_message_with_policy(&loaded.public_key, message, &damaged, false));
+        let (other, _) = slh_account::generate(false).unwrap();
+        assert!(!verify_message_with_policy(&other.public_key, message, &signature, false), "wrong 0x0003 key");
+        // Cross-suite: neither suite's signature verifies under the other's key.
+        let standard = crate::wallet::generate_keypair(false);
+        let standard_signature = standard.sign_message(message).unwrap();
+        assert!(verify_message_with_policy(&standard.public_key, message, &standard_signature, false));
+        assert!(!verify_message_with_policy(&loaded.public_key, message, &standard_signature, false));
+        assert!(!verify_message_with_policy(&standard.public_key, message, &signature, false));
+        // A message signature is not a signature over the raw bytes (domain separation kept).
+        assert!(!crate::crypto::verify_spend(&loaded.public_key, message, &signature, true));
+
+        // `send` refuses this key before any request; a standard key is not refused by this rule.
+        let refusal = legacy_send_refusal(&loaded.public_key).expect("send must refuse a 0x0003 key");
+        for needed in ["suite 0x0003", "Nothing was built and nothing was sent", "Postern wallet", "Vault"] {
+            assert!(refusal.contains(needed), "{needed}: {refusal}");
+        }
+        assert_eq!(legacy_send_refusal(&standard.public_key), None);
+    }
+
+    #[test]
+    fn a_standard_keystore_is_described_as_before() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let output = dir.path().join("standard.json");
+        save_new_keystore(&crate::wallet::generate_keypair(true), &output, PASSWORD, false).unwrap();
+        let file: serde_json::Value = serde_json::from_slice(&std::fs::read(&output).unwrap()).unwrap();
+        assert_eq!(file["description"], "Bloch-SIS Protocol ML-DSA-65 Keystore v2");
     }
 }
 
