@@ -15,9 +15,9 @@
 //! verdict in as `slh_suite_enabled`. With it `false`, [`super::verify_spend`]
 //! is literally [`super::verify`], and every context-free entry point
 //! (`verify`, `verify_enveloped*`) treats suite 0x0003 through the unchanged
-//! unknown/reserved-suite arm. Keygen and signing are available so wallets and
-//! tests can exercise the suite off-chain; no consensus verifier accepts the
-//! result until a reviewed release lowers that one constant.
+//! unknown/reserved-suite arm. Consensus accepts suite-0x0003 spends from
+//! epoch 7360; in a block before it they take that unknown-suite arm and are
+//! refused. Keygen and signing are ungated (a wallet holds no epoch).
 //!
 //! ## Wire format (after the 4-byte `B1 0C ‖ 03 00` envelope header)
 //!
