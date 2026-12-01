@@ -21,14 +21,14 @@ is the one that spends on this network.
 | `devnet.py` | four validators on 127.0.0.1, genesis allocations from `--alloc`, a status file, clean shutdown |
 | `vault-module.mjs` | one call into the pinned module through the wallet's loader |
 | `run-e2e.py` | the run and its checks |
-| `RUN-20261201.md` | the record of the run of 2026-12-01 (24 checks, 0 failed) |
+| `RUN-20261201.md` | the record of the runs of 2026-12-01 (the last: 24 checks, 0 failed) |
 
 The run also drives the wallet's OWN money path: postern-wallet's
 `tests/e2e/slh-vault-devnet.mjs` evaluates the real `browser/*.js` files with
 the pinned module and forwards the page's `/g4rpc` to this network. That page
 differs from the shipped one in two declared lines, both printed in the
-evidence: the release anchor (this network's HF3 epoch instead of the closed
-anchor) and the pinned genesis block id (this network's instead of mainnet's;
+evidence: the release anchor (this network's HF3 epoch instead of mainnet's
+7360) and the pinned genesis block id (this network's instead of mainnet's;
 the identity proof itself is not disabled). Its gate is fed by two nodes.
 
 ```sh
@@ -72,8 +72,9 @@ again and are included, and the earlier spends are finalized.
 - The wallet's user interface (`modules/wallet.js`: creation, the word check,
   storage, the Send form), a real browser, a phone, the service worker.
   postern-wallet's own tests cover the interface in a DOM stub.
-- The shipped page: the anchor in the shipped source is not what the harness
-  evaluates, and mainnet's activation epoch is 7360, not 8.
+- The shipped page as shipped: the harness replaces the release anchor's
+  epoch (mainnet's 7360) with this network's 8, and the pinned genesis block
+  id with this network's. Both replacements are printed in the evidence.
 - A base-fee move between review and inclusion: the price stays at the floor.
 - Mainnet. The gates are the mainnet rules at other epochs; the node tests in
   `engine/slh_wallet_module_tests.rs` judge the module's transfers with the
