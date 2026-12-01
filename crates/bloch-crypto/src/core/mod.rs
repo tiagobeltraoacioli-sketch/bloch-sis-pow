@@ -1397,17 +1397,23 @@ impl Transaction {
     }
 
     /// Parse sig + pubkey out of script_sig
+    ///
+    /// Review of 2026-11-27 (BC-02): the two lengths are attacker-chosen
+    /// `u32`s, and `8 + sig_len + pk_len` in plain `usize` arithmetic can pass
+    /// `usize::MAX` where `usize` is 32 bits (wasm32, armv7), which panicked.
+    /// Every sum is now checked and every slice is taken with `get`, so such
+    /// a script_sig is refused. On a 64-bit target nothing changes for any
+    /// input: same verdict, same bytes, and bytes after the public key are
+    /// still tolerated (a consensus rule of the closed Genesis-3 chain).
     pub fn parse_script_sig(script_sig: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-        if script_sig.len() < 8 { return None; }
-        let sig_len = u32::from_le_bytes(script_sig[..4].try_into().ok()?) as usize;
-        if script_sig.len() < 4 + sig_len + 4 { return None; }
-        let sig = script_sig[4..4 + sig_len].to_vec();
-        let pk_len = u32::from_le_bytes(
-            script_sig[4 + sig_len..8 + sig_len].try_into().ok()?
-        ) as usize;
-        if script_sig.len() < 8 + sig_len + pk_len { return None; }
-        let pk = script_sig[8 + sig_len..8 + sig_len + pk_len].to_vec();
-        Some((sig, pk))
+        let sig_len = u32::from_le_bytes(script_sig.get(..4)?.try_into().ok()?) as usize;
+        let sig_end = 4usize.checked_add(sig_len)?;
+        let pk_start = sig_end.checked_add(4)?;
+        let pk_len = u32::from_le_bytes(script_sig.get(sig_end..pk_start)?.try_into().ok()?) as usize;
+        let pk_end = pk_start.checked_add(pk_len)?;
+        let pk = script_sig.get(pk_start..pk_end)?;
+        let sig = script_sig.get(4..sig_end)?;
+        Some((sig.to_vec(), pk.to_vec()))
     }
 
     /// Build script_sig from sig + pubkey
@@ -3516,5 +3522,101 @@ mod g2_pow_switch_tests {
     #[test]
     fn default_chain_id_maps_to_module_sis() {
         assert_eq!(pow_algorithm(node_chain_id()), PowAlgorithm::ModuleSis);
+    }
+}
+
+/// Review of 2026-11-27, BC-02: `Transaction::parse_script_sig` no longer does
+/// unchecked `usize` sums on two attacker-chosen `u32` lengths.
+#[cfg(test)]
+mod parse_script_sig_bc02_tests {
+    use super::*;
+
+    /// The parser as it was before the fix, with its sums done in `u64` so
+    /// they cannot overflow on any target: i.e. the behaviour every 64-bit
+    /// build has always had, and the one the fixed parser must keep.
+    fn reference(script_sig: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+        let len = script_sig.len() as u64;
+        if len < 8 { return None; }
+        let sig_len = u32::from_le_bytes(script_sig[..4].try_into().unwrap()) as u64;
+        if len < 4 + sig_len + 4 { return None; }
+        let s = sig_len as usize;
+        let sig = script_sig[4..4 + s].to_vec();
+        let pk_len = u32::from_le_bytes(script_sig[4 + s..8 + s].try_into().unwrap()) as u64;
+        if len < 8 + sig_len + pk_len { return None; }
+        let p = pk_len as usize;
+        Some((sig, script_sig[8 + s..8 + s + p].to_vec()))
+    }
+
+    fn script_sig(sig: &[u8], pk: &[u8]) -> Vec<u8> {
+        let mut out = (sig.len() as u32).to_le_bytes().to_vec();
+        out.extend_from_slice(sig);
+        out.extend_from_slice(&(pk.len() as u32).to_le_bytes());
+        out.extend_from_slice(pk);
+        out
+    }
+
+    /// The input the review names: `sig_len = 0`, `pk_len = u32::MAX`. With
+    /// 32-bit `usize`, `8 + 0 + 0xFFFF_FFFF` overflowed; it is refused.
+    #[test]
+    fn lengths_that_sum_past_a_32_bit_usize_are_refused() {
+        assert_eq!(Transaction::parse_script_sig(&[0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF]), None);
+        // The same with the overflow in the first sum (`4 + sig_len + 4`).
+        for sig_len in [0xFFFF_FFF8u32, 0xFFFF_FFFB, 0xFFFF_FFFC, 0xFFFF_FFFF] {
+            let mut bytes = sig_len.to_le_bytes().to_vec();
+            bytes.extend_from_slice(&[0u8; 12]);
+            assert_eq!(Transaction::parse_script_sig(&bytes), None, "sig_len {sig_len:#x}");
+        }
+    }
+
+    #[test]
+    fn well_formed_truncated_and_padded_inputs_keep_their_verdicts() {
+        let sig = [0xA1u8, 0xA2, 0xA3];
+        let pk = [0xB1u8, 0xB2];
+        let exact = script_sig(&sig, &pk);
+        assert_eq!(Transaction::parse_script_sig(&exact), Some((sig.to_vec(), pk.to_vec())));
+        assert_eq!(Transaction::parse_script_sig(&script_sig(&[], &[])), Some((vec![], vec![])));
+        for cut in 0..exact.len() {
+            assert_eq!(Transaction::parse_script_sig(&exact[..cut]), None, "truncated to {cut}");
+        }
+        // Bytes after the public key were always tolerated. Genesis-3 history
+        // was validated under that rule, so it must not change here.
+        let mut padded = exact.clone();
+        padded.extend_from_slice(&[0xEE; 7]);
+        assert_eq!(Transaction::parse_script_sig(&padded), Some((sig.to_vec(), pk.to_vec())));
+    }
+
+    /// Differential check against the previous parser over every buffer
+    /// length up to 24 and every pairing of boundary length fields.
+    #[test]
+    fn verdicts_and_bytes_match_the_previous_parser() {
+        const FIELDS: [u32; 21] = [
+            0, 1, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17,
+            0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFF7, 0xFFFF_FFF8, 0xFFFF_FFFB, 0xFFFF_FFFC,
+            0xFFFF_FFFE, 0xFFFF_FFFF,
+        ];
+        let mut compared = 0u32;
+        let mut accepted = 0u32;
+        for len in 0usize..=24 {
+            for sig_len in FIELDS {
+                for pk_len in FIELDS {
+                    let mut bytes: Vec<u8> = (0..len).map(|i| 0x40 + i as u8).collect();
+                    if len >= 4 {
+                        bytes[..4].copy_from_slice(&sig_len.to_le_bytes());
+                    }
+                    let at = 4u64 + sig_len as u64;
+                    if at + 4 <= len as u64 {
+                        let at = at as usize;
+                        bytes[at..at + 4].copy_from_slice(&pk_len.to_le_bytes());
+                    }
+                    let got = Transaction::parse_script_sig(&bytes);
+                    assert_eq!(got, reference(&bytes), "len {len} sig_len {sig_len:#x} pk_len {pk_len:#x}");
+                    compared += 1;
+                    accepted += u32::from(got.is_some());
+                }
+            }
+        }
+        assert_eq!(compared, 25 * 21 * 21);
+        // The sweep is not vacuous: it covers accepted inputs as well.
+        assert!(accepted > 500, "only {accepted} accepted inputs in the sweep");
     }
 }
