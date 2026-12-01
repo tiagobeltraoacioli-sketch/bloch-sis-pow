@@ -1268,9 +1268,34 @@ enum FailedSideBlock {
 }
 
 /// SHA3-256 of a proposer signature, as [`AuthenticatedBlockAdmission`]
-/// takes it: with a block id it names one envelope.
+/// takes it: with a block id it names one STORED envelope (the door stores
+/// a block only after checking its body against the header's roots).
 fn proposer_signature_digest(signature: &[u8]) -> [u8; 32] {
     Sha3_256::digest(signature).into()
+}
+
+/// Whether `env` repeats the parked envelope `held`, which has the same
+/// block id: the same proposer signature and, for a `held` that was parked
+/// unauthenticated, the same body.
+///
+/// A parked envelope whose proposer signature verified (`authenticated`:
+/// it carries its proof) was also checked against the header's roots
+/// before it was parked, so its body is THE body of that header and the
+/// signed header alone tells a repeat: an offer with the same id and
+/// signature is ignored whatever body it carries, before any admission
+/// work is repeated for it (as before).
+///
+/// One parked BEFORE its proposer was authenticated
+/// (`Engine::park_unjudgeable`, `Engine::park_budget_limited_block`) has
+/// had no such check: the door reads the body only after that. It may
+/// carry any body under a header and a signature copied from the real
+/// block, and comparing id and signature alone let it pass for that block
+/// and keep it out. So there the body is compared too: bytes already in
+/// hand, only when id and signature match; nothing is hashed.
+fn repeats_parked(held: &BlockEnvelope, authenticated: bool, env: &BlockEnvelope) -> bool {
+    held.proposer_sig == env.proposer_sig
+        && (authenticated
+            || (held.body.transactions == env.body.transactions && held.body.attestations == env.body.attestations))
 }
 
 /// One retained canonical post-state: `(canonical height, block id, state)`.
@@ -3241,8 +3266,10 @@ struct Engine {
     ///
     /// An entry is an ENVELOPE: the pool may hold a few entries with one
     /// block id that differ in the proposer signature (the id does not
-    /// cover it), within [`ORPHAN_AUTHENTICATED_PER_ID`] and
-    /// [`ORPHAN_UNAUTHENTICATED_PER_ID`]; see `Engine::room_beside_same_id`.
+    /// cover it) or, for an entry parked before its proposer was
+    /// authenticated, in a body nothing has checked yet, within
+    /// [`ORPHAN_AUTHENTICATED_PER_ID`] and [`ORPHAN_UNAUTHENTICATED_PER_ID`];
+    /// see `Engine::room_beside_same_id`.
     /// Besides orphans and blocks parked for their proposer's authority it
     /// holds envelopes that wait on another envelope with their id (the
     /// stored one, not yet judged by the transition, or the one held among
@@ -5882,13 +5909,21 @@ impl Engine {
         // would otherwise bypass cooperative promotion and enter immediately.
         // Compare signatures too: branch-dependent identities may park an
         // envelope whose signature is not authentic under the eventual parent
-        // state.
-        let same_envelope = |seen: &[u8; 32], held: &BlockEnvelope| {
-            *seen == id && held.proposer_sig == env.proposer_sig
-        };
-        if self.orphans.iter().any(|(seen, held, _, _, _)| same_envelope(seen, held))
-            || self.deferred_orphans.iter()
-                .any(|(seen, held, _, _, _)| same_envelope(seen, held))
+        // state. And bodies, for an envelope parked before its proposer was
+        // authenticated, whose body has not been checked against the header
+        // (see `repeats_parked`). An authenticated parked envelope and a
+        // near-future block have been (both are held only once
+        // authenticated and checked), so there the signed header tells a
+        // repeat whatever body the offer carries.
+        let parked_already = |(seen, held, _, proof, _): &(
+            [u8; 32],
+            BlockEnvelope,
+            Source,
+            Option<AuthenticatedBlockAdmission>,
+            usize,
+        )| *seen == id && repeats_parked(held, proof.is_some(), &env);
+        if self.orphans.iter().any(parked_already)
+            || self.deferred_orphans.iter().any(parked_already)
             || self.future_blocks.get(&id)
                 .is_some_and(|(held, _, _, _)| held.proposer_sig == env.proposer_sig)
         {
@@ -6456,11 +6491,12 @@ impl Engine {
     /// (`authentication` is `Some`) asks the mesh for the gap (P2P-6).
     /// Returns whether the envelope is now held.
     ///
-    /// Deduplicated by ENVELOPE (block id and proposer signature) across
-    /// both waiting and ready-to-promote tails, so a mesh that hands the
-    /// same orphan back on every heartbeat occupies one slot rather than
-    /// the whole pool. See [`Self::room_beside_same_id`] for another
-    /// envelope with a held id.
+    /// Deduplicated by ENVELOPE (block id, proposer signature and, until
+    /// the body was checked, body: [`repeats_parked`]) across both waiting
+    /// and ready-to-promote tails, so a mesh that hands the same orphan
+    /// back on every heartbeat occupies one slot rather than the whole
+    /// pool. See [`Self::room_beside_same_id`] for another envelope with a
+    /// held id.
     fn park_orphan(&mut self, id: [u8; 32], env: BlockEnvelope, src: Source) -> bool {
         self.park_envelope(id, env, src, None, false)
     }
@@ -6570,7 +6606,7 @@ impl Engine {
             .orphans
             .iter()
             .chain(self.deferred_orphans.iter())
-            .any(|(seen, held, _, _, _)| *seen == id && held.proposer_sig == env.proposer_sig)
+            .any(|(seen, held, _, proof, _)| *seen == id && repeats_parked(held, proof.is_some(), &env))
         {
             return false;
         }

@@ -678,6 +678,56 @@ fn the_envelopes_held_for_one_id_are_capped_and_the_signed_one_keeps_a_place() {
     assert!(engine.orphans.len() <= ORPHAN_MAX);
 }
 
+/// A parked envelope is told apart by its body too. One parked before its
+/// proposer was authenticated has not had its body checked against the
+/// header, so a copy of a block's header and signature over ANOTHER body
+/// can be parked by anyone wherever the real signature fails the door's
+/// check. It used to pass for the block: the real envelope was answered as
+/// an exact repeat. Now both are held, and when the door can judge them the
+/// copy is refused for its body and the block is kept.
+#[test]
+fn a_copy_of_a_header_and_signature_over_another_body_does_not_pass_for_the_block() {
+    let (mut engine, _dir, _clock, id, signed, _unsigned) = orphan_twins();
+    // Every index is "deposit-added" (O04), and the door reads another key
+    // for this header: the real signature fails its check and is parked.
+    engine.genesis_validator_indices.clear();
+    let parent = signed.header.parent;
+    let named = name_the_other_key(&mut engine, parent);
+    let mut copy = signed.clone();
+    copy.body.transactions.push(vec![0x5A; 40]);
+    assert_eq!(*copy.block_id().as_bytes(), id, "fixture: the same header");
+    assert_eq!(copy.proposer_sig, signed.proposer_sig, "fixture: and the same signature");
+
+    assert_eq!(gossip(&mut engine, copy.clone(), 0xD1), Verdict::Ignore);
+    assert_eq!(parked_with_id(&engine, &id), 1, "fixture: the copy is parked, its body unread");
+    assert_eq!(gossip(&mut engine, signed.clone(), 0xD2), Verdict::Ignore);
+    assert_eq!(parked_with_id(&engine, &id), 2, "the block itself is held beside the copy");
+    for _ in 0..3 {
+        assert_eq!(gossip(&mut engine, signed.clone(), 0xD3), Verdict::Ignore);
+        assert_eq!(gossip(&mut engine, copy.clone(), 0xD4), Verdict::Ignore);
+    }
+    assert_eq!(parked_with_id(&engine, &id), 2, "an exact repeat of either takes no place");
+
+    // The door reads the registered key again: both are judged. The copy
+    // does not commit to its body and is refused; the block is held as the
+    // authenticated orphan it is, and asks for its gap.
+    assert!(!engine.needs_sync);
+    name_the_registered_key(&mut engine, parent, named);
+    while engine.release_orphan_turn() {}
+    assert!(
+        engine.orphans.iter().any(|(seen, held, _, proof, _)| *seen == id
+            && proof.is_some()
+            && held.body.transactions == signed.body.transactions),
+        "the block is held, authenticated"
+    );
+    assert!(
+        !engine.orphans.iter().chain(engine.deferred_orphans.iter()).any(|(seen, held, ..)| *seen == id
+            && held.body.transactions == copy.body.transactions),
+        "the copy is gone"
+    );
+    assert!(engine.needs_sync);
+}
+
 /// The record of the authority a block was parked under is per block id
 /// (V1-2). When the door reads another authority for the header and parks
 /// a second envelope under it, the one parked earlier is judged again now:
