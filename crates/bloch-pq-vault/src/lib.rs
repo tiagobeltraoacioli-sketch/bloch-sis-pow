@@ -18,8 +18,9 @@
 //!   branch-A / clawback transactions with real sighash handling.
 //! - [`anchor`]   — the `PqShieldAnchor` record: serialize/deserialize, PQ sign/verify,
 //!   and its `bloch-euvm` guard program.
-//! - [`script_eval`] — a narrow, honestly-scoped evaluator used by the tests to *prove*
+//! - `script_eval` — a narrow, honestly-scoped evaluator used by the tests to *prove*
 //!   the clawback hash-lock + CSV delay behave (NOT a consensus engine — see its docs).
+//!   Compiled only in test builds and under the `script-eval` feature.
 //!
 //! ---
 //! # HONEST LIMITS (mandatory reading — spec §0, §2.0, §9)
@@ -78,6 +79,11 @@
 pub mod anchor;
 pub mod construction;
 pub mod preimage;
+// Review of 2026-11-27 (V6): the evaluator is a narrow test interpreter, not
+// Bitcoin consensus, so it is compiled only for this crate's tests and for a
+// caller that asks for it by name (feature `script-eval`). Nothing in a
+// default build can mistake it for a production validator.
+#[cfg(any(test, feature = "script-eval"))]
 pub mod script_eval;
 pub mod vault;
 
@@ -413,6 +419,8 @@ pub fn anchor_guard_custody_hash(btc_pubkey: &[u8], pq_recovery_pubkey: &[u8]) -
 }
 
 #[cfg(test)]
+// The end-to-end scripts are exercised through the deprecated unchecked builders too.
+#[allow(deprecated)]
 mod e2e_tests {
     use super::*;
     use crate::anchor::*;

@@ -100,3 +100,44 @@ This follows [BIP-68](https://github.com/bitcoin/bips/blob/master/bip-0068.media
 It does not turn the evaluator into Bitcoin Core validation: full transaction
 acceptance, time-based locks, script policy and regtest qualification remain
 outside its supported model. Emitted default transaction bytes are unchanged.
+
+# Review follow-up — 2026-12-01
+
+Two items of the external review of 2026-11-27, corrected in the library.
+Neither changes a derivation, a script, an address or a wire format.
+
+## Checked preimage derivation (PV-02)
+
+`preimage::derive_recovery_secret_checked` and `preimage::derive_recovery_checked`
+are the entry points for a new vault. They refuse a PQ secret key shorter than
+32 bytes (an empty key gives an `r` anyone can recompute) and a vault ID that
+is empty or longer than 1024 bytes (an empty ID gives every vault of one key
+the same `r`). Accepted input yields exactly the bytes of the unchecked
+functions, which keep accepting everything so that an existing vault restores
+with whatever it was built with. The 32-byte floor catches empty or truncated
+material; it does not measure entropy. Uniqueness of the vault ID is still the
+caller's responsibility.
+
+Related and NOT corrected here (PV-01): V1 and V2 vault keys do not depend on
+the network, so with them a vault ID reused on testnet and mainnet gives one
+`r` for both, and spending the testnet vault reveals the mainnet hash-lock
+preimage. Only V3 keys differ by network. A caller using V1 or V2 keys must
+put the network in the vault ID. Changing the derivation would move the
+addresses of funded vaults and needs a new, versioned format.
+
+Also NOT corrected (PV-04): a signed anchor carries no sequence number or
+expiry, so an old anchor of the same owner stays valid after the owner signs a
+new one. A relying party must track which anchor is current by other means.
+Adding a field changes the signed format.
+
+## Unchecked builders and the test evaluator (V6)
+
+`vault::build_unvault_tx`, `vault::build_branch_a_tx` and
+`vault::build_clawback_tx` are deprecated: they subtract the fee with
+saturation and check nothing, and exist only to reproduce an existing funded
+vault. Their bytes are unchanged and still pinned by the regressions. The
+`*_checked` functions no longer call them; both share a private body.
+
+`script_eval` is compiled only for this crate's tests and under the new
+`script-eval` feature, off by default. It is a narrow test interpreter, not
+Bitcoin consensus, and a default build no longer exposes it.

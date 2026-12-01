@@ -88,6 +88,8 @@ impl SeparatedDepositV1 {
 }
 
 #[cfg(test)]
+// Branch A of a funded trigger is rebuilt with the deprecated unchecked builder.
+#[allow(deprecated)]
 mod tests {
     use super::*;
     use bitcoin::{hashes::Hash, Network, Txid};

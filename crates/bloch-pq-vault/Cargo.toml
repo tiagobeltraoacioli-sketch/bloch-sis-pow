@@ -22,3 +22,9 @@ hkdf             = "0.12"
 hex              = "0.4"
 
 zeroize = "1"
+
+[features]
+# Exposes `script_eval`, the narrow TEST interpreter for the vault's two
+# witnessScripts. It is not Bitcoin consensus: production spends are validated
+# with bitcoinconsensus or a full node. Off by default (review V6).
+script-eval = []

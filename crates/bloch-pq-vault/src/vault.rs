@@ -197,7 +197,18 @@ pub fn trigger_script_pubkey(p: &VaultParams) -> ScriptBuf {
 /// moment a pubkey / the preimage `r` is revealed. Version 2 (required for the CSV that
 /// branch A of `T` will later use). The deposit input itself carries no relative
 /// timelock, so its `nSequence` is set to enable RBF.
+#[deprecated(note = "unchecked: saturating fee subtraction and no outpoint, amount, dust, fee, delay or role-key check; only for reproducing an existing funded vault. Use `build_unvault_tx_checked`")]
 pub fn build_unvault_tx(
+    p: &VaultParams,
+    deposit_outpoint: OutPoint,
+    deposit_amount_sat: u64,
+    fee_sat: u64,
+) -> Transaction {
+    unvault_tx(p, deposit_outpoint, deposit_amount_sat, fee_sat)
+}
+
+/// The body shared by [`build_unvault_tx`] and [`build_unvault_tx_checked`]: no validation.
+fn unvault_tx(
     p: &VaultParams,
     deposit_outpoint: OutPoint,
     deposit_amount_sat: u64,
@@ -226,13 +237,25 @@ pub fn build_unvault_tx_checked(p: &VaultParams, deposit_outpoint: OutPoint,
     validate_new_vault_params(p)?;
     if deposit_outpoint.is_null() { return Err(VaultTxError::NullOutpoint); }
     checked_output_value(deposit_amount_sat, fee_sat, &trigger_script_pubkey(p))?;
-    Ok(build_unvault_tx(p, deposit_outpoint, deposit_amount_sat, fee_sat))
+    Ok(unvault_tx(p, deposit_outpoint, deposit_amount_sat, fee_sat))
 }
 
 /// Build the **branch A** (normal, delayed) spend of the TRIGGER `T` to `destination`.
 /// Its input `nSequence` encodes the CSV relative timelock Δ (BIP-68), so the network
 /// will only accept it once Δ blocks have matured since `T` confirmed.
+#[deprecated(note = "unchecked: saturating fee subtraction and no outpoint, amount, dust, fee, delay or role-key check; only for reproducing an existing funded vault. Use `build_branch_a_tx_checked`")]
 pub fn build_branch_a_tx(
+    p: &VaultParams,
+    trigger_outpoint: OutPoint,
+    trigger_amount_sat: u64,
+    destination: &Address,
+    fee_sat: u64,
+) -> Transaction {
+    branch_a_tx(p, trigger_outpoint, trigger_amount_sat, destination, fee_sat)
+}
+
+/// The body shared by [`build_branch_a_tx`] and [`build_branch_a_tx_checked`]: no validation.
+fn branch_a_tx(
     p: &VaultParams,
     trigger_outpoint: OutPoint,
     trigger_amount_sat: u64,
@@ -265,7 +288,7 @@ pub fn build_branch_a_tx_checked(p: &VaultParams, trigger_outpoint: OutPoint,
     validate_new_vault_params(p)?;
     if trigger_outpoint.is_null() { return Err(VaultTxError::NullOutpoint); }
     checked_output_value(trigger_amount_sat, fee_sat, &destination.script_pubkey())?;
-    Ok(build_branch_a_tx(p, trigger_outpoint, trigger_amount_sat, destination, fee_sat))
+    Ok(branch_a_tx(p, trigger_outpoint, trigger_amount_sat, destination, fee_sat))
 }
 
 /// Build the **branch B** clawback spend of the TRIGGER `T` to `safe_destination`
@@ -273,7 +296,18 @@ pub fn build_branch_a_tx_checked(p: &VaultParams, trigger_outpoint: OutPoint,
 /// owner/watchtower can execute it during the delay window Δ. `nSequence` opts into RBF,
 /// but a keyless watchtower needs pre-signed replacements; the bit alone grants no
 /// third-party fee-bump authority (spec §2.2 / §4.1).
+#[deprecated(note = "unchecked: saturating fee subtraction and no outpoint, amount, dust, fee, delay or role-key check; only for reproducing an existing funded vault. Use `build_clawback_tx_checked`")]
 pub fn build_clawback_tx(
+    trigger_outpoint: OutPoint,
+    trigger_amount_sat: u64,
+    safe_destination: &Address,
+    fee_sat: u64,
+) -> Transaction {
+    clawback_tx(trigger_outpoint, trigger_amount_sat, safe_destination, fee_sat)
+}
+
+/// The body shared by [`build_clawback_tx`] and [`build_clawback_tx_checked`]: no validation.
+fn clawback_tx(
     trigger_outpoint: OutPoint,
     trigger_amount_sat: u64,
     safe_destination: &Address,
@@ -302,7 +336,7 @@ pub fn build_clawback_tx_checked(trigger_outpoint: OutPoint, trigger_amount_sat:
     safe_destination: &Address, fee_sat: u64) -> Result<Transaction, VaultTxError> {
     if trigger_outpoint.is_null() { return Err(VaultTxError::NullOutpoint); }
     checked_output_value(trigger_amount_sat, fee_sat, &safe_destination.script_pubkey())?;
-    Ok(build_clawback_tx(trigger_outpoint, trigger_amount_sat, safe_destination, fee_sat))
+    Ok(clawback_tx(trigger_outpoint, trigger_amount_sat, safe_destination, fee_sat))
 }
 
 /// One unsigned replacement in a clawback fee ladder.
@@ -401,6 +435,8 @@ pub fn p2wsh_sighash_checked(tx: &Transaction, input_index: usize,
 }
 
 #[cfg(test)]
+// These tests also pin the deprecated unchecked builders byte for byte.
+#[allow(deprecated)]
 mod tests {
     use super::*;
     use bitcoin::hex::DisplayHex;

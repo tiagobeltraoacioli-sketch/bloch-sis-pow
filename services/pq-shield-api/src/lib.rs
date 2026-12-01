@@ -876,6 +876,8 @@ pub fn router() -> Router {
 }
 
 #[cfg(test)]
+// The checked responses are compared with the deprecated unchecked builders.
+#[allow(deprecated)]
 mod tests {
     use super::*;
     use bloch_pq_vault::anchor::{sign_anchor, verify_anchor};
