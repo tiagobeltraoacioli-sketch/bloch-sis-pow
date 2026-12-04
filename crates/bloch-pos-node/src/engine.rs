@@ -21931,13 +21931,15 @@ mod ingest_admission_tests {
             assert!(!msg.contains("  "), "no runs of spaces in the operator text: {msg}");
         }
         // As shipped: the two gates armed 2026-11-13 at 8620 left the list
-        // when the release anchor was re-baked at epoch 8742, and three are
-        // armed at 10400 (docs/FLAG-DAY-E10400.md). Below 10400 the message
-        // is the plain one; from it on the three are named.
+        // when the release anchor was re-baked at epoch 8742, three are
+        // armed at 10400 (docs/FLAG-DAY-E10400.md), and a fourth, the epoch
+        // lockup, at 10440 (docs/EPOCH-LOCKUP.md). Below 10400 the message
+        // is the plain one; from each of the two epochs on, its gates are
+        // named.
         for epoch in [8_619, 8_620, 8_742, 10_399] {
             assert_eq!(replay_failure_message(epoch), plain, "{epoch}");
         }
-        for epoch in [10_400, M - 1] {
+        for epoch in [10_400, 10_439, 10_440, M - 1] {
             let msg = replay_failure_message(epoch);
             assert!(msg.starts_with(plain), "{msg}");
             for gate in [
@@ -21947,6 +21949,11 @@ mod ingest_admission_tests {
             ] {
                 assert!(msg.contains(gate), "{epoch}: {msg}");
             }
+            assert_eq!(
+                msg.contains("params::EPOCH_LOCKUP_ACTIVATION_EPOCH = 10440"),
+                epoch >= 10_440,
+                "{epoch}: {msg}"
+            );
         }
         assert_eq!(
             bloch_pos_committee::hard_forks::gates_armed_at_or_below(
@@ -21954,7 +21961,7 @@ mod ingest_admission_tests {
                 M - 1
             )
             .len(),
-            3
+            4
         );
         // Wiring: the production message is the tested one over the
         // canonical list, and boot replay fails with it.

@@ -109,9 +109,10 @@ pub const HARD_FORK_GATES: &[HardForkGate] = &[
 /// `params::EPOCH_LOCKUP_ACTIVATION_EPOCH` (the epoch lockup, `lockup.rs`)
 /// is under the same scope: it refuses transfers of listed outputs. It is
 /// not one of the hard-fork 1-3 gates this file schedules, so it is not
-/// listed here; it is armed only by the owner decision of 2026-12-03 in a
-/// release made for it (`docs/EPOCH-LOCKUP.md` section 6), never as a
-/// passenger of another release.
+/// listed here; it is armed at epoch 10,440 by the owner decisions of
+/// 2026-12-03 and 2026-12-04, in a release made for it
+/// (`docs/EPOCH-LOCKUP.md` section 6), never as a passenger of another
+/// release.
 pub const NEVER_IN_A_SCHEDULED_RELEASE: &[&str] = &["params::LATTICE_EMERGENCY_ACTIVATION_EPOCH"];
 
 /// Gates the next release may arm (owner decision 2026-10-25: HF1, HF2 and
@@ -614,7 +615,8 @@ mod tests {
         // rule). Three listed gates are armed at 10400 (the 2026-12-07 flag
         // day, docs/FLAG-DAY-E10400.md): above the 8742 anchor, so it passes,
         // and an anchor re-baked at or past 10400 before they leave the list
-        // is refused.
+        // is refused. A fourth is armed at 10440, the epoch lockup
+        // (docs/EPOCH-LOCKUP.md), under the same rule.
         assert!(check_gates_above_anchored_history(GATES_UNARMED_IN_CANONICAL_HISTORY, 8_742).is_ok());
         assert!(check_gates_above_anchored_history(GATES_UNARMED_IN_CANONICAL_HISTORY, 10_399).is_ok());
         assert!(check_gates_above_anchored_history(GATES_UNARMED_IN_CANONICAL_HISTORY, 10_400).is_err());
@@ -625,8 +627,10 @@ mod tests {
                 ("params::ANCESTRY_SEED_ACTIVATION_EPOCH", 10_400),
                 ("params::STAKING_TX_METERING_ACTIVATION_EPOCH", 10_400),
                 ("params::STATIC_KEY_NETWORK_BINDING_ACTIVATION_EPOCH", 10_400),
+                ("params::EPOCH_LOCKUP_ACTIVATION_EPOCH", 10_440),
             ]
         );
+        assert_eq!(gates_armed_at_or_below(GATES_UNARMED_IN_CANONICAL_HISTORY, 10_439).len(), 3);
         for gone in ["params::ATTESTATION_SLOT_EPOCH_BINDING_ACTIVATION_EPOCH", "params::KES_FIRST_KEY_FLOOR_ACTIVATION_EPOCH"] {
             assert!(GATES_UNARMED_IN_CANONICAL_HISTORY.iter().all(|(name, _)| *name != gone), "{gone}");
         }

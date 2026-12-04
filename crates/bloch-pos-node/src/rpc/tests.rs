@@ -238,15 +238,16 @@ fn test_transfer(inputs: u32, tx_bytes: u64, tip: u128) -> PosTransaction {
     }
 }
 
-/// Epoch lockup, as shipped (gate inert): `getchaininfo` names the gate, and
-/// the output rows of `getutxos` / `gettxout` are exactly what they were.
+/// Epoch lockup, as shipped (armed at epoch 10,440), on a network without a
+/// schedule: `getchaininfo` names the gate, and the output rows of
+/// `getutxos` / `gettxout` are exactly what they were.
 #[test]
-fn the_epoch_lockup_is_reported_and_changes_no_output_row_while_inert() {
+fn the_epoch_lockup_is_reported_and_changes_no_output_row_the_schedule_does_not_name() {
     let st = state_with_balances();
     let head = st.head();
     let v = chain_info_json(&st, &head, st.state_root(), 0, Some(0), 12, 2, 3, 0, "devnet", (Some(0), None));
     let lockup = v.get("epoch_lockup").expect("getchaininfo.epoch_lockup");
-    assert_eq!(lockup.get("activation_epoch"), Some(&Json::Null));
+    assert_eq!(lockup.get("activation_epoch").and_then(Json::as_u64), Some(10_440));
     assert_eq!(lockup.get("active"), Some(&Json::Bool(false)));
     assert_eq!(lockup.get("legacy"), Some(&Json::Null));
     assert_eq!(lockup.get("scripts"), Some(&Json::Arr(vec![])));

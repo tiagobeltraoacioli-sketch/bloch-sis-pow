@@ -250,7 +250,7 @@ pub struct CarryoverCommitment {
 ///
 /// Since 2026-12-03 `bloch-pos-committee` carries a rule that does refuse
 /// spends before a fixed epoch: the epoch lockup (`lockup.rs`,
-/// `params::EPOCH_LOCKUP_ACTIVATION_EPOCH`, shipped INERT;
+/// `params::EPOCH_LOCKUP_ACTIVATION_EPOCH`, armed at epoch 10,440;
 /// `docs/EPOCH-LOCKUP.md`). It reads its own schedule and never this field.
 /// On mainnet that schedule names the Genesis-3 carryover outpoints and two
 /// listed keys, and no genesis allocation

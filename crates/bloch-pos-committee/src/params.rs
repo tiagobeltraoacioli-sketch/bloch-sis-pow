@@ -4285,7 +4285,7 @@ pub(crate) mod credential_rotation_limit_rehearsal {
 
 /// Epoch lockup (owner decision 2026-12-03): from this epoch, the outputs
 /// the network's lockup schedule names are refused as inputs until their
-/// unlock epoch. `u64::MAX` means INERT.
+/// unlock epoch.
 ///
 /// On the Genesis-4 mainnet the schedule (`lockup::MAINNET`) names the
 /// Genesis-3 carryover outpoints that are still unspent (cliff at epoch
@@ -4300,14 +4300,25 @@ pub(crate) mod credential_rotation_limit_rehearsal {
 /// below the gate, and for every output the schedule does not name, each
 /// transaction class decides exactly as before. Blocks already on the chain
 /// were not checked against it and spend what it forbids, so it must be
-/// armed at a FUTURE epoch only, with the usual flag-day margin, after a
-/// mixed-fleet qualification; there is no runtime override. It reverses the
+/// armed at a FUTURE epoch only; there is no runtime override. It reverses the
 /// shipped position that every output is liquid from slot 0
 /// (`bloch-pos-node` `GenesisAllocation`), which is why it is a separate,
 /// explicit owner decision and not part of any scheduled hard fork: arming
 /// it stops holders from moving coins they can move today.
-/// `the_shipped_gate_is_inert` (`lockup.rs`) pins the inert value.
-pub const EPOCH_LOCKUP_ACTIVATION_EPOCH: u64 = u64::MAX;
+///
+/// ARMED at 10440 (owner decision 2026-12-04: the lockup takes effect on
+/// 7 December 2026). Epoch 10,440 begins 2026-12-07 21:31:19 UTC: 116 days
+/// after epoch 0, and 40 epochs after the flag day of epoch 10,400
+/// ([`FLAG_DAY_E10400`]), so each boundary can be read on its own.
+///
+/// The lead time is shorter than the flag-day runbook asks of a rule that
+/// splits the network (`docs/FLAG-DAY-E10400.md` 1.1). This rule only
+/// narrows what is valid: a node that does not carry it keeps following the
+/// chain. What must hold before the epoch is that more than two thirds of
+/// the stake runs a binary that carries it (`docs/EPOCH-LOCKUP.md` 6).
+/// `the_shipped_gate_binds_at_epoch_10440` (`lockup.rs`) pins the value.
+pub const EPOCH_LOCKUP_ACTIVATION_EPOCH: u64 = 10_440;
+const _: () = assert!(EPOCH_LOCKUP_ACTIVATION_EPOCH > FLAG_DAY_E10400);
 
 pub(crate) fn epoch_lockup_active(epoch: u64) -> bool {
     #[cfg(test)]

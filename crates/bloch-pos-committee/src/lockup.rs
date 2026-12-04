@@ -452,7 +452,7 @@ pub fn spend_refused(
 /// `params::EPOCH_LOCKUP_ACTIVATION_EPOCH`. Consensus never calls this; it
 /// exists so the node-side fronts of the rule (the mempool door, the RPC
 /// projection) share the comparison below instead of copying it, and can be
-/// tested armed while the shipped gate is inert.
+/// tested under a gate other than the shipped one.
 pub fn spend_refused_under(
     gate_epoch: u64,
     network: Option<[u8; 32]>,
@@ -646,13 +646,41 @@ mod tests {
         assert_eq!(lock_of(None, &txid(1), 0, &carried(MAINNET.scripts[0].key_hash20)), None);
     }
 
+    /// The shipped gate (owner decision 2026-12-04): epoch 10,440, which
+    /// begins 2026-12-07 21:31:19 UTC. Moving it is a release decision.
+    /// Native-form outputs, so only the listed-key class can hold them.
     #[test]
-    fn the_shipped_gate_is_inert() {
-        assert_eq!(params::EPOCH_LOCKUP_ACTIVATION_EPOCH, u64::MAX);
-        let team = carried(MAINNET.scripts[0].key_hash20);
-        for epoch in [0, 10_400, 32_849, u64::MAX - 1, u64::MAX] {
-            assert_eq!(spend_refused(Some(MAINNET_NETWORK), epoch, &txid(1), 0, &team), None);
+    fn the_shipped_gate_binds_at_epoch_10440() {
+        assert_eq!(params::EPOCH_LOCKUP_ACTIVATION_EPOCH, 10_440);
+        // 116 days after epoch 0, at the time of day of genesis.
+        assert_eq!(params::EPOCH_LOCKUP_ACTIVATION_EPOCH, 116 * EPOCHS_PER_DAY);
+        let team = native(MAINNET.scripts[0].key_hash20);
+        let founder = native(MAINNET.scripts[1].key_hash20);
+        for (epoch, team_held, founder_held) in [
+            (0, false, false),
+            (10_400, false, false),
+            (10_439, false, false),
+            (10_440, true, true),
+            (32_849, true, true),
+            (32_850, true, false),
+            (65_789, true, false),
+            (65_790, false, false),
+            (u64::MAX, false, false),
+        ] {
+            assert_eq!(
+                spend_refused(Some(MAINNET_NETWORK), epoch, &txid(1), 0, &team),
+                team_held.then_some(Refusal::Locked { unlock_epoch: 65_790 }),
+                "team allocation at epoch {epoch}"
+            );
+            assert_eq!(
+                spend_refused(Some(MAINNET_NETWORK), epoch, &txid(1), 0, &founder),
+                founder_held.then_some(Refusal::Locked { unlock_epoch: 32_850 }),
+                "founder wallet at epoch {epoch}"
+            );
         }
+        // No other network has a schedule, whatever the gate.
+        assert_eq!(spend_refused(Some(NET), 10_440, &txid(1), 0, &team), None);
+        assert_eq!(spend_refused(None, 10_440, &txid(1), 0, &team), None);
     }
 
     /// A transaction class that consumes an output without asking the lockup

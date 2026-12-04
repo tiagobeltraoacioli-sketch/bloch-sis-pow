@@ -132,11 +132,38 @@ fn the_mainnet_lockup_schedule_describes_the_shipped_genesis() {
         assert!(allocation.script_hash[..20] != team && allocation.script_hash[..20] != founder);
     }
 
-    // As shipped, nothing is refused at any epoch.
-    assert_eq!(bloch_pos_committee::params::EPOCH_LOCKUP_ACTIVATION_EPOCH, u64::MAX);
-    for epoch in [0, 10_400, 32_849, 65_789] {
-        assert_eq!(lockup::spend_refused(Some(MAINNET_NETWORK), epoch, &first.txid, first.vout, &first.script_hash), None);
-        assert_eq!(lockup::spend_refused(Some(MAINNET_NETWORK), epoch, &[1; 32], 0, &carried(team)), None);
-        assert_eq!(lockup::spend_refused(Some(MAINNET_NETWORK), epoch, &[1; 32], 0, &carried(founder)), None);
+    // As shipped: armed at epoch 10,440 (2026-12-07 21:31:19 UTC). Below it
+    // nothing is refused; from it, each class until its own cliff. With the
+    // real set installed, a carried outpoint and the two listed keys.
+    assert_eq!(bloch_pos_committee::params::EPOCH_LOCKUP_ACTIVATION_EPOCH, 10_440);
+    let until = |held: bool, unlock_epoch: u64| held.then_some(lockup::Refusal::Locked { unlock_epoch });
+    for (epoch, twelve_months_held, team_held) in [
+        (0, false, false),
+        (10_400, false, false),
+        (10_439, false, false),
+        (10_440, true, true),
+        (32_849, true, true),
+        (32_850, false, true),
+        (65_789, false, true),
+        (65_790, false, false),
+    ] {
+        assert_eq!(
+            lockup::spend_refused(Some(MAINNET_NETWORK), epoch, &first.txid, first.vout, &first.script_hash),
+            until(twelve_months_held, 32_850),
+            "carried outpoint at epoch {epoch}"
+        );
+        assert_eq!(
+            lockup::spend_refused(Some(MAINNET_NETWORK), epoch, &[1; 32], 0, &carried(founder)),
+            until(twelve_months_held, 32_850),
+            "founder wallet at epoch {epoch}"
+        );
+        assert_eq!(
+            lockup::spend_refused(Some(MAINNET_NETWORK), epoch, &[1; 32], 0, &carried(team)),
+            until(team_held, 65_790),
+            "team allocation at epoch {epoch}"
+        );
     }
+    // What a carried outpoint paid, and a stranger's output, are free.
+    assert_eq!(lockup::spend_refused(Some(MAINNET_NETWORK), 10_440, &[1; 32], 0, &first.script_hash), None);
+    assert_eq!(lockup::spend_refused(Some(MAINNET_NETWORK), 10_440, &[1; 32], 0, &stranger), None);
 }

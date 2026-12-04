@@ -408,8 +408,14 @@ mod tests {
     #[test]
     fn epoch_lockup_reports_the_mainnet_schedule_and_the_gate() {
         let mainnet = Some(lockup::MAINNET_NETWORK);
-        // As shipped: inert.
-        let v = epoch_lockup_json(mainnet, 10_400);
+        // As shipped: armed at epoch 10,440.
+        let v = epoch_lockup_json(mainnet, 10_439);
+        assert_eq!(field(&v, "activation_epoch"), &Json::u(10_440));
+        assert_eq!(field(&v, "active"), &Json::Bool(false));
+        let v = epoch_lockup_json(mainnet, 10_440);
+        assert_eq!(field(&v, "active"), &Json::Bool(true));
+        // An inert gate reads as no epoch at all.
+        let v = epoch_lockup_json_from(u64::MAX, mainnet, 10_440);
         assert_eq!(field(&v, "activation_epoch"), &Json::Null);
         assert_eq!(field(&v, "active"), &Json::Bool(false));
         // Armed, before and from the gate.
@@ -452,9 +458,14 @@ mod tests {
             script_hash: carried(lockup::MAINNET.scripts[0].key_hash20),
         };
         let free = EutxoEntry { txid: [0x42; 32], vout: 0, value: 1, script_hash: [0x5C; 32] };
-        // Inert (as shipped): no member at all, so every answer is unchanged.
-        assert_eq!(utxo_lockup_json(mainnet, 12_000, &team), None);
+        // An inert gate: no member at all, so every answer is unchanged.
         assert_eq!(utxo_lockup_json_from(u64::MAX, mainnet, 12_000, &team), None);
+        // As shipped (armed at epoch 10,440): the member, and the verdict.
+        for (head, locked) in [(10_439, false), (10_440, true)] {
+            let v = utxo_lockup_json(mainnet, head, &team).expect("a listed key under the shipped gate");
+            assert_eq!(field(&v, "unlock_epoch"), &Json::u(65_790));
+            assert_eq!(field(&v, "locked"), &Json::Bool(locked), "head epoch {head}");
+        }
         // Armed: the schedule's epoch, and the verdict at the head epoch.
         for (head, locked) in [(11_999, false), (12_000, true), (65_789, true), (65_790, false)] {
             let v = utxo_lockup_json_from(12_000, mainnet, head, &team).expect("a listed key");
@@ -468,7 +479,7 @@ mod tests {
             value: 1,
             script_hash: carried(lockup::MAINNET.scripts[1].key_hash20),
         };
-        assert_eq!(utxo_lockup_json(mainnet, 12_000, &founder), None);
+        assert_eq!(utxo_lockup_json_from(u64::MAX, mainnet, 12_000, &founder), None);
         for (head, locked) in [(11_999, false), (12_000, true), (32_849, true), (32_850, false)] {
             let v = utxo_lockup_json_from(12_000, mainnet, head, &founder).expect("a listed key");
             assert_eq!(field(&v, "unlock_epoch"), &Json::u(32_850));

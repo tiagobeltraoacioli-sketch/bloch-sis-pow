@@ -2,8 +2,9 @@
 
 # Epoch lockup: `EPOCH_LOCKUP_ACTIVATION_EPOCH`
 
-Status: **implemented, shipped INERT** (`u64::MAX`). Nothing described here
-is in force on any network until a release arms the gate.
+Status: **armed at epoch 10,440** (2026-12-07 21:31:19 UTC; owner decision
+2026-12-04). Nothing described here is in force before that epoch, and
+nothing on any network other than the Genesis-4 mainnet.
 
 Code: `crates/bloch-pos-committee/src/lockup.rs` (the rule),
 `params::EPOCH_LOCKUP_ACTIVATION_EPOCH` (the gate). This file, the constant
@@ -23,6 +24,10 @@ from it on). The second class lists two keys:
 
 Both cliffs are counted from Genesis-4 epoch 0 (2026-08-13 21:31:19.962 UTC,
 `genesis_time_ms` 1786656679962): 365 days and 731 days, at 90 epochs a day.
+
+**When it takes effect.** Epoch 10,440, which begins 2026-12-07 21:31:19
+UTC: 116 days after epoch 0, and 40 epochs (10 hours 40 minutes) after the
+flag day of epoch 10,400.
 
 **Why the legacy class.** Genesis-4 restarted the chain from block 1 and
 carried the Genesis-3 balances over multiplied by 100/21 (about 4.76 times).
@@ -148,22 +153,39 @@ Blocks already on the chain were never checked against the rule and spend
 what it forbids. **The gate must be armed at a future epoch only.** There is
 no runtime override.
 
-Checklist for the release that arms it:
+### The arming of 2026-12-04
 
-1. Choose the activation epoch with the usual flag-day margin after the last
-   node is upgraded. It must be below 32,850 (compile-time assertion).
-2. Set `params::EPOCH_LOCKUP_ACTIVATION_EPOCH`. The tests that pin the inert
-   value then fail by design and take the armed expectations:
-   `lockup::tests::the_shipped_gate_is_inert`,
-   `hard_forks::GATES_UNARMED_IN_CANONICAL_HISTORY`,
-   `engine::epoch_lockup_door_tests::the_shipped_door_refuses_nothing`,
-   the last block of `tests/epoch_lockup_mainnet.rs`, and
-   `rpc::tests::the_epoch_lockup_is_reported_and_changes_no_output_row_while_inert`.
-3. Mixed-fleet rehearsal across the activation epoch on a devnet built with
-   a test schedule (the mainnet schedule applies to mainnet only).
-4. Release the wallet that skips locked outputs first.
-5. Rebuild the indexer from the same commit.
-6. Publish the schedule (this file is the technical reference).
+`params::EPOCH_LOCKUP_ACTIVATION_EPOCH = 10_440`. The value is pinned by
+`lockup::tests::the_shipped_gate_binds_at_epoch_10440`,
+`engine::epoch_lockup_door_tests::the_shipped_door_refuses_from_the_armed_epoch`,
+the last block of `tests/epoch_lockup_mainnet.rs` and the RPC tests of
+`rpc/consensus_gates.rs`; moving the epoch means moving all of them. It must
+stay below 32,850 (compile-time assertion). The gate stays on
+`hard_forks::GATES_UNARMED_IN_CANONICAL_HISTORY`, as every gate does after it
+is armed, and is above the release anchor.
+
+The lead time is days, not the `2 x (R + S + D)` epochs that
+`docs/FLAG-DAY-E10400.md` 1.1 asks of a flag day. That margin protects the
+nodes a rule would split from the network, and this rule splits nobody. What
+it needs instead, before epoch 10,440:
+
+1. **More than two thirds of the stake on a binary that carries the rule.**
+   Above two thirds the upgraded nodes finalize on their own, and a block
+   with a locked spend is never finalized. The lower the share, the longer
+   such a block, from a proposer that does not carry the rule, can hold part
+   of the attesters.
+2. The release qualification with the gate forced into copied mainnet
+   history: identical state below the forced epoch, and from it the first
+   block that spends a carried outpoint refused.
+3. The indexer rebuilt from the same commit.
+4. The wallet release that leaves locked outputs out of coin selection.
+   Without it, a wallet that holds locked and free outputs builds
+   transactions the node refuses.
+5. The schedule published (this file is the technical reference).
+
+Not done for this arming: a mixed-fleet rehearsal across the activation
+epoch on a devnet. The schedule applies to mainnet only, so that rehearsal
+needs a build with a test schedule, and none exists outside the unit tests.
 
 This reverses two positions the repository states elsewhere, which is why it
 is an explicit owner decision and not part of a scheduled hard fork: that

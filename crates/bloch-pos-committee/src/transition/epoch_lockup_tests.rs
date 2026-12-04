@@ -52,7 +52,7 @@ fn a_locked_key_cannot_transfer_in_either_output_form_until_its_epoch() {
     let spend_carried = transfer_spending(std::slice::from_ref(&carried), &alice, bob, 512, 0, price);
     let both = transfer_spending(&[native.clone(), carried.clone()], &alice, bob, 512, 0, price);
 
-    // Scheduled but not in force (the gate is inert, as shipped).
+    // Scheduled but not in force (below the shipped gate, no rehearsal open).
     {
         let _schedule = lock_key(&alice, g.epoch + 10);
         assert!(g.clone().apply_transfer(&spend_native, price, &ToyVerifier).is_ok());
@@ -181,7 +181,7 @@ fn a_block_spending_a_locked_output_is_invalid() {
     let body = std::slice::from_ref(&tx);
     let block = build_block(&t, &g, 1, &[], body, &mut chains);
     let _schedule = lock_key(&alice, crate::epoch_of(1) + 1);
-    assert!(t.apply_block(&g, &block, &[], body).is_ok(), "valid while the gate is inert");
+    assert!(t.apply_block(&g, &block, &[], body).is_ok(), "valid below the gate");
     let _gate = epoch_lockup_rehearsal::open_at(crate::epoch_of(1));
     assert_eq!(
         t.compute_post_state(&g, &block, &[], body).map(|_| ()),
@@ -211,7 +211,7 @@ fn the_mainnet_schedule_binds_a_state_of_that_network() {
     assert_eq!(g.utxo_lock(&team), Some(lockup::Lock::Until(65_790)));
     assert_eq!(g.utxo_lock(&founder), Some(lockup::Lock::Until(32_850)));
     assert_eq!(g.utxo_lock(&native), None);
-    // As shipped nothing is in force.
+    // Below the shipped gate nothing is in force.
     assert!(!g.input_locked(&team) && !g.input_locked(&other_carried) && !g.input_locked(&founder));
 
     let _gate = epoch_lockup_rehearsal::open_at(10_500);

@@ -665,7 +665,7 @@ pub(super) const INPUT_UNDER_EPOCH_LOCKUP: &str =
 /// epoch, and a peer that relays them is not at fault.
 ///
 /// `gate_epoch` is `params::EPOCH_LOCKUP_ACTIVATION_EPOCH` in production; a
-/// parameter so the door is tested armed while the shipped gate is inert. An
+/// parameter so the door is tested under a gate other than the shipped one. An
 /// input this state does not hold is not judged here.
 pub(super) fn locked_input_refusal(
     gate_epoch: u64,

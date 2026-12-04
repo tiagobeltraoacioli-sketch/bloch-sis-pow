@@ -965,14 +965,14 @@ remains true is its limit: it reaches only outputs still unspent when it
 binds. The §4 concentration analysis and the §7A gates must be read
 accordingly: "locked" in those tables means *scheduled*, not *unspendable*.
 
-### 8.3 Epoch lockup — legacy outpoints and two listed keys (inert)
+### 8.3 Epoch lockup — legacy outpoints and two listed keys (armed at epoch 10,440)
 
-Owner decision 2026-12-03, implemented and **shipped inert**
-(`params::EPOCH_LOCKUP_ACTIVATION_EPOCH = u64::MAX`; nothing below is in force
-until a release arms it). Reference: `docs/EPOCH-LOCKUP.md`,
+Owner decisions 2026-12-03 and 2026-12-04, **armed at epoch 10,440**
+(`params::EPOCH_LOCKUP_ACTIVATION_EPOCH`, 2026-12-07 21:31:19 UTC; nothing
+below is in force before that epoch). Reference: `docs/EPOCH-LOCKUP.md`,
 `crates/bloch-pos-committee/src/lockup.rs`.
 
-Once armed, consensus refuses as a transaction input, on mainnet only:
+From that epoch, consensus refuses as a transaction input, on mainnet only:
 
 - every output carried over from the Genesis-3 terminal snapshot (§2–§3) that
   is still unspent, until epoch 32,850 (2027-08-13 21:31:19 UTC, twelve

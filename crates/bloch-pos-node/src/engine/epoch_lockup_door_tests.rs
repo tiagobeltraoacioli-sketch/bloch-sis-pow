@@ -2,8 +2,8 @@
 //! Epoch lockup at the mempool door (`admission::locked_input_refusal`).
 //!
 //! The door fronts the consensus rule of `bloch_pos_committee::lockup`. The
-//! shipped gate is inert, so the function is exercised here under a gate the
-//! test names, over a small state bound to the mainnet network domain (the
+//! function is exercised here under a gate the test names and under the
+//! shipped one, over a small state bound to the mainnet network domain (the
 //! only network with a schedule). The door reads outpoints and state only,
 //! never a witness, so the transfers below carry placeholder witnesses.
 use super::*;
@@ -113,21 +113,33 @@ fn without_the_legacy_set_the_door_refuses_carried_spends_until_the_legacy_cliff
     }
 }
 
-/// As shipped: the gate is inert, so the door refuses nothing at any epoch.
+/// As shipped: the gate binds at epoch 10,440. The door refuses a spend of
+/// the listed key from that epoch to the last one before its cliff, and
+/// nothing outside that range.
 #[test]
-fn the_shipped_door_refuses_nothing() {
+fn the_shipped_door_refuses_from_the_armed_epoch() {
     let shipped = bloch_pos_committee::params::EPOCH_LOCKUP_ACTIVATION_EPOCH;
-    assert_eq!(shipped, u64::MAX, "arming the gate is a release decision; this test then needs the armed expectations");
+    assert_eq!(shipped, 10_440, "moving the gate is a release decision; this test then follows it");
     let team = coin(0x45, carried(lockup::MAINNET.scripts[0].key_hash20));
     let state = state_on(lockup::MAINNET_NETWORK, std::slice::from_ref(&team));
-    for epoch in [0, 10_400, 32_849, 65_789, u64::MAX - 1, u64::MAX] {
-        assert!(!refused(shipped, &state, &spend_of(&[&team]), epoch));
+    for (epoch, locked) in [
+        (0, false),
+        (10_400, false),
+        (10_439, false),
+        (10_440, true),
+        (32_849, true),
+        (65_789, true),
+        (65_790, false),
+        (u64::MAX, false),
+    ] {
+        assert_eq!(refused(shipped, &state, &spend_of(&[&team]), epoch), locked, "epoch {epoch}");
     }
 }
 
 /// The door is on the one admission path, reads the shipped gate, and sits
 /// before the pending-input check (so before any signature is verified).
-/// A source check: with the gate inert no behaviour can show the wiring.
+/// A source check: the tests above call the door directly, so only the
+/// source can show that admission calls it.
 #[test]
 fn the_door_is_wired_into_admission_ahead_of_verification() {
     let source = include_str!("../engine.rs");
