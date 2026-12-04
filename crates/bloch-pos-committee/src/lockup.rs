@@ -654,6 +654,10 @@ mod tests {
         assert_eq!(params::EPOCH_LOCKUP_ACTIVATION_EPOCH, 10_440);
         // 116 days after epoch 0, at the time of day of genesis.
         assert_eq!(params::EPOCH_LOCKUP_ACTIVATION_EPOCH, 116 * EPOCHS_PER_DAY);
+        // After the flag day of epoch 10,400, so each boundary reads on its
+        // own. A test, not a compile-time assertion: see the constant.
+        assert!(params::EPOCH_LOCKUP_ACTIVATION_EPOCH > params::FLAG_DAY_E10400);
+        assert_eq!(params::EPOCH_LOCKUP_ACTIVATION_EPOCH - params::FLAG_DAY_E10400, 40);
         let team = native(MAINNET.scripts[0].key_hash20);
         let founder = native(MAINNET.scripts[1].key_hash20);
         for (epoch, team_held, founder_held) in [

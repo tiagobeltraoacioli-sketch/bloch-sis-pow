@@ -4316,9 +4316,13 @@ pub(crate) mod credential_rotation_limit_rehearsal {
 /// narrows what is valid: a node that does not carry it keeps following the
 /// chain. What must hold before the epoch is that more than two thirds of
 /// the stake runs a binary that carries it (`docs/EPOCH-LOCKUP.md` 6).
-/// `the_shipped_gate_binds_at_epoch_10440` (`lockup.rs`) pins the value.
+/// `the_shipped_gate_binds_at_epoch_10440` (`lockup.rs`) pins the value
+/// and that it follows the flag day. That relation is a test and not a
+/// compile-time assertion on purpose: the release qualification builds this
+/// crate with this one constant moved to an early epoch inside copied
+/// history (`scripts/hf-release/qualify.sh`, forced step), and such a build
+/// must compile.
 pub const EPOCH_LOCKUP_ACTIVATION_EPOCH: u64 = 10_440;
-const _: () = assert!(EPOCH_LOCKUP_ACTIVATION_EPOCH > FLAG_DAY_E10400);
 
 pub(crate) fn epoch_lockup_active(epoch: u64) -> bool {
     #[cfg(test)]
