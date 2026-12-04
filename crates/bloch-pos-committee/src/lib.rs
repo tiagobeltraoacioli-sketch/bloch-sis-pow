@@ -152,6 +152,7 @@ pub mod l2_settlement;
 pub mod ws;
 pub mod wire_alloc;
 pub mod hard_forks;
+pub mod lockup;
 
 pub use attestation::{
     Attestation, AttestationData, PolicyVerifier, RejectReason, SignaturePolicy, SignatureVerifier,

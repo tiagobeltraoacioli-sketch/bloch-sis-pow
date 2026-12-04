@@ -4839,6 +4839,11 @@ impl CommittedState {
             if !owns(&key_hash, &entry.script_hash) {
                 return Err(TransferReject::ScriptMismatch);
             }
+            // Epoch lockup (inert below its gate): after ownership, so a
+            // stranger's attempt on a locked output reads as what it is.
+            if self.input_locked(entry) {
+                return Err(TransferReject::LockedInput);
+            }
             spent_value += entry.value as u128;
         }
 
@@ -5139,6 +5144,10 @@ impl CommittedState {
             // (precomputed) hash against one hybrid verification.
             if !owns(key_hash, &entry.script_hash) {
                 return Err(TransferReject::ScriptMismatch);
+            }
+            // Epoch lockup (inert below its gate), as in the V1 format.
+            if self.input_locked(entry) {
+                return Err(TransferReject::LockedInput);
             }
             key_used[i.key_index as usize] = true;
             spent_value += entry.value as u128;
@@ -5469,6 +5478,30 @@ impl CommittedState {
     /// rules attached.
     pub fn utxo(&self, txid: &[u8; 32], vout: u32) -> Option<&crate::state_root::EutxoEntry> {
         self.eutxos.get(&(*txid, vout))
+    }
+
+    /// Epoch lockup (`crate::lockup`, INERT below
+    /// `params::EPOCH_LOCKUP_ACTIVATION_EPOCH`): `entry` may not be spent in
+    /// this state's epoch. Every transaction class that consumes an output
+    /// asks this once per input, where it looks the output up; a class that
+    /// did not ask would be a way around the cliff.
+    pub(crate) fn input_locked(&self, entry: &crate::state_root::EutxoEntry) -> bool {
+        crate::lockup::spend_refused(
+            self.admission_network_domain,
+            self.epoch,
+            &entry.txid,
+            entry.vout,
+            &entry.script_hash,
+        )
+        .is_some()
+    }
+
+    /// The epoch lockup on an unspent output, as the schedule of this
+    /// state's network names it: `None` for an output it does not name.
+    /// Read-only projection for wallets and the RPC; whether the lock is in
+    /// force is `params::EPOCH_LOCKUP_ACTIVATION_EPOCH`.
+    pub fn utxo_lock(&self, entry: &crate::state_root::EutxoEntry) -> Option<crate::lockup::Lock> {
+        crate::lockup::lock_of(self.admission_network_domain, &entry.txid, entry.vout, &entry.script_hash)
     }
 
     /// Every unspent output, in outpoint order (the order the state root
@@ -7743,6 +7776,10 @@ mod tests {
     mod pq_migration {
         use super::*;
         include!("transition/pq_migration/tests.rs");
+    }
+    mod epoch_lockup {
+        use super::*;
+        include!("transition/epoch_lockup_tests.rs");
     }
     use crate::header::BlockHeaderV4;
 

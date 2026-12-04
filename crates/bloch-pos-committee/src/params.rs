@@ -4283,6 +4283,52 @@ pub(crate) mod credential_rotation_limit_rehearsal {
     }
 }
 
+/// Epoch lockup (owner decision 2026-12-03): from this epoch, the outputs
+/// the network's lockup schedule names are refused as inputs until their
+/// unlock epoch. `u64::MAX` means INERT.
+///
+/// On the Genesis-4 mainnet the schedule (`lockup::MAINNET`) names the
+/// Genesis-3 carryover outpoints that are still unspent (cliff at epoch
+/// 32,850, twelve months after epoch 0) and every output of one listed key
+/// (a team allocation of 500,000,000 BLCH, cliff at epoch 65,790,
+/// twenty-four months after epoch 0). No other network has a schedule, so
+/// the gate does nothing there. The rule, its limits and the fail-closed
+/// behaviour of the legacy outpoint set are in `lockup.rs`.
+///
+/// It tightens which transactions are valid and changes no committed state:
+/// below the gate, and for every output the schedule does not name, each
+/// transaction class decides exactly as before. Blocks already on the chain
+/// were not checked against it and spend what it forbids, so it must be
+/// armed at a FUTURE epoch only, with the usual flag-day margin, after a
+/// mixed-fleet qualification; there is no runtime override. It reverses the
+/// shipped position that every output is liquid from slot 0
+/// (`bloch-pos-node` `GenesisAllocation`), which is why it is a separate,
+/// explicit owner decision and not part of any scheduled hard fork: arming
+/// it stops holders from moving coins they can move today.
+/// `the_shipped_gate_is_inert` (`lockup.rs`) pins the inert value.
+pub const EPOCH_LOCKUP_ACTIVATION_EPOCH: u64 = u64::MAX;
+
+pub(crate) fn epoch_lockup_active(epoch: u64) -> bool {
+    #[cfg(test)]
+    if let Some(from) = epoch_lockup_rehearsal::epoch() {
+        return epoch >= from;
+    }
+    epoch_gate_active(epoch, EPOCH_LOCKUP_ACTIVATION_EPOCH)
+}
+
+#[cfg(test)]
+pub(crate) mod epoch_lockup_rehearsal {
+    use std::cell::Cell;
+    thread_local! { static EPOCH: Cell<Option<u64>> = const { Cell::new(None) }; }
+    pub fn epoch() -> Option<u64> { EPOCH.with(Cell::get) }
+    /// Armed from `epoch`, so a test can build state below the gate first.
+    pub fn open_at(epoch: u64) -> impl Drop {
+        struct Restore(Option<u64>);
+        impl Drop for Restore { fn drop(&mut self) { EPOCH.with(|v| v.set(self.0)); } }
+        Restore(EPOCH.with(|v| v.replace(Some(epoch))))
+    }
+}
+
 /// MAX is always an unarmed sentinel, including on synthetic boundary inputs.
 pub const fn epoch_gate_active(epoch: u64, activation: u64) -> bool {
     activation != u64::MAX && epoch >= activation

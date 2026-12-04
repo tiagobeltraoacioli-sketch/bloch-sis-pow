@@ -67,6 +67,9 @@ pub enum FundedDepositReject {
     OutputCollision,
     RegistryFull,
     Arithmetic,
+    /// An input is under an epoch lockup (`crate::lockup`). Only once
+    /// `params::EPOCH_LOCKUP_ACTIVATION_EPOCH` binds.
+    LockedInput,
 }
 
 impl FundedDeposit {
@@ -332,6 +335,10 @@ impl CommittedState {
                 .ok_or(R::MissingInput)?;
             if utxo.script_hash != owner {
                 return Err(R::Ownership);
+            }
+            // Epoch lockup (inert below its gate).
+            if self.input_locked(utxo) {
+                return Err(R::LockedInput);
             }
             spent = spent
                 .checked_add(u128::from(utxo.value))

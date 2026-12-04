@@ -156,6 +156,11 @@ What the binary now does when it meets a block it cannot apply:
 - **Cannot pass its tests past an unlisted gate.**
   `tests/consensus_gates.rs` fails when `params.rs` gains a
   `pub const *_EPOCH: u64` that `src/consensus.rs` does not list.
+- **Installs the epoch-lockup outpoint set.** `opening_ledger` hands the
+  carried outpoints to the linked transition (`docs/EPOCH-LOCKUP.md`
+  section 4) and refuses to open when `EPOCH_LOCKUP_ACTIVATION_EPOCH` is
+  armed and the install fails. Without the set the replay would halt at the
+  first carried-form spend after that gate binds.
 
 - **Cannot serve balances it has not reconciled.** `bloch-indexer audit-ledger`
   replays a log and compares every output, owner, per-script balance, output

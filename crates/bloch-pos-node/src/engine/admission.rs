@@ -648,6 +648,53 @@ pub(super) struct CapacityPlan {
     pub lower_fee: Option<Vec<u8>>,
 }
 
+/// Refusal text of [`locked_input_refusal`].
+pub(super) const INPUT_UNDER_EPOCH_LOCKUP: &str =
+    "an input is under the epoch lockup and cannot be spent before its unlock epoch (gettxout reports it)";
+
+/// Epoch lockup (`bloch_pos_committee::lockup`) at the mempool door: a
+/// transaction that spends an output consensus refuses in a block of `epoch`
+/// is refused here, as one lookup per input and before any signature is
+/// verified.
+///
+/// Node policy that fronts the consensus rule, like the other arms of this
+/// door; consensus decides. Without it a locked spend is admitted, relayed,
+/// and removed only by a proposer's probe (one transition on the consensus
+/// thread per refused transaction), and its sender is told nothing.
+/// `StateDependent`, not `Invalid`: the same bytes apply from the unlock
+/// epoch, and a peer that relays them is not at fault.
+///
+/// `gate_epoch` is `params::EPOCH_LOCKUP_ACTIVATION_EPOCH` in production; a
+/// parameter so the door is tested armed while the shipped gate is inert. An
+/// input this state does not hold is not judged here.
+pub(super) fn locked_input_refusal(
+    gate_epoch: u64,
+    state: &CommittedState,
+    incoming: &PosTransaction,
+    epoch: u64,
+) -> Option<Refusal> {
+    if !bloch_pos_committee::params::epoch_gate_active(epoch, gate_epoch) {
+        return None;
+    }
+    let network = state.admission_network_domain();
+    bloch_pos_committee::lockup::schedule_for(network)?;
+    Engine::spent_outpoints(incoming)?
+        .iter()
+        .filter_map(|(txid, vout)| state.utxo(txid, *vout))
+        .any(|entry| {
+            bloch_pos_committee::lockup::spend_refused_under(
+                gate_epoch,
+                network,
+                epoch,
+                &entry.txid,
+                entry.vout,
+                &entry.script_hash,
+            )
+            .is_some()
+        })
+        .then_some(Refusal::StateDependent(INPUT_UNDER_EPOCH_LOCKUP))
+}
+
 impl Engine {
     /// Pending spends reserve their inputs: two pending transactions naming
     /// one outpoint can never both be included, so the second only took a

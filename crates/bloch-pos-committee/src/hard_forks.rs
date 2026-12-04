@@ -105,6 +105,13 @@ pub const HARD_FORK_GATES: &[HardForkGate] = &[
 /// that changes how users deposit, transfer or withdraw). The lattice
 /// emergency freezes lattice-key spends by design; it exists only for a
 /// public break of both lattice families and needs its own decision.
+///
+/// `params::EPOCH_LOCKUP_ACTIVATION_EPOCH` (the epoch lockup, `lockup.rs`)
+/// is under the same scope: it refuses transfers of listed outputs. It is
+/// not one of the hard-fork 1-3 gates this file schedules, so it is not
+/// listed here; it is armed only by the owner decision of 2026-12-03 in a
+/// release made for it (`docs/EPOCH-LOCKUP.md` section 6), never as a
+/// passenger of another release.
 pub const NEVER_IN_A_SCHEDULED_RELEASE: &[&str] = &["params::LATTICE_EMERGENCY_ACTIVATION_EPOCH"];
 
 /// Gates the next release may arm (owner decision 2026-10-25: HF1, HF2 and
@@ -427,6 +434,7 @@ pub const GATES_UNARMED_IN_CANONICAL_HISTORY: &[UnarmedGate] = &[
     unarmed!(params::L2_DA_SETTLER_SLOT_ACTIVATION_EPOCH),
     unarmed!(params::FEE_CONTROLLER_PAID_USAGE_ACTIVATION_EPOCH),
     unarmed!(params::CREDENTIAL_ROTATION_LIMIT_ACTIVATION_EPOCH),
+    unarmed!(params::EPOCH_LOCKUP_ACTIVATION_EPOCH),
 ];
 
 /// The gates of `gates` armed at or below `epoch`, in list order.

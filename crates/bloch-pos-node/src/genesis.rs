@@ -236,9 +236,9 @@ pub struct CarryoverCommitment {
 ///
 /// The field is encoded into the manifest, decoded from it, and hashed into
 /// the allocation's txid — so every node agrees on the number. No node ever
-/// reads it to decide whether an output may be spent: `unlock_epoch` does not
-/// appear anywhere in `bloch-pos-committee`, which is the crate that
-/// authorises spends. See `vesting_is_not_enforced` in this module.
+/// reads it to decide whether an output may be spent: `bloch-pos-committee`,
+/// the crate that authorises spends, never sees this field. See
+/// `vesting_is_not_enforced` in this module.
 ///
 /// It is doubly inert on the live chain, for two independent reasons: the
 /// shipped `genesis-mainnet` path writes `0` for all five buckets, and even a
@@ -246,8 +246,22 @@ pub struct CarryoverCommitment {
 /// and the schedule is kept by whoever holds the key — the exact thing the
 /// old comment claimed it was not.
 ///
-/// Enforcing it later is a consensus change: coins already liquid cannot be
-/// re-locked by a rule adopted after the fact.
+/// # The epoch lockup is a different rule
+///
+/// Since 2026-12-03 `bloch-pos-committee` carries a rule that does refuse
+/// spends before a fixed epoch: the epoch lockup (`lockup.rs`,
+/// `params::EPOCH_LOCKUP_ACTIVATION_EPOCH`, shipped INERT;
+/// `docs/EPOCH-LOCKUP.md`). It reads its own schedule and never this field.
+/// On mainnet that schedule names the Genesis-3 carryover outpoints and one
+/// listed key, and no genesis allocation
+/// (`tests/epoch_lockup_mainnet.rs`), so everything above holds for every
+/// bucket whether that gate is armed or not.
+///
+/// This comment used to end: "coins already liquid cannot be re-locked by a
+/// rule adopted after the fact". The epoch lockup is such a rule, adopted by
+/// an explicit owner decision. What stays true is its limit: a rule adopted
+/// later reaches only the outputs still unspent when it binds, and nothing
+/// that was moved before then.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GenesisAllocation {
     /// Which bucket this is, as a stable tag (see `alloc_purpose`).
@@ -825,6 +839,32 @@ pub fn read_carryover_snapshot<R: BufRead>(
         total_sat: exact,
         dust_sat,
     })
+}
+
+/// What the node does with the outcome of [`Manifest::install_epoch_lockup`]
+/// at boot: the line to print, or the reason to refuse to start.
+///
+/// With the lockup gate armed (`gate_epoch != u64::MAX`) a network that has
+/// a legacy lockup must have its outpoint set in place: without it the rule
+/// refuses every carried-form spend (fail closed) and the node would reject
+/// blocks its peers accept. With the gate inert the rule reads nothing, so a
+/// failure is reported and the node starts.
+pub fn epoch_lockup_boot_check(
+    outcome: Result<Option<u64>, bloch_pos_committee::lockup::InstallError>,
+    gate_epoch: u64,
+) -> Result<Option<String>, String> {
+    let gate = if gate_epoch == u64::MAX { "the gate is inert".to_string() } else { format!("the gate binds at epoch {gate_epoch}") };
+    match outcome {
+        Ok(None) => Ok(None),
+        Ok(Some(count)) => Ok(Some(format!("epoch lockup: {count} legacy outpoints in place; {gate}"))),
+        Err(e) if gate_epoch == u64::MAX => {
+            Ok(Some(format!("WARNING: epoch lockup: the legacy outpoint set was not installed ({e}); {gate}, so nothing reads it")))
+        }
+        Err(e) => Err(format!(
+            "epoch lockup: {gate} and the legacy outpoint set was not installed ({e}); \
+             starting without it would refuse every carried-form spend and diverge from the network"
+        )),
+    }
 }
 
 /// Read a snapshot file and hold it against all four fields of the commitment
@@ -1508,6 +1548,33 @@ impl Manifest {
         Ok(snap)
     }
 
+    /// The network domain of this manifest: SHA3-256 of its canonical bytes,
+    /// the value [`Self::genesis_state`] binds as
+    /// `CommittedState::admission_network_domain`.
+    pub fn network_domain(&self) -> [u8; 32] {
+        Sha3_256::digest(self.encode()).into()
+    }
+
+    /// Epoch lockup (`bloch_pos_committee::lockup`): hand the carried
+    /// outpoints to the consensus rule when this network's schedule locks
+    /// them. `Ok(None)` when the network has no legacy lockup; otherwise the
+    /// number of outpoints now in place.
+    ///
+    /// The rule accepts exactly the set its schedule pins, so this cannot
+    /// install a wrong set; it can only fail, and the caller decides what a
+    /// failure means ([`epoch_lockup_boot_check`]). Call it after
+    /// [`Self::ingest_carryover`]: the entries are the ones just checked
+    /// against the carryover commitment.
+    pub fn install_epoch_lockup(&self) -> Result<Option<u64>, bloch_pos_committee::lockup::InstallError> {
+        use bloch_pos_committee::lockup;
+        let network = self.network_domain();
+        if lockup::schedule_for(Some(network)).and_then(|s| s.legacy).is_none() {
+            return Ok(None);
+        }
+        lockup::install_legacy_outpoints(network, self.carryover_entries.iter().map(|e| (e.txid, e.vout)))?;
+        Ok(Some(self.carryover_entries.len() as u64))
+    }
+
     /// Everything genesis puts into the ledger: the carried Genesis-3 outputs
     /// first, then the vested allocations.
     ///
@@ -1647,6 +1714,19 @@ mod tests {
     /// delete the test but to go and correct that doc comment, which will by
     /// then be describing something real for the first time. Enforcement
     /// arriving is good news that must not arrive silently.
+    ///
+    /// **2026-12-03: it arrived, for other coins, and this test said so.**
+    /// The epoch lockup (`bloch-pos-committee/src/lockup.rs`) refuses spends
+    /// before a fixed epoch, and its schedule entries carry a field of the
+    /// same name. The doc comment and tokenomics §8.2 were corrected in the
+    /// commit that added it, as the paragraph above demands. The lockup
+    /// reads its own schedule (carryover outpoints and one listed key on
+    /// mainnet), never an allocation's field, and names no genesis
+    /// allocation: `tests/epoch_lockup_mainnet.rs` checks every allocation
+    /// output against it. So the identifier is now allowed in exactly two
+    /// places, the lockup module and test files, and anywhere else in the
+    /// crate it still fails here: a second spend path reading an unlock
+    /// epoch is a second rule, and must be documented like the first.
     #[test]
     fn vesting_is_not_enforced() {
         let mut src = Vec::new();
@@ -1673,8 +1753,18 @@ mod tests {
             root.display(),
         );
 
+        // The epoch lockup: its module, and test files (which exercise it).
+        let is_lockup = |p: &std::path::Path| {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            name == "lockup.rs" || name == "tests.rs" || name.ends_with("_tests.rs")
+        };
+        assert!(
+            src.iter().any(|(p, s)| p.ends_with("lockup.rs") && s.contains("unlock_epoch")),
+            "the epoch lockup module moved; this test's allowance names a file that is gone",
+        );
         let hits: Vec<String> = src
             .iter()
+            .filter(|(p, _)| !is_lockup(p))
             .flat_map(|(p, s)| {
                 s.lines().enumerate().filter(|(_, l)| l.contains("unlock_epoch")).map(
                     move |(i, l)| format!("  {}:{}: {}", p.display(), i + 1, l.trim()),
@@ -1685,7 +1775,7 @@ mod tests {
         assert!(
             hits.is_empty(),
             "`unlock_epoch` now appears in bloch-pos-committee, the crate that \
-             authorises spends:\n{}\n\nIf vesting is genuinely enforced now, say so: \
+             authorises spends, outside the epoch lockup:\n{}\n\nIf vesting is genuinely enforced now, say so: \
              the doc comment on GenesisAllocation states that it is NOT, and the \
              public supply page repeats that. Fix those first, then this test.",
             hits.join("\n"),
@@ -2876,6 +2966,24 @@ mod tests {
         let again = read(&text).expect("parses again");
         assert_eq!(again.digest, s.digest);
         assert_eq!(again.entries, s.entries);
+    }
+
+    /// Epoch lockup: a network without a schedule has nothing to install,
+    /// with or without a carryover, and nothing to check at boot.
+    #[test]
+    fn a_network_without_a_lockup_schedule_installs_nothing() {
+        let path = snapshot_file("lockup-none", SNAPSHOT);
+        let mut m = sample();
+        assert_eq!(m.install_epoch_lockup(), Ok(None));
+        m.carryover = Some(snapshot_commitment());
+        m.ingest_carryover(&path).expect("the committed file is accepted");
+        assert_ne!(m.network_domain(), bloch_pos_committee::lockup::MAINNET_NETWORK);
+        assert_eq!(m.install_epoch_lockup(), Ok(None));
+        assert_eq!(epoch_lockup_boot_check(Ok(None), 12_000), Ok(None));
+        assert_eq!(epoch_lockup_boot_check(Ok(None), u64::MAX), Ok(None));
+        // The state built from it carries the same domain the schedule is
+        // looked up by.
+        assert_eq!(m.genesis_state().admission_network_domain(), Some(m.network_domain()));
     }
 
     /// Ingestion through the checked path, from an actual file.

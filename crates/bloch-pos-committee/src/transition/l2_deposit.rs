@@ -61,6 +61,9 @@ pub enum L2DepositReject {
     Signature,
     Inbox,
     Arithmetic,
+    /// An input is under an epoch lockup (`crate::lockup`). Only once
+    /// `params::EPOCH_LOCKUP_ACTIVATION_EPOCH` binds.
+    LockedInput,
 }
 
 impl L2Deposit {
@@ -236,6 +239,10 @@ impl CommittedState {
             let utxo = self.eutxos.get(&(input.txid, input.vout)).ok_or(R::MissingInput)?;
             if !owns(&owner, &utxo.script_hash) {
                 return Err(R::Ownership);
+            }
+            // Epoch lockup (inert below its gate).
+            if self.input_locked(utxo) {
+                return Err(R::LockedInput);
             }
             spent = spent.checked_add(u128::from(utxo.value)).ok_or(R::Arithmetic)?;
         }

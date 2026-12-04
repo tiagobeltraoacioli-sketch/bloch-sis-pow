@@ -3016,6 +3016,9 @@ pub fn chain_info_json(
         // `rpc/consensus_gates.rs` for which epoch each flag is read at.
         ("signature_suites", consensus_gates::signature_suites_json(epoch_of(slot), epoch_of(wall_slot))),
         ("hard_forks", consensus_gates::hard_forks_json(epoch_of(slot))),
+        // Additive (2026-12-03), node-only: the epoch lockup this binary
+        // enforces on this network (`bloch_pos_committee::lockup`).
+        ("epoch_lockup", consensus_gates::epoch_lockup_json(state.admission_network_domain(), epoch_of(slot))),
     ])
 }
 
@@ -3469,6 +3472,19 @@ fn eutxo_json(e: &EutxoEntry) -> Json {
     ])
 }
 
+/// [`eutxo_json`] for an output of `state`, with its epoch lockup when this
+/// binary's gate is armed and the schedule names the output
+/// (`consensus_gates::utxo_lockup_json`). With the gate inert the row is
+/// exactly [`eutxo_json`].
+fn eutxo_row_json(state: &CommittedState, e: &EutxoEntry) -> Json {
+    let mut row = eutxo_json(e);
+    let lockup = consensus_gates::utxo_lockup_json(state.admission_network_domain(), epoch_of(state.slot()), e);
+    if let (Json::Obj(fields), Some(lockup)) = (&mut row, lockup) {
+        fields.push(("lockup".to_string(), lockup));
+    }
+    row
+}
+
 /// `getbalance` — the summed value of every output locked to `script_hash`.
 ///
 /// Two lookups against the script index, and neither walks the set. Until
@@ -3503,7 +3519,7 @@ pub fn utxos_json(state: &CommittedState, script_hash: &[u8; 32], limit: usize) 
     let total = state.utxo_count_for_script(script_hash);
     // `take(limit)` BEFORE `collect`: the iterator stops at the page.
     let page: Vec<Json> =
-        state.utxos_for_script(script_hash).take(limit).map(eutxo_json).collect();
+        state.utxos_for_script(script_hash).take(limit).map(|e| eutxo_row_json(state, e)).collect();
     Json::obj(vec![
         ("script_hash", Json::hex(script_hash)),
         ("total", Json::u(total as u64)),
@@ -3532,7 +3548,7 @@ pub fn txout_json(state: &CommittedState, txid: &[u8; 32], vout: u32) -> Json {
             ("txid", Json::hex(txid)),
             ("vout", Json::u(vout as u64)),
             ("unspent", Json::Bool(true)),
-            ("utxo", eutxo_json(e)),
+            ("utxo", eutxo_row_json(state, e)),
             ("at_slot", Json::u(state.slot())),
         ]),
         None => Json::obj(vec![

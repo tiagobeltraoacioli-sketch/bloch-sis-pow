@@ -87,6 +87,9 @@ pub enum L2DataAvailabilityReject {
     Duplicate,
     Full,
     Arithmetic,
+    /// An input is under an epoch lockup (`crate::lockup`). Only once
+    /// `params::EPOCH_LOCKUP_ACTIVATION_EPOCH` binds.
+    LockedInput,
 }
 
 impl L2DataAvailability {
@@ -277,6 +280,10 @@ impl CommittedState {
                 .ok_or(R::MissingInput)?;
             if !owns(&owner, &utxo.script_hash) {
                 return Err(R::Ownership);
+            }
+            // Epoch lockup (inert below its gate).
+            if self.input_locked(utxo) {
+                return Err(R::LockedInput);
             }
             spent = spent
                 .checked_add(u128::from(utxo.value))

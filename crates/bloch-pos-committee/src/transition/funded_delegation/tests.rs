@@ -1925,3 +1925,43 @@ fn a_position_still_queued_under_the_cap_can_always_be_withdrawn() {
 
 // AUDIT-L1L2-20261123 L1S-01: regression tests of the gated rule.
 include!("audit_20261123_l1s01_tests.rs");
+
+/// Epoch lockup (`crate::lockup`): a funded delegation cannot stake locked
+/// coins. The principal returns to the owner as a new output on withdrawal,
+/// so this path would otherwise carry it out of the lock.
+#[test]
+fn a_funded_delegation_cannot_stake_locked_coins() {
+    use crate::lockup::{self, ScriptLockup};
+    let _funded = funded_delegation_rehearsal::open();
+    let base_fee = fee_market::MIN_BASE_FEE_MILLISAT_PER_GAS;
+    let (state, tx) = fixture();
+    let funding: [u8; 32] = Sha3_256::digest(&tx.funding_pubkey).into();
+    let verdict = |state: &CommittedState| {
+        let mut st = state.clone();
+        let out = st.apply_funded_delegate(&tx, base_fee, &AuthVerifier).map(|_| ());
+        if out.is_err() {
+            assert_eq!(&st, state, "a refused delegation leaves the state untouched");
+        }
+        out
+    };
+    {
+        let _schedule = lockup::rehearsal::open(
+            tx.network_domain,
+            None,
+            false,
+            vec![ScriptLockup { key_hash20: funding[..20].try_into().unwrap(), unlock_epoch: state.epoch + 1 }],
+        );
+        assert_eq!(verdict(&state), Ok(()), "scheduled, gate inert");
+        let _gate = crate::params::epoch_lockup_rehearsal::open_at(state.epoch);
+        assert_eq!(verdict(&state), Err(FundedDelegationReject::LockedInput));
+    }
+    {
+        let _schedule =
+            lockup::rehearsal::open(tx.network_domain, Some((state.epoch + 1, vec![([0x31; 32], 0)])), true, vec![]);
+        let _gate = crate::params::epoch_lockup_rehearsal::open_at(state.epoch);
+        assert_eq!(verdict(&state), Err(FundedDelegationReject::LockedInput));
+    }
+    let _schedule = lockup::rehearsal::open(tx.network_domain, Some((state.epoch, vec![([0x31; 32], 0)])), true, vec![]);
+    let _gate = crate::params::epoch_lockup_rehearsal::open_at(0);
+    assert_eq!(verdict(&state), Ok(()));
+}

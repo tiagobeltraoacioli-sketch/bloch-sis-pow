@@ -2856,6 +2856,8 @@ mod ws_lifecycle_tests;
 mod l2_async_admission_tests;
 #[cfg(test)]
 mod l2_preflight_tests;
+#[cfg(test)]
+mod epoch_lockup_door_tests;
 
 mod local_cache;
 mod finality_latch;
@@ -7763,6 +7765,16 @@ impl Engine {
         if let Some(why) = l2_admission_refusal(&tx, self.state.l2_settlement()) {
             return Err(Refusal::Invalid(why));
         }
+        // Epoch lockup: an input consensus refuses at the wall epoch is
+        // refused at the door, before any signature is verified.
+        if let Some(refusal) = admission::locked_input_refusal(
+            bloch_pos_committee::params::EPOCH_LOCKUP_ACTIVATION_EPOCH,
+            &self.state,
+            &tx,
+            epoch_of(self.wall_slot()),
+        ) {
+            return Err(refusal);
+        }
         // Audit L1N-02: an input that a pending, admission-verified and
         // still-backed transaction holds is refused HERE, before any
         // signature of the newcomer is verified, as a lookup in the outpoint
@@ -8038,6 +8050,21 @@ impl Engine {
     fn candidate_is_backed(&self, tx: &PosTransaction, key: &[u8], epoch: u64,
         funded_context: &mut Option<(Arc<CommittedState>, u128)>) -> bool {
         if admission::check_transfer(&self.state, tx, key.len(), epoch).is_err() { return false; }
+        // Epoch lockup: an entry admitted before the gate bound can hold an
+        // input consensus refuses in a block of `epoch`. It is not backed:
+        // never selected (so a proposer does not pay one probe transition
+        // per such entry at the activation boundary), and it holds no input
+        // against a newcomer. Nothing is evicted here; the TTL drops it.
+        if admission::locked_input_refusal(
+            bloch_pos_committee::params::EPOCH_LOCKUP_ACTIVATION_EPOCH,
+            &self.state,
+            tx,
+            epoch,
+        )
+        .is_some()
+        {
+            return false;
+        }
         // A pending settlement the head has moved past backs nothing (EXE-2).
         if matches!(tx, PosTransaction::L2SettlementAsync(_)) { return self.pending_settlement_applies(tx); }
         // NODE RELAY POLICY (HF2 sigdet): the proposer never selects a spend
@@ -11186,6 +11213,20 @@ pub fn run(cfg: Config) -> io::Result<()> {
             ));
         }
         (None, None) => {}
+    }
+
+    // Epoch lockup (`bloch_pos_committee::lockup`): the rule needs the
+    // carried outpoints themselves on a network whose schedule locks them.
+    // Done at every start, armed or not, so the path a flag day depends on
+    // has run on every node long before the gate binds.
+    match crate::genesis::epoch_lockup_boot_check(
+        manifest.install_epoch_lockup(),
+        bloch_pos_committee::params::EPOCH_LOCKUP_ACTIVATION_EPOCH,
+    ) {
+        Ok(Some(line)) if line.starts_with("WARNING") => eprintln!("{line}"),
+        Ok(Some(line)) => println!("{line}"),
+        Ok(None) => {}
+        Err(why) => return Err(io::Error::new(io::ErrorKind::InvalidData, why)),
     }
 
     // No keystore in the data dir is not a misconfiguration — it selects

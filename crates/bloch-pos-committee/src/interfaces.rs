@@ -622,6 +622,10 @@ pub enum TransferReject {
     /// the block byte ceiling bounds outputs per BLOCK, this bounds what one
     /// fee-paying transaction may add to the permanent set.
     TooManyOutputs,
+    /// An input is under an epoch lockup (`crate::lockup`): the network's
+    /// schedule names it and its unlock epoch has not come. Only once
+    /// `params::EPOCH_LOCKUP_ACTIVATION_EPOCH` binds.
+    LockedInput,
 }
 
 /// Why a deposit was rejected (§7.1, §4.1, §6.6.3).

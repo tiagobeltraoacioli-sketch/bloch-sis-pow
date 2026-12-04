@@ -641,3 +641,50 @@ fn rotation_accepts_a_maximum_length_slh_signature() {
 
 // AUDIT-L1L2-20261123 L1S-02: regression tests of the two gated rules.
 include!("audit_20261123_l1s02_tests.rs");
+
+/// Epoch lockup (`crate::lockup`): a rescue reveal is refused while any
+/// output it sweeps is locked. The sweep must be complete, so the key waits
+/// for the unlock epoch; its lattice spends are frozen in the meantime.
+#[test]
+fn a_rescue_cannot_sweep_a_locked_output() {
+    use crate::lockup;
+    let _emergency = pq_migration_rehearsal::open_emergency();
+    let Rescue { st, key, dest, .. } = rescue_fixture();
+    let tx = reveal(&key, ALL, dest, 0);
+    let base_fee = st.base_fee_millisat_per_gas;
+    let verdict = |state: &CommittedState| {
+        let mut post = state.clone();
+        let out = post.apply_rescue_reveal(&tx, base_fee, &ToyVerifier).map(|_| ());
+        if out.is_err() {
+            assert_eq!(&post, state, "a refused rescue leaves the state untouched");
+        }
+        out
+    };
+    // One of the three swept outputs is a legacy outpoint.
+    {
+        let _schedule = lockup::rehearsal::open(NET, Some((st.epoch + 1, vec![([0xA3; 32], 1)])), true, vec![]);
+        assert_eq!(verdict(&st), Ok(()), "scheduled, gate inert");
+        let _gate = crate::params::epoch_lockup_rehearsal::open_at(st.epoch);
+        assert_eq!(verdict(&st), Err(PqMigrationReject::LockedInput));
+        // Leaving the locked output out is not a way through: the sweep
+        // must be complete.
+        let partial = reveal(&key, &[(0xA1, 0), (0xA2, 3)], dest, 0);
+        assert_eq!(st.clone().apply_rescue_reveal(&partial, base_fee, &ToyVerifier), Err(PqMigrationReject::IncompleteSweep));
+    }
+    // The key itself is listed: both output forms are refused.
+    {
+        let hash = native_script(&key);
+        let _schedule = lockup::rehearsal::open(
+            NET,
+            None,
+            false,
+            vec![lockup::ScriptLockup { key_hash20: hash[..20].try_into().unwrap(), unlock_epoch: st.epoch + 1 }],
+        );
+        let _gate = crate::params::epoch_lockup_rehearsal::open_at(st.epoch);
+        assert_eq!(verdict(&st), Err(PqMigrationReject::LockedInput));
+    }
+    // At the cliff the sweep goes through.
+    let _schedule = lockup::rehearsal::open(NET, Some((st.epoch, vec![([0xA3; 32], 1)])), true, vec![]);
+    let _gate = crate::params::epoch_lockup_rehearsal::open_at(0);
+    assert_eq!(verdict(&st), Ok(()));
+}
