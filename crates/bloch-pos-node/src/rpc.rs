@@ -3472,10 +3472,10 @@ fn eutxo_json(e: &EutxoEntry) -> Json {
     ])
 }
 
-/// [`eutxo_json`] for an output of `state`, with its epoch lockup when this
-/// binary's gate is armed and the schedule names the output
-/// (`consensus_gates::utxo_lockup_json`). With the gate inert the row is
-/// exactly [`eutxo_json`].
+/// [`eutxo_json`] for an output of `state`, with its epoch lockup once this
+/// binary's gate is active at the head epoch and the schedule names the
+/// output (`consensus_gates::utxo_lockup_json`). Below that epoch, and with
+/// the gate inert, the row is exactly [`eutxo_json`].
 fn eutxo_row_json(state: &CommittedState, e: &EutxoEntry) -> Json {
     let mut row = eutxo_json(e);
     let lockup = consensus_gates::utxo_lockup_json(state.admission_network_domain(), epoch_of(state.slot()), e);

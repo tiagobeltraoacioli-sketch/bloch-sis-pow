@@ -186,8 +186,20 @@ pub(super) fn epoch_lockup_json(network: Option<[u8; 32]>, head_epoch: u64) -> J
 }
 
 /// The `lockup` member of an unspent-output row (`gettxout`, `getutxos`):
-/// present only for an output the schedule names, and only in a binary whose
-/// gate is armed, so with the gate inert every answer is what it was.
+/// present only for an output the schedule names, and only from the head
+/// epoch at which the gate is active. Below that epoch, and with the gate
+/// inert, every answer is byte for byte what it was.
+///
+/// Why not from the moment a binary is armed: a release that arms the gate is
+/// rolled out node by node, and a row that differed between an upgraded node
+/// and one not yet upgraded would be read as a disagreement about the chain
+/// by anything that compares two nodes. The public RPC edge does exactly
+/// that for `getutxos` and `gettxout` (it serves a row only when its two
+/// archival nodes return the same bytes), so the member would have turned
+/// every query for a named output into an error for the length of the
+/// rollout. Below the activation epoch nothing is locked, so nothing is
+/// withheld by leaving the member out.
+///
 /// `locked` is the consensus verdict for a block of the head epoch.
 pub(super) fn utxo_lockup_json_from(
     gate_epoch: u64,
@@ -195,7 +207,7 @@ pub(super) fn utxo_lockup_json_from(
     head_epoch: u64,
     e: &EutxoEntry,
 ) -> Option<Json> {
-    if gate_epoch == u64::MAX {
+    if !epoch_gate_active(head_epoch, gate_epoch) {
         return None;
     }
     let unlock_epoch = lockup::unlock_epoch_of(network, &e.txid, e.vout, &e.script_hash)?;
@@ -449,7 +461,7 @@ mod tests {
     }
 
     #[test]
-    fn an_output_row_carries_its_lockup_only_under_an_armed_gate() {
+    fn an_output_row_carries_its_lockup_only_from_the_activation_epoch() {
         let mainnet = Some(lockup::MAINNET_NETWORK);
         let team = EutxoEntry {
             txid: [0x41; 32],
@@ -459,19 +471,32 @@ mod tests {
         };
         let free = EutxoEntry { txid: [0x42; 32], vout: 0, value: 1, script_hash: [0x5C; 32] };
         // An inert gate: no member at all, so every answer is unchanged.
-        assert_eq!(utxo_lockup_json_from(u64::MAX, mainnet, 12_000, &team), None);
-        // As shipped (armed at epoch 10,440): the member, and the verdict.
-        for (head, locked) in [(10_439, false), (10_440, true)] {
+        for head in [0, 12_000, 65_790, u64::MAX] {
+            assert_eq!(utxo_lockup_json_from(u64::MAX, mainnet, head, &team), None, "head epoch {head}");
+        }
+        // As shipped (armed at epoch 10,440). Below the activation epoch the
+        // armed binary answers as a binary without the rule does: no member.
+        for head in [0, 10_100, 10_400, 10_439] {
+            assert_eq!(utxo_lockup_json(mainnet, head, &team), None, "head epoch {head}");
+        }
+        // From it: the member, and the verdict.
+        for (head, locked) in [(10_440, true), (10_441, true), (65_789, true), (65_790, false)] {
             let v = utxo_lockup_json(mainnet, head, &team).expect("a listed key under the shipped gate");
             assert_eq!(field(&v, "unlock_epoch"), &Json::u(65_790));
             assert_eq!(field(&v, "locked"), &Json::Bool(locked), "head epoch {head}");
         }
-        // Armed: the schedule's epoch, and the verdict at the head epoch.
-        for (head, locked) in [(11_999, false), (12_000, true), (65_789, true), (65_790, false)] {
+        // Armed elsewhere: nothing below the gate, then the schedule's epoch
+        // and the verdict at the head epoch.
+        assert_eq!(utxo_lockup_json_from(12_000, mainnet, 11_999, &team), None);
+        for (head, locked) in [(12_000, true), (65_789, true), (65_790, false)] {
             let v = utxo_lockup_json_from(12_000, mainnet, head, &team).expect("a listed key");
             assert_eq!(field(&v, "unlock_epoch"), &Json::u(65_790));
             assert_eq!(field(&v, "locked"), &Json::Bool(locked), "head epoch {head}");
         }
+        // A gate armed above a cliff never reports a lock (the consensus
+        // crate forbids such a gate at compile time; the projection agrees).
+        let v = utxo_lockup_json_from(70_000, mainnet, 70_000, &team).expect("a listed key");
+        assert_eq!(field(&v, "locked"), &Json::Bool(false));
         // The second listed key (a founder wallet), with its own cliff.
         let founder = EutxoEntry {
             txid: [0x43; 32],
@@ -480,7 +505,9 @@ mod tests {
             script_hash: carried(lockup::MAINNET.scripts[1].key_hash20),
         };
         assert_eq!(utxo_lockup_json_from(u64::MAX, mainnet, 12_000, &founder), None);
-        for (head, locked) in [(11_999, false), (12_000, true), (32_849, true), (32_850, false)] {
+        assert_eq!(utxo_lockup_json_from(12_000, mainnet, 11_999, &founder), None);
+        assert_eq!(utxo_lockup_json(mainnet, 10_439, &founder), None);
+        for (head, locked) in [(12_000, true), (32_849, true), (32_850, false)] {
             let v = utxo_lockup_json_from(12_000, mainnet, head, &founder).expect("a listed key");
             assert_eq!(field(&v, "unlock_epoch"), &Json::u(32_850));
             assert_eq!(field(&v, "locked"), &Json::Bool(locked), "head epoch {head}");

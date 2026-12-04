@@ -133,9 +133,15 @@ caught by either class.
   proposer one probe transition apiece at the activation boundary.
 - **RPC** (`rpc/consensus_gates.rs`): `getchaininfo.epoch_lockup` reports
   the gate and the schedule (`activation_epoch`, `active`, `legacy`,
-  `scripts`). In a binary whose gate is armed, each output row of
-  `gettxout` and `getutxos` that the schedule names gains
-  `lockup: {unlock_epoch, locked}`. With the gate inert no row changes.
+  `scripts`). From the activation epoch (the head epoch at which the gate
+  is active), each output row of `gettxout` and `getutxos` that the
+  schedule names gains `lockup: {unlock_epoch, locked}`. Below that epoch
+  no row changes, in an armed binary as in one without the rule: during the
+  rollout of the arming release an upgraded node and one not yet upgraded
+  return the same bytes. The public RPC edge serves `getutxos` and
+  `gettxout` only when its two archival nodes return identical answers, so
+  a member that appeared at upgrade time would have failed every query for
+  a named output until both were upgraded.
 - **Wallets** must leave locked outputs out of coin selection, using that
   member. A wallet that does not will build transactions the node refuses.
   This is a wallet release, and it must precede the activation epoch.
