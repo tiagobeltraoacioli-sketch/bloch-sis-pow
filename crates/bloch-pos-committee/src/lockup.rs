@@ -11,8 +11,10 @@
 //!    the Genesis-3 terminal snapshot (`carryover.tsv.gz`, 452,726 outpoints)
 //!    that is still unspent. Cliff: 12 months after Genesis-4 epoch 0.
 //! 2. **Listed scripts.** Every output owned by a listed key hash, whatever
-//!    its outpoint and whenever it was created. One entry today: a team
-//!    allocation of 500,000,000 BLCH, cliff 24 months after epoch 0.
+//!    its outpoint and whenever it was created. Two entries today: a team
+//!    allocation of 500,000,000 BLCH, cliff 24 months after epoch 0, and a
+//!    wallet of the founder, listed at the founder's own request, with the
+//!    cliff of the legacy class.
 //!
 //! The schedule is a compile-time constant per network ([`schedule_for`]),
 //! like the L2 activation policy: only the Genesis-4 mainnet has one. Every
@@ -108,6 +110,15 @@ const _: () = assert!(MAINNET_LEGACY_UNLOCK_EPOCH == 32_850);
 pub const MAINNET_TEAM_ALLOCATION_UNLOCK_EPOCH: u64 = 731 * EPOCHS_PER_DAY;
 const _: () = assert!(MAINNET_TEAM_ALLOCATION_UNLOCK_EPOCH == 65_790);
 
+/// First epoch at which the listed founder wallet may be spent on mainnet.
+///
+/// The founder's own request (2026-12-03): the twelve-month cliff of the
+/// legacy class, for a wallet that class does not reach because its outputs
+/// were created on Genesis-4. A constant of its own, so that moving it is
+/// one edit and a visible one.
+pub const MAINNET_FOUNDER_WALLET_UNLOCK_EPOCH: u64 = MAINNET_LEGACY_UNLOCK_EPOCH;
+const _: () = assert!(MAINNET_FOUNDER_WALLET_UNLOCK_EPOCH == 32_850);
+
 /// Every output owned by one key hash is locked until `unlock_epoch`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScriptLockup {
@@ -166,12 +177,27 @@ pub const MAINNET: Schedule = Schedule {
             ],
             unlock_epoch: MAINNET_TEAM_ALLOCATION_UNLOCK_EPOCH,
         },
+        // bloch1q21431f0b5eaa0a0ac7ed19ffcbaccdac15796072299aece0: a wallet
+        // of the founder, listed at the founder's own request. It held
+        // 8,219,999,998.99997833 BLCH in 40 outputs at slot 323,202, none
+        // of them a carried outpoint, so the legacy class does not reach it.
+        ScriptLockup {
+            key_hash20: [
+                0x21, 0x43, 0x1f, 0x0b, 0x5e, 0xaa, 0x0a, 0x0a, 0xc7, 0xed, 0x19, 0xff, 0xcb, 0xac, 0xcd, 0xac, 0x15,
+                0x79, 0x60, 0x72,
+            ],
+            unlock_epoch: MAINNET_FOUNDER_WALLET_UNLOCK_EPOCH,
+        },
     ],
 };
 
 /// A legacy cliff after a listed-script cliff would be a schedule nobody
 /// decided; pinned so an edit to one constant is a decision about both.
 const _: () = assert!(MAINNET_LEGACY_UNLOCK_EPOCH < MAINNET_TEAM_ALLOCATION_UNLOCK_EPOCH);
+
+/// No listed cliff comes before the legacy cliff, so the legacy cliff is the
+/// first one of the schedule: the gate assertion below compares against it.
+const _: () = assert!(MAINNET_FOUNDER_WALLET_UNLOCK_EPOCH >= MAINNET_LEGACY_UNLOCK_EPOCH);
 
 /// The gate is inert, or it binds before the first cliff (otherwise the
 /// legacy class would never refuse anything and arming it would be a no-op
@@ -551,8 +577,10 @@ mod tests {
     fn the_mainnet_schedule_is_the_owner_decision() {
         assert_eq!(MAINNET.legacy.unwrap().unlock_epoch, 32_850);
         assert_eq!(MAINNET.legacy.unwrap().outpoint_count, 452_726);
-        assert_eq!(MAINNET.scripts.len(), 1);
+        assert_eq!(MAINNET.scripts.len(), 2);
         assert_eq!(MAINNET.scripts[0].unlock_epoch, 65_790);
+        assert_eq!(MAINNET.scripts[1].unlock_epoch, 32_850);
+        assert_ne!(MAINNET.scripts[0].key_hash20, MAINNET.scripts[1].key_hash20);
         // bloch1qdedb18711a1383fa11cd43624c4ee5653ef688b132218c79: prefix,
         // 20-byte key hash, 4-byte checksum SHA3-256(SHA3-256(hash))[..4].
         let hash = MAINNET.scripts[0].key_hash20;
@@ -560,6 +588,36 @@ mod tests {
         assert_eq!(hex, "dedb18711a1383fa11cd43624c4ee5653ef688b1");
         let check: [u8; 32] = Sha3_256::digest(Sha3_256::digest(hash)).into();
         assert_eq!(check[..4], [0x32, 0x21, 0x8c, 0x79]);
+        // bloch1q21431f0b5eaa0a0ac7ed19ffcbaccdac15796072299aece0, the same way.
+        let hash = MAINNET.scripts[1].key_hash20;
+        let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, "21431f0b5eaa0a0ac7ed19ffcbaccdac15796072");
+        let check: [u8; 32] = Sha3_256::digest(Sha3_256::digest(hash)).into();
+        assert_eq!(check[..4], [0x29, 0x9a, 0xec, 0xe0]);
+    }
+
+    /// The listed founder wallet through the rule: every output of the key,
+    /// either form, any outpoint, until the twelve-month cliff and not after.
+    #[test]
+    fn the_listed_founder_wallet_is_held_until_the_twelve_month_cliff() {
+        let key = MAINNET.scripts[1].key_hash20;
+        for script in [carried(key), native(key)] {
+            assert_eq!(lock_of(Some(MAINNET_NETWORK), &txid(7), 3, &script), Some(Lock::Until(32_850)));
+            // Under a gate at 11,030: free below the gate, refused from it
+            // to the last epoch before the cliff, free from the cliff.
+            for (epoch, refused) in [(11_029, false), (11_030, true), (32_849, true), (32_850, false), (65_790, false)] {
+                assert_eq!(
+                    spend_refused_under(11_030, Some(MAINNET_NETWORK), epoch, &txid(7), 3, &script),
+                    refused.then_some(Refusal::Locked { unlock_epoch: 32_850 }),
+                    "epoch {epoch}"
+                );
+            }
+        }
+        // The same key on another network, and a key one bit away, are free.
+        assert_eq!(lock_of(Some(NET), &txid(7), 3, &native(key)), None);
+        let mut neighbour = key;
+        neighbour[19] ^= 1;
+        assert_eq!(lock_of(Some(MAINNET_NETWORK), &txid(7), 3, &native(neighbour)), None);
     }
 
     /// The cliffs as calendar instants: epoch 0 at `genesis_time_ms`
@@ -576,6 +634,7 @@ mod tests {
         assert_eq!(twenty_four_months_ms, 1_849_815_079_962);
         assert_eq!(GENESIS_MS + MAINNET_LEGACY_UNLOCK_EPOCH * epoch_ms, twelve_months_ms);
         assert_eq!(GENESIS_MS + MAINNET_TEAM_ALLOCATION_UNLOCK_EPOCH * epoch_ms, twenty_four_months_ms);
+        assert_eq!(GENESIS_MS + MAINNET_FOUNDER_WALLET_UNLOCK_EPOCH * epoch_ms, twelve_months_ms);
     }
 
     #[test]

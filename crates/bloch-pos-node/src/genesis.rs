@@ -252,8 +252,8 @@ pub struct CarryoverCommitment {
 /// spends before a fixed epoch: the epoch lockup (`lockup.rs`,
 /// `params::EPOCH_LOCKUP_ACTIVATION_EPOCH`, shipped INERT;
 /// `docs/EPOCH-LOCKUP.md`). It reads its own schedule and never this field.
-/// On mainnet that schedule names the Genesis-3 carryover outpoints and one
-/// listed key, and no genesis allocation
+/// On mainnet that schedule names the Genesis-3 carryover outpoints and two
+/// listed keys, and no genesis allocation
 /// (`tests/epoch_lockup_mainnet.rs`), so everything above holds for every
 /// bucket whether that gate is armed or not.
 ///
@@ -1720,7 +1720,7 @@ mod tests {
     /// before a fixed epoch, and its schedule entries carry a field of the
     /// same name. The doc comment and tokenomics §8.2 were corrected in the
     /// commit that added it, as the paragraph above demands. The lockup
-    /// reads its own schedule (carryover outpoints and one listed key on
+    /// reads its own schedule (carryover outpoints and two listed keys on
     /// mainnet), never an allocation's field, and names no genesis
     /// allocation: `tests/epoch_lockup_mainnet.rs` checks every allocation
     /// output against it. So the identifier is now allowed in exactly two

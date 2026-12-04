@@ -200,13 +200,19 @@ fn the_mainnet_schedule_binds_a_state_of_that_network() {
     let team = crate::state_root::EutxoEntry { txid: [0x95; 32], vout: 0, value: 1, script_hash: script };
     let other_carried = crate::state_root::EutxoEntry { txid: [0x96; 32], vout: 0, value: 1, script_hash: carried_of(&owner_key(0x58)) };
     let native = opening(0x97, 0, 1, &owner_key(0x58));
-    let (_, mut g, _) = lockup_fixture(&[team.clone(), other_carried.clone(), native.clone()]);
+    // The second listed key (a founder wallet, the twelve-month cliff), in
+    // native form: no other class can be what holds it.
+    let mut founder_script = [0xA5u8; 32];
+    founder_script[..20].copy_from_slice(&lockup::MAINNET.scripts[1].key_hash20);
+    let founder = crate::state_root::EutxoEntry { txid: [0x98; 32], vout: 0, value: 1, script_hash: founder_script };
+    let (_, mut g, _) = lockup_fixture(&[team.clone(), other_carried.clone(), native.clone(), founder.clone()]);
     g.admission_network_domain = Some(lockup::MAINNET_NETWORK);
 
     assert_eq!(g.utxo_lock(&team), Some(lockup::Lock::Until(65_790)));
+    assert_eq!(g.utxo_lock(&founder), Some(lockup::Lock::Until(32_850)));
     assert_eq!(g.utxo_lock(&native), None);
     // As shipped nothing is in force.
-    assert!(!g.input_locked(&team) && !g.input_locked(&other_carried));
+    assert!(!g.input_locked(&team) && !g.input_locked(&other_carried) && !g.input_locked(&founder));
 
     let _gate = epoch_lockup_rehearsal::open_at(10_500);
     for (epoch, team_locked, carried_locked) in [
@@ -221,6 +227,8 @@ fn the_mainnet_schedule_binds_a_state_of_that_network() {
         g.epoch = epoch;
         assert_eq!(g.input_locked(&team), team_locked, "listed key at epoch {epoch}");
         assert_eq!(g.input_locked(&other_carried), carried_locked, "carried output at epoch {epoch}");
+        // The founder wallet shares the legacy cliff, whatever its form.
+        assert_eq!(g.input_locked(&founder), carried_locked, "founder wallet at epoch {epoch}");
         assert!(!g.input_locked(&native), "native output at epoch {epoch}");
     }
 }

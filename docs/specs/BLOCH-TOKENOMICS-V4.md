@@ -965,7 +965,7 @@ remains true is its limit: it reaches only outputs still unspent when it
 binds. The §4 concentration analysis and the §7A gates must be read
 accordingly: "locked" in those tables means *scheduled*, not *unspendable*.
 
-### 8.3 Epoch lockup — legacy outpoints and one listed key (inert)
+### 8.3 Epoch lockup — legacy outpoints and two listed keys (inert)
 
 Owner decision 2026-12-03, implemented and **shipped inert**
 (`params::EPOCH_LOCKUP_ACTIVATION_EPOCH = u64::MAX`; nothing below is in force
@@ -978,7 +978,12 @@ Once armed, consensus refuses as a transaction input, on mainnet only:
   is still unspent, until epoch 32,850 (2027-08-13 21:31:19 UTC, twelve
   months after Genesis-4 epoch 0);
 - every output owned by one listed key holding a team allocation, until epoch
-  65,790 (2028-08-13 21:31:19 UTC, twenty-four months after epoch 0).
+  65,790 (2028-08-13 21:31:19 UTC, twenty-four months after epoch 0);
+- every output owned by a second listed key, a wallet of the founder
+  (`bloch1q21431f0b5eaa0a0ac7ed19ffcbaccdac15796072299aece0`,
+  8,219,999,998.99997833 BLCH at slot 323,202), until epoch 32,850, the
+  cliff of the legacy coins. Its outputs were created on Genesis-4, so the
+  first item does not reach them; the founder asked for the same cliff.
 
 Genesis-4 restarted the chain from block 1 and carried the Genesis-3 balances
 over multiplied by 100/21; the twelve-month cliff on those balances is the

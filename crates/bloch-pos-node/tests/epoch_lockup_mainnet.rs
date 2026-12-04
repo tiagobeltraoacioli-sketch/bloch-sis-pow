@@ -117,10 +117,26 @@ fn the_mainnet_lockup_schedule_describes_the_shipped_genesis() {
     // created on Genesis-4), so the two classes do not overlap today.
     assert!(manifest.carryover_entries.iter().all(|e| e.script_hash[..20] != team));
 
+    // The second listed key, a founder wallet under the twelve-month cliff:
+    // any outpoint, both output forms. None of the carried outpoints is
+    // its own, which is why it is listed by key.
+    let founder = MAINNET.scripts[1].key_hash20;
+    assert_eq!(MAINNET.scripts.len(), 2);
+    assert_eq!(lockup::lock_of(Some(MAINNET_NETWORK), &[1; 32], 0, &carried(founder)), Some(Lock::Until(32_850)));
+    let mut native = [0x5Au8; 32];
+    native[..20].copy_from_slice(&founder);
+    assert_eq!(lockup::lock_of(Some(MAINNET_NETWORK), &[1; 32], 7, &native), Some(Lock::Until(32_850)));
+    assert!(manifest.carryover_entries.iter().all(|e| e.script_hash[..20] != founder));
+    // Nor is either listed key a genesis allocation's owner.
+    for allocation in manifest.allocation_outputs() {
+        assert!(allocation.script_hash[..20] != team && allocation.script_hash[..20] != founder);
+    }
+
     // As shipped, nothing is refused at any epoch.
     assert_eq!(bloch_pos_committee::params::EPOCH_LOCKUP_ACTIVATION_EPOCH, u64::MAX);
     for epoch in [0, 10_400, 32_849, 65_789] {
         assert_eq!(lockup::spend_refused(Some(MAINNET_NETWORK), epoch, &first.txid, first.vout, &first.script_hash), None);
         assert_eq!(lockup::spend_refused(Some(MAINNET_NETWORK), epoch, &[1; 32], 0, &carried(team)), None);
+        assert_eq!(lockup::spend_refused(Some(MAINNET_NETWORK), epoch, &[1; 32], 0, &carried(founder)), None);
     }
 }

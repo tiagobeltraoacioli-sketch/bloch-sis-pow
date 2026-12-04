@@ -4289,11 +4289,12 @@ pub(crate) mod credential_rotation_limit_rehearsal {
 ///
 /// On the Genesis-4 mainnet the schedule (`lockup::MAINNET`) names the
 /// Genesis-3 carryover outpoints that are still unspent (cliff at epoch
-/// 32,850, twelve months after epoch 0) and every output of one listed key
+/// 32,850, twelve months after epoch 0) and every output of two listed keys
 /// (a team allocation of 500,000,000 BLCH, cliff at epoch 65,790,
-/// twenty-four months after epoch 0). No other network has a schedule, so
-/// the gate does nothing there. The rule, its limits and the fail-closed
-/// behaviour of the legacy outpoint set are in `lockup.rs`.
+/// twenty-four months after epoch 0; a wallet of the founder, listed at the
+/// founder's own request, cliff at epoch 32,850). No other network has a
+/// schedule, so the gate does nothing there. The rule, its limits and the
+/// fail-closed behaviour of the legacy outpoint set are in `lockup.rs`.
 ///
 /// It tightens which transactions are valid and changes no committed state:
 /// below the gate, and for every output the schedule does not name, each

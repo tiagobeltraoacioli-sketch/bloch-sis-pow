@@ -427,6 +427,9 @@ mod tests {
         assert_eq!(scripts.len(), lockup::MAINNET.scripts.len());
         assert_eq!(field(&scripts[0], "key_hash"), &Json::s("dedb18711a1383fa11cd43624c4ee5653ef688b1"));
         assert_eq!(field(&scripts[0], "unlock_epoch"), &Json::u(65_790));
+        assert_eq!(scripts.len(), 2);
+        assert_eq!(field(&scripts[1], "key_hash"), &Json::s("21431f0b5eaa0a0ac7ed19ffcbaccdac15796072"));
+        assert_eq!(field(&scripts[1], "unlock_epoch"), &Json::u(32_850));
     }
 
     #[test]
@@ -456,6 +459,19 @@ mod tests {
         for (head, locked) in [(11_999, false), (12_000, true), (65_789, true), (65_790, false)] {
             let v = utxo_lockup_json_from(12_000, mainnet, head, &team).expect("a listed key");
             assert_eq!(field(&v, "unlock_epoch"), &Json::u(65_790));
+            assert_eq!(field(&v, "locked"), &Json::Bool(locked), "head epoch {head}");
+        }
+        // The second listed key (a founder wallet), with its own cliff.
+        let founder = EutxoEntry {
+            txid: [0x43; 32],
+            vout: 0,
+            value: 1,
+            script_hash: carried(lockup::MAINNET.scripts[1].key_hash20),
+        };
+        assert_eq!(utxo_lockup_json(mainnet, 12_000, &founder), None);
+        for (head, locked) in [(11_999, false), (12_000, true), (32_849, true), (32_850, false)] {
+            let v = utxo_lockup_json_from(12_000, mainnet, head, &founder).expect("a listed key");
+            assert_eq!(field(&v, "unlock_epoch"), &Json::u(32_850));
             assert_eq!(field(&v, "locked"), &Json::Bool(locked), "head epoch {head}");
         }
         // An output the schedule does not name, and any output elsewhere.

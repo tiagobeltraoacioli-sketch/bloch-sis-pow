@@ -13,12 +13,13 @@ and its tests land in the same commit.
 
 Owner decision, 2026-12-03. Two classes of coins on the Genesis-4 mainnet
 may not be spent before a fixed epoch (a cliff: nothing before it, all of it
-from it on):
+from it on). The second class lists two keys:
 
 | Class | What it covers | Unlock epoch | Unlock time (UTC) |
 |---|---|---|---|
 | Legacy | Every output Genesis-4 opened with from the Genesis-3 terminal snapshot (`carryover.tsv.gz`: 452,726 outpoints, 18,146,400,000 BLCH at genesis) that is still unspent when the gate binds | 32,850 | 2027-08-13 21:31:19 |
 | Listed key | Every output owned by key hash `dedb18711a1383fa11cd43624c4ee5653ef688b1` (`bloch1qdedb18711a1383fa11cd43624c4ee5653ef688b132218c79`), a team allocation of 500,000,000 BLCH | 65,790 | 2028-08-13 21:31:19 |
+| Listed key | Every output owned by key hash `21431f0b5eaa0a0ac7ed19ffcbaccdac15796072` (`bloch1q21431f0b5eaa0a0ac7ed19ffcbaccdac15796072299aece0`), a wallet of the founder, listed at the founder's own request; 8,219,999,998.99997833 BLCH in 40 outputs at slot 323,202 | 32,850 | 2027-08-13 21:31:19 |
 
 Both cliffs are counted from Genesis-4 epoch 0 (2026-08-13 21:31:19.962 UTC,
 `genesis_time_ms` 1786656679962): 365 days and 731 days, at 90 epochs a day.
@@ -29,6 +30,11 @@ The twelve-month cliff is the counterpart of that multiplication. It has no
 exception: it binds every legacy holder, the founder (the largest Genesis-3
 miner, and the largest legacy holder) included.
 
+**Why the founder wallet.** The legacy class is a list of outpoints, and the
+outputs of this wallet were created on Genesis-4: none of them is on the
+list. The founder asked for it to be held to the same cliff as the legacy
+coins, so it is listed by key, with the same unlock epoch.
+
 No other network has a schedule. Devnets and test networks are untouched,
 armed or not.
 
@@ -38,8 +44,10 @@ In a block of epoch `e`, with the gate active at `e`, an input is refused
 when the output it spends is
 
 - one of the legacy outpoints and `e < 32,850`, or
-- owned by the listed key (either output form: the 20-byte hash followed by
-  12 zero bytes, or the full 32-byte hash) and `e < 65,790`.
+- owned by a listed key (either output form: the 20-byte hash followed by
+  12 zero bytes, or the full 32-byte hash) and `e` is below that key's
+  unlock epoch: 65,790 for the team allocation, 32,850 for the founder
+  wallet.
 
 The refusal is `LockedInput` in each class's own reject type, and the block
 carrying the transaction is invalid. Every transaction class that consumes
@@ -71,9 +79,10 @@ refused. From its unlock epoch the output is an ordinary output.
   epoch, and when it becomes public, matter.
 - **It does not lock a legacy holder's other coins.** Anything a legacy
   holder received after genesis (rewards, payments, change) is spendable.
-- **The listed key is the opposite:** everything that key owns is locked,
-  whenever it was received. Coins sent to that address before epoch 65,790
-  are locked with the rest.
+- **A listed key is the opposite:** everything that key owns is locked,
+  whenever it was received. Coins sent to a listed address before its unlock
+  epoch are locked with the rest, and nothing can be paid out of it in the
+  meantime: no transfer, no stake, no L2 deposit, no fee.
 - **Locked coins cannot be staked.** A funded deposit or delegation funded
   by a locked output is refused. Stake already bonded is not affected.
 - **It is not a general time lock.** No transaction creates a locked output.
