@@ -590,3 +590,6 @@ fn the_door_shows_every_block_it_stores_to_the_equivocation_watch() {
     let gate = door.find("!self.admit_above_the_duty_count(").expect("the admission above the count");
     assert!(gate < store, "and what is above the count is decided before either");
 }
+
+#[path = "duty_count_review_tests.rs"]
+mod bounds_review;
