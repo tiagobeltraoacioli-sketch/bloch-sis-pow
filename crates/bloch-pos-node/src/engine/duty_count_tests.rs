@@ -1005,5 +1005,251 @@ fn judged_above_the_count_a_sync_answer_from_an_unconfigured_peer_is_treated_as_
     assert_eq!(t.engine.rejected_unsigned, 0);
 }
 
+// ---------------------------------------------------------------------------
+// Measurement: what one judgement costs.
+// ---------------------------------------------------------------------------
+
+/// Not a pass/fail test of the door: a measurement, printed. What does one
+/// run of the transition cost for a block as full of votes as a frame can
+/// carry, on a validator set of the size of the mainnet genesis set, and
+/// what do the door's answers around it cost?
+///
+/// The chain: `VALIDATORS` genesis validators with real hybrid keys, every
+/// one voting and proposing, up to the slot before the last of epoch 1. The
+/// block: the next one, its body filled with distinct votes of the
+/// validators of its epoch (several per validator, each over another head
+/// root, each with a valid signature) until the envelope is as large as a
+/// frame may be. The consensus rules cap a body at
+/// `MAX_ATTESTATIONS_PER_BLOCK` votes; a frame is full long before that.
+/// The state is small (no ledger): the figure is the cost of the votes and
+/// of the fixed steps, not of a mainnet state root.
+///
+/// Run it in the release profile; the debug profile says nothing about a
+/// node. `BLOCH_DOOR_COST_VALIDATORS` overrides the size of the set.
+#[test]
+#[ignore = "measurement, printed: run with --release -- --ignored --nocapture"]
+fn measure_one_judgement_at_the_door_of_a_block_full_of_votes() {
+    use std::time::{Duration, Instant};
+
+    let validators: u32 =
+        std::env::var("BLOCH_DOOR_COST_VALIDATORS").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+    let (mut engine, dir, others) = perf_support::proposing_engine_n(&[], validators);
+    let mut keys: Vec<(Option<Keystore>, SlashingProtection)> = Vec::new();
+    for (i, keystore) in std::iter::once(engine.keys.take().expect("validator 0")).chain(others).enumerate() {
+        let sub = dir.0.join(format!("sp{i}"));
+        std::fs::create_dir_all(&sub).expect("a directory for the signing record");
+        keys.push((Some(keystore), SlashingProtection::open(&sub).expect("a signing record")));
+    }
+    fn as_each(
+        engine: &mut Engine,
+        keys: &mut [(Option<Keystore>, SlashingProtection)],
+        act: &mut dyn FnMut(&mut Engine, usize),
+    ) {
+        for (index, held) in keys.iter_mut().enumerate() {
+            std::mem::swap(&mut engine.keys, &mut held.0);
+            std::mem::swap(&mut engine.slashprot, &mut held.1);
+            act(engine, index);
+            std::mem::swap(&mut engine.keys, &mut held.0);
+            std::mem::swap(&mut engine.slashprot, &mut held.1);
+        }
+    }
+
+    // The chain, and the block the consensus rules accept for the last slot
+    // of epoch 1, which the node then has not seen.
+    let last = 2 * SLOTS_PER_EPOCH - 1;
+    for slot in 1..=last {
+        let _clock = validator_lifecycle::clock_at(slot);
+        as_each(&mut engine, &mut keys, &mut |engine, _| engine.attest(slot));
+        as_each(&mut engine, &mut keys, &mut |engine, _| engine.propose(slot));
+        assert_eq!(engine.head_slot_now(), slot, "fixture: slot {slot} has a block");
+    }
+    let _clock = validator_lifecycle::clock_at(last);
+    let honest = engine.blocks[engine.head_id().as_bytes()].clone();
+    let parent = honest.header.parent;
+    assert!(engine.do_reorg(parent, Vec::new()), "fixture: the last block is handed back");
+    engine.blocks.remove(honest.block_id().as_bytes()).expect("the produced block was stored");
+    assert_eq!(*engine.head_id().as_bytes(), parent);
+    engine.proposal_admission_counts.clear();
+    engine.proposal_admission_seen.clear();
+    engine.observed_proposals.clear();
+    let epoch = epoch_of(last);
+    let proposer = honest.header.proposer_index as usize;
+    assert!(engine.genesis_validator_indices.contains(&honest.header.proposer_index), "fixture: a counted duty");
+
+    // Every validator's vote slot in the epoch.
+    let mut duty: Vec<Option<u64>> = vec![None; keys.len()];
+    as_each(&mut engine, &mut keys, &mut |engine, index| duty[index] = engine.attestation_duty_slot(epoch));
+    assert!(duty.iter().all(|slot| slot.is_some_and(|slot| slot <= last && epoch_of(slot) == epoch)));
+
+    // Distinct votes, a round of one per validator at a time, until the
+    // envelope is as large as a frame may be.
+    let frame_room = crate::codec::MAX_FIELD_LEN - 1;
+    let empty = {
+        let mut env = honest.clone();
+        env.body.attestations.clear();
+        env
+    };
+    let base_len = crate::codec::encoded_envelope_len(&empty);
+    let network_domain = KeyLookup::kes_network_domain(&*engine.state);
+    let mut votes: Vec<Attestation> = Vec::new();
+    let mut len = base_len;
+    let signing = Instant::now();
+    'full: for round in 0u32.. {
+        for (index, (keystore, _)) in keys.iter().enumerate() {
+            let mut head = [0xA7u8; 32];
+            head[..4].copy_from_slice(&round.to_le_bytes());
+            head[4..8].copy_from_slice(&(index as u32).to_le_bytes());
+            let data = AttestationData {
+                slot: duty[index].expect("checked above"),
+                head,
+                source_epoch: 0,
+                source_root: [0x51; 32],
+                target_epoch: epoch,
+                target_root: [0x52; 32],
+            };
+            // What the static key signs for a duty, as `sign_duty` does.
+            let message = bloch_pos_committee::kes::static_message(
+                network_domain,
+                index as u32,
+                epoch_of(data.slot),
+                &data.signing_root(),
+            )
+            .expect("fixture: a static-key message");
+            let signature = keystore.as_ref().expect("held").sign_for_epoch(epoch_of(data.slot), &message);
+            let vote = Attestation { data, validator: index as u32, signature };
+            let mut one = empty.clone();
+            one.body.attestations.push(vote.clone());
+            let vote_len = crate::codec::encoded_envelope_len(&one) - base_len;
+            if len + vote_len > frame_room || votes.len() == MAX_ATTESTATIONS_PER_BLOCK {
+                break 'full;
+            }
+            len += vote_len;
+            votes.push(vote);
+        }
+    }
+    let signing = signing.elapsed();
+
+    // A block the consensus rules accept with `count` of those votes, and
+    // the same block with a wrong state root (refused at the last step).
+    let build = |engine: &Engine, count: usize, state_root: Option<[u8; 32]>| {
+        let mut env = empty.clone();
+        env.body.attestations = votes[..count].to_vec();
+        env.header.attestation_root = derive::attestation_root(&env.body.attestations);
+        let probe = ProposalEnvelope { header: env.header.clone(), proposer_sig: Vec::new() };
+        let post = engine
+            .tr_probe
+            .compute_post_state(&engine.state, &probe, &env.body.attestations, &[])
+            .expect("a block the consensus rules accept");
+        env.header.state_root = state_root.unwrap_or_else(|| post.state_root());
+        env.proposer_sig = keys[proposer]
+            .0
+            .as_ref()
+            .expect("held")
+            .sign_for_epoch(epoch, &env.header.proposal_signing_root());
+        env
+    };
+    let ms = |spent: Duration| spent.as_secs_f64() * 1_000.0;
+    let timed = |engine: &mut Engine, env: &BlockEnvelope, source: u8| {
+        let env = env.clone();
+        let started = Instant::now();
+        let verdict = gossip(engine, env, source);
+        (verdict, ms(started.elapsed()))
+    };
+
+    eprintln!(
+        "DOOR-COST validators={validators} votes_in_a_full_frame={} envelope_bytes={len} (frame {} bytes; \
+         {:.1} s to sign them)",
+        votes.len(),
+        crate::codec::MAX_FIELD_LEN,
+        signing.as_secs_f64()
+    );
+
+    // One hybrid verification, on this machine.
+    let sample = &votes[0];
+    let pubkey = keys[sample.validator as usize].0.as_ref().expect("held").pubkey.clone();
+    let root = bloch_pos_committee::kes::static_message(
+        network_domain,
+        sample.validator,
+        epoch_of(sample.data.slot),
+        &sample.data.signing_root(),
+    )
+    .expect("fixture: a static-key message");
+    {
+        let policy = bloch_pos_committee::attestation::PolicyVerifier::consensus(
+            &engine.verifier,
+            epoch_of(sample.data.slot),
+        );
+        let started = Instant::now();
+        for _ in 0..200 {
+            assert!(policy.verify_with_key(&pubkey, &root, &sample.signature));
+        }
+        eprintln!("DOOR-COST one hybrid verification: {:.1} us", ms(started.elapsed()) * 1_000.0 / 200.0);
+    }
+
+    // The transition alone, on the head's own state.
+    let pre = engine.state.arc();
+    let gossip_room = crate::p2p::MAX_PROPOSAL_ENVELOPE_BYTES;
+    let votes_in_a_gossip_message = votes.len() * (gossip_room - base_len) / (len - base_len);
+    for (what, count) in [
+        ("the block as produced", honest.body.attestations.len()),
+        ("one vote per validator", keys.len().min(votes.len())),
+        ("a full gossip message", votes_in_a_gossip_message),
+        ("a full frame", votes.len()),
+    ] {
+        let env = if what == "the block as produced" { honest.clone() } else { build(&engine, count, None) };
+        let mut runs = Vec::new();
+        for _ in 0..3 {
+            let started = Instant::now();
+            assert!(engine.transition_judged(&pre, &env).is_ok(), "{what}: the transition accepts it");
+            runs.push(ms(started.elapsed()));
+        }
+        runs.sort_by(|a, b| a.total_cmp(b));
+        eprintln!(
+            "DOOR-COST transition run, {what}: {count} votes, {} bytes: {:.1} ms (fastest of 3; slowest {:.1} ms)",
+            crate::codec::encoded_envelope_len(&env),
+            runs[0],
+            runs[2]
+        );
+    }
+
+    // The door. Two full blocks with a wrong state root take the count of
+    // the duty: each is stored, run on the head, refused and removed.
+    let count = votes.len();
+    for (tag, source) in [(0xE1u8, 0xC1u8), (0xE2, 0xC2)] {
+        let junk = build(&engine, count, Some([tag; 32]));
+        let (first, first_ms) = timed(&mut engine, &junk, source);
+        let (again, again_ms) = timed(&mut engine, &junk, source + 0x10);
+        eprintln!(
+            "DOOR-COST door, within the count, full frame, refused on the head: first offer {first:?} {first_ms:.1} ms; \
+             the same envelope again {again:?} {again_ms:.1} ms"
+        );
+        assert!(!engine.blocks.contains_key(junk.block_id().as_bytes()));
+    }
+    assert_eq!(*engine.head_id().as_bytes(), parent);
+    // Above the count: run at the door, refused, remembered.
+    let junk = build(&engine, count, Some([0xE3; 32]));
+    let runs_before = judgements_above_the_duty_count();
+    let (first, first_ms) = timed(&mut engine, &junk, 0xC3);
+    let runs_of_the_first_offer = judgements_above_the_duty_count() - runs_before;
+    let (again, again_ms) = timed(&mut engine, &junk, 0xC4);
+    eprintln!(
+        "DOOR-COST door, above the count, full frame, refused at the door: first offer {first:?} {first_ms:.1} ms \
+         ({runs_of_the_first_offer} run); the same envelope again {again:?} {again_ms:.1} ms ({} run in all)",
+        judgements_above_the_duty_count() - runs_before
+    );
+    assert_eq!((first, again), (Verdict::Ignore, Verdict::Ignore));
+    assert_eq!(judgements_above_the_duty_count() - runs_before, 1, "the repeat is not run");
+    // Above the count, a block the rules accept: run at the door, stored,
+    // and run once more when the head adopts it.
+    let valid = build(&engine, count, None);
+    let (verdict, spent) = timed(&mut engine, &valid, 0xC5);
+    eprintln!(
+        "DOOR-COST door, above the count, full frame, accepted and adopted: {verdict:?} {spent:.1} ms (two runs: \
+         at the door, and when the head adopts it)"
+    );
+    assert_eq!(verdict, Verdict::Accept);
+    assert!(*engine.head_id().as_bytes() == *valid.block_id().as_bytes());
+}
+
 #[path = "duty_count_review_tests.rs"]
 mod bounds_review;
