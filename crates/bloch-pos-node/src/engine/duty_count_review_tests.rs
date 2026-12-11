@@ -13,7 +13,8 @@
 //!   is offered again: per wall slot, per source, and on which parents;
 //! - what the same costs for a header within the count (the comparison);
 //! - how many blocks that cannot be judged one duty can have stored through
-//!   `Source::Directed`;
+//!   `Source::Directed`, and that a sync answer from a peer the operator did
+//!   not configure is not such a source;
 //! - what a node holds of a chain whose two consecutive duties have every
 //!   place taken, by gossip and from a directed source.
 
@@ -233,28 +234,46 @@ fn fixed_a_header_above_the_count_on_a_retained_side_state_is_run_once_whatever_
 // `Source::Directed`: one place per identity.
 // ---------------------------------------------------------------------------
 
-/// A block above the count that cannot be judged is stored once for each
-/// `Source::Directed` identity that delivers one, so one duty and authority
-/// has as many such blocks stored as there are identities. The engine does
-/// not know what an identity is: that is the transport's statement (the
-/// address of a dialled peer on the mesh; the peer a sync request was
-/// answered by on the other transport), and the bound is the number of
-/// identities that transport can produce.
+/// A block above the count that cannot be judged has a place of its own
+/// only from a peer the operator configured (`Source::Directed`). The
+/// identities below deliver it first in answer to this node's own sync
+/// request, as peers the operator did not configure (`Source::Requested`):
+/// nothing is stored and no place is taken, however many identities there
+/// are. Delivered as configured peers, each has its one place: the bound
+/// is the number of peers the operator configured, which the transport
+/// states and the engine does not know.
+///
+/// Was `unjudged_above_the_count_one_duty_stores_one_block_for_each_directed_identity`:
+/// every identity that answered a sync request was a `Source::Directed`
+/// identity, and each had a place.
 #[test]
-fn unjudged_above_the_count_one_duty_stores_one_block_for_each_directed_identity() {
+fn fixed_unjudged_above_the_count_one_duty_stores_nothing_for_identities_the_operator_did_not_configure() {
     const IDENTITIES: u8 = 40;
     let _clock = validator_lifecycle::clock_at(64);
     let mut t = on_a_side_branch_with_the_count_taken();
     let stored = t.engine.blocks.len();
     let runs_before = judgements_above_the_duty_count();
+    let stored_when_every_identity_had_a_place = usize::from(IDENTITIES);
 
+    for n in 0..IDENTITIES {
+        let header = refused(&t.engine, &t.block, 0x30 + n);
+        let header_id = id_of(&header);
+        assert_eq!(requested(&mut t.engine, header, 0x40 + n), Verdict::Ignore, "FIXED: identity {n}");
+        assert!(!t.engine.blocks.contains_key(&header_id), "FIXED: identity {n}: not stored");
+    }
+    assert_eq!(t.engine.blocks.len(), stored, "FIXED: nothing is stored for them");
+    assert_ne!(t.engine.blocks.len(), stored + stored_when_every_identity_had_a_place);
+    assert_eq!(on_record(&t.engine, &t.block).directed.len(), 0, "FIXED: and no place is taken");
+    assert_eq!(judgements_above_the_duty_count(), runs_before, "none of them could be judged at the door");
+
+    // The same identities as peers the operator configured: one place each.
     for n in 0..IDENTITIES {
         let header = refused(&t.engine, &t.block, 0x30 + n);
         let header_id = id_of(&header);
         assert_eq!(directed(&mut t.engine, header, 0x40 + n), Verdict::Accept, "identity {n}");
         assert!(t.engine.blocks.contains_key(&header_id), "identity {n}: stored, unjudged");
     }
-    assert_eq!(t.engine.blocks.len(), stored + usize::from(IDENTITIES));
+    assert_eq!(t.engine.blocks.len(), stored + stored_when_every_identity_had_a_place);
     assert_eq!(on_record(&t.engine, &t.block).directed.len(), usize::from(IDENTITIES));
     assert_eq!(judgements_above_the_duty_count(), runs_before, "none of them could be judged at the door");
     assert_eq!(t.engine.proposal_admission_counts.len(), 1, "one record for the duty and authority");

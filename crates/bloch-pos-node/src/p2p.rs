@@ -717,6 +717,13 @@ pub struct Origin {
     /// the operator configured. Node-local scheduling only: such a block is
     /// verified under the allowance gossip cannot spend, never trusted more.
     directed_block: bool,
+    /// The block was read from a peer the operator configured (a connection
+    /// this node dialled), by whatever road. Narrower than `directed_block`:
+    /// an answer to this node's own sync request is directed from any peer,
+    /// and says nothing about who the peer is. Node-local admission only:
+    /// the one place above the per-duty proposal count belongs to such a
+    /// peer; the block is never trusted more.
+    configured_peer: bool,
     /// The devnet-mesh connection a block was read from (audit L1C-60;
     /// `net::next_connection_id`). Node-local scheduling only: it chooses
     /// which peer a sync rewind is asked of, and nothing else.
@@ -753,6 +760,15 @@ impl Origin {
         self.directed_block = true;
     }
 
+    /// See the `configured_peer` field.
+    pub(crate) fn configured_peer(&self) -> bool {
+        self.configured_peer
+    }
+
+    pub(crate) fn mark_configured_peer(&mut self) {
+        self.configured_peer = true;
+    }
+
     /// The engine accepted this message after verifying it. Tells the devnet
     /// mesh, which uses it to tell a peer that proved itself from one that
     /// merely connected (`net::DeliveryProof`); a no-op for every other origin.
@@ -776,17 +792,34 @@ impl Origin {
             block_hint: None,
             reservation: None,
             directed_block: false,
+            configured_peer: false,
             mesh_connection: None,
         }
     }
 
     /// A directed-sync block has peer provenance but no gossipsub message id.
-    fn sync_block(peer: PeerId, slot: u64) -> Self {
+    /// It is directed whoever answered; `configured` says whether the peer
+    /// that answered is one the operator configured.
+    fn sync_block(peer: PeerId, slot: u64, configured: bool) -> Self {
         Origin {
             inner: None,
             block_hint: Some((peer, slot)),
             reservation: None,
             directed_block: true,
+            configured_peer: configured,
+            mesh_connection: None,
+        }
+    }
+
+    /// A gossiped block, relayed or not on the engine's verdict. From a peer
+    /// the operator configured (`configured`) it is directed as well.
+    fn gossip_block(message_id: MessageId, source: PeerId, slot: u64, configured: bool) -> Self {
+        Origin {
+            inner: Some((message_id, source)),
+            block_hint: Some((source, slot)),
+            reservation: None,
+            directed_block: configured,
+            configured_peer: configured,
             mesh_connection: None,
         }
     }
@@ -2568,13 +2601,8 @@ fn on_gossip(
                 });
                 let slot = env.header.slot;
                 let block_id = *env.block_id().as_bytes();
-                let origin = Origin {
-                    inner: Some((message_id.clone(), source)),
-                    block_hint: Some((source, slot)),
-                    reservation: None,
-                    directed_block: st.is_configured_peer(&source),
-                    mesh_connection: None,
-                };
+                let origin =
+                    Origin::gossip_block(message_id.clone(), source, slot, st.is_configured_peer(&source));
                 let mut event = NetEvent::Block(env, origin);
                 if crate::net::queued_bytes(&event) != message.data.len() {
                     report(swarm, Verdict::Reject);
@@ -2606,6 +2634,7 @@ fn on_gossip(
                     block_hint: None,
                     reservation: None,
                     directed_block: false,
+                    configured_peer: false,
                     mesh_connection: None,
                 };
                 let mut event = NetEvent::Attestation(att, origin);
@@ -2635,6 +2664,7 @@ fn on_gossip(
                     block_hint: None,
                     reservation: None,
                     directed_block: false,
+                    configured_peer: false,
                     mesh_connection: None,
                 };
                 let mut event = NetEvent::Transaction(tx, origin);
@@ -2685,7 +2715,7 @@ fn admit_sync_envelope(st: &Loop, peer: PeerId, bytes: &[u8]) -> SyncEnvelopeAdm
         Err(e) => return SyncEnvelopeAdmission::Malformed(e),
     };
     let slot = env.header.slot;
-    let origin = Origin::sync_block(peer, slot);
+    let origin = Origin::sync_block(peer, slot, st.is_configured_peer(&peer));
     let mut event = NetEvent::Block(env, origin);
     if crate::net::queued_bytes(&event) != bytes.len() {
         return SyncEnvelopeAdmission::Malformed(crate::codec::DecodeErr(
@@ -3815,7 +3845,7 @@ mod tests {
             listen_addrs: Vec::new(),
         };
         let source = PeerId::random();
-        let origin = Origin::sync_block(source, 99);
+        let origin = Origin::sync_block(source, 99, false);
 
         for expected in [Verdict::Accept, Verdict::Ignore, Verdict::Reject] {
             handle.report(&origin, expected);
@@ -4111,6 +4141,7 @@ mod tests {
                 block_hint: None,
                 reservation: Some(guard),
                 directed_block: false,
+                configured_peer: false,
                 mesh_connection: None,
             },
         );
@@ -4172,6 +4203,73 @@ mod tests {
             admit_sync_envelope(&st, peer, &[0xff]),
             SyncEnvelopeAdmission::Malformed(_)
         ));
+    }
+
+    /// A sync answer is directed whoever sent it, and it is a configured
+    /// peer's block only while the peer that answered is one this node
+    /// dialled. The two statements are separate: the first chooses the
+    /// verification allowance, the second whose block it is.
+    #[test]
+    fn a_sync_answer_is_a_configured_peers_block_only_from_a_dialled_peer() {
+        let mut st = test_loop();
+        let (events, rx) = std::sync::mpsc::channel();
+        st.events = events;
+        let stranger = PeerId::random();
+        let configured = PeerId::random();
+        let bytes = crate::codec::encode_envelope(&envelope(73));
+        let origin_of = |st: &Loop, peer: PeerId| {
+            assert!(matches!(
+                admit_sync_envelope(st, peer, &bytes),
+                SyncEnvelopeAdmission::Admitted { slot: 73, engine_alive: true }
+            ));
+            match rx.recv().expect("the sync block reached the engine") {
+                NetEvent::Block(_, origin) => origin,
+                _ => panic!("block event"),
+            }
+        };
+
+        let before_any_dial = origin_of(&st, configured);
+        assert!(before_any_dial.directed_block() && !before_any_dial.configured_peer());
+        st.note_dialed("/ip4/127.0.0.1/tcp/30101".parse().unwrap(), configured);
+
+        let from_stranger = origin_of(&st, stranger);
+        assert!(from_stranger.directed_block(), "an answer to this node's request draws on the directed allowance");
+        assert!(!from_stranger.configured_peer(), "and is not a configured peer's block");
+        let from_configured = origin_of(&st, configured);
+        assert!(from_configured.directed_block() && from_configured.configured_peer());
+
+        // The record goes with the peer's last connection.
+        st.forget_peer(&configured);
+        let after = origin_of(&st, configured);
+        assert!(after.directed_block() && !after.configured_peer());
+    }
+
+    /// A gossiped block is directed, and a configured peer's block, only
+    /// when the peer that forwarded it is one this node dialled; and both
+    /// roads read that from the record of dialled peers.
+    #[test]
+    fn a_gossiped_block_is_a_configured_peers_block_only_from_a_dialled_peer() {
+        let peer = PeerId::random();
+        let message = MessageId::new(b"block");
+        let plain = Origin::gossip_block(message.clone(), peer, 7, false);
+        assert!(!plain.directed_block() && !plain.configured_peer());
+        let configured = Origin::gossip_block(message, peer, 7, true);
+        assert!(configured.directed_block() && configured.configured_peer());
+        assert_eq!(configured.block_hint, Some((peer, 7)));
+        assert!(configured.inner.is_some(), "it is still answered to gossipsub");
+        assert!(!Origin::none().configured_peer() && !Origin::default().configured_peer());
+        let mut marked = Origin::none();
+        marked.mark_directed_block();
+        assert!(marked.directed_block() && !marked.configured_peer(), "directed alone states nothing about the peer");
+
+        let source = include_str!("p2p.rs");
+        let gossip_site =
+            ["Origin::gossip_block(message_id.clone(), source, slot, ", "st.is_configured_peer(&source))"].concat();
+        let sync_site = ["Origin::sync_block(peer, slot, ", "st.is_configured_peer(&peer))"].concat();
+        assert_eq!(source.matches(gossip_site.as_str()).count(), 1);
+        assert_eq!(source.matches(sync_site.as_str()).count(), 1);
+        let literal = ["configured_peer: ", "true"].concat();
+        assert_eq!(source.matches(literal.as_str()).count(), 0, "no origin is a configured peer's by a literal");
     }
 
     /// R1 A3-M3: the sync-chase budget is PER PEER. A peer that never lets

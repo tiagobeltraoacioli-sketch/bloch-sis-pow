@@ -2146,16 +2146,39 @@ enum Source {
     /// Arrived over the network, or was promoted out of the orphan pool
     /// after arriving over the network.
     Gossip(Option<[u8; 32]>),
-    /// Arrived over the network in answer to this node's own sync request, or
-    /// from a peer the operator configured. Untrusted exactly like
-    /// [`Source::Gossip`]; it differs only in which verification allowance
-    /// its proposer signature draws on.
+    /// Arrived over the network from a peer the operator configured, by
+    /// gossip or in answer to this node's own sync request. Untrusted
+    /// exactly like [`Source::Gossip`]; it differs in which verification
+    /// allowance its proposer signature draws on, and in the one place above
+    /// the per-duty proposal count that such a peer has
+    /// ([`Engine::admit_above_the_duty_count`]).
     Directed(Option<[u8; 32]>),
+    /// Arrived over the network in answer to this node's own sync request,
+    /// from a peer the operator did not configure. It draws on the same
+    /// verification allowance as [`Source::Directed`], so that gossip cannot
+    /// starve catch-up, and is [`Source::Gossip`] in everything else: an
+    /// answer says nothing about who the peer is, and has no place above the
+    /// per-duty proposal count.
+    Requested(Option<[u8; 32]>),
     /// Built by this node's own `propose`.
     Local,
 }
 
 impl Source {
+    /// The source of a block a transport delivered. `directed` and
+    /// `configured` are the transport's two statements about it
+    /// (`p2p::Origin::directed_block`, `p2p::Origin::configured_peer`):
+    /// whether it is verified under the allowance gossip cannot spend, and
+    /// whether the peer it was read from is one the operator configured.
+    /// The devnet mesh states both or neither.
+    fn of_network_block(directed: bool, configured: bool, source: Option<[u8; 32]>) -> Source {
+        match (directed, configured) {
+            (true, true) => Source::Directed(source),
+            (true, false) => Source::Requested(source),
+            (false, _) => Source::Gossip(source),
+        }
+    }
+
     /// Whether an envelope from this source is bounded by this node's WALL
     /// CLOCK (`MAX_FUTURE_SLOTS`, `FUTURE_SLOT_TOLERANCE`).
     ///
@@ -2169,7 +2192,7 @@ impl Source {
     /// clock rule it was never meant to answer to.
     fn bounded_by_wall_clock(self) -> bool {
         match self {
-            Source::Gossip(_) | Source::Directed(_) => true,
+            Source::Gossip(_) | Source::Directed(_) | Source::Requested(_) => true,
             Source::Local => false,
         }
     }
@@ -2178,7 +2201,7 @@ impl Source {
     /// fairness. Missing attribution still receives the aggregate cap.
     fn verification_source(self) -> Option<[u8; 32]> {
         match self {
-            Source::Gossip(source) | Source::Directed(source) => source,
+            Source::Gossip(source) | Source::Directed(source) | Source::Requested(source) => source,
             Source::Local => None,
         }
     }
@@ -2200,7 +2223,7 @@ impl Source {
     /// this source verifies its proposer signature under.
     fn block_verification_allowance(self) -> (verification::VerificationLane, usize, usize) {
         match self {
-            Source::Directed(_) => (
+            Source::Directed(_) | Source::Requested(_) => (
                 verification::VerificationLane::DirectedBlock,
                 DIRECTED_BLOCK_VERIFICATIONS_TOTAL_PER_SLOT,
                 DIRECTED_BLOCK_VERIFICATIONS_PER_SOURCE_PER_SLOT,
@@ -12843,11 +12866,14 @@ pub fn run(cfg: Config) -> io::Result<()> {
                             let delivered_on = origin
                                 .mesh_connection()
                                 .map(|connection| (*env.block_id().as_bytes(), connection));
-                            let verdict = if origin.directed_block() {
-                                engine.ingest_from_judged(env, Source::Directed(source))
-                            } else {
-                                engine.ingest_judged_from_source(env, source)
-                            };
+                            let verdict = engine.ingest_from_judged(
+                                env,
+                                Source::of_network_block(
+                                    origin.directed_block(),
+                                    origin.configured_peer(),
+                                    source,
+                                ),
+                            );
                             if let Some((id, connection)) = delivered_on {
                                 engine.note_orphan_deliverer(&id, Some(connection));
                             }

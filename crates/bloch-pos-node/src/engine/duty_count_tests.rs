@@ -21,7 +21,10 @@
 //! - the first two blocks of a duty are treated exactly as before;
 //! - an envelope above the count that the transition refused at the door is
 //!   remembered, exactly, and not run again; the memory is bounded, and it
-//!   cannot keep out anything that would otherwise be stored.
+//!   cannot keep out anything that would otherwise be stored;
+//! - the place of a configured peer belongs to a peer the operator
+//!   configured: an answer to this node's own sync request from any other
+//!   peer has none.
 
 use super::*;
 use crate::engine::proposal_revalidation_tests::{funds_of, spend};
@@ -121,6 +124,12 @@ fn on_record(engine: &Engine, env: &BlockEnvelope) -> DutyProposals {
 
 fn directed(engine: &mut Engine, env: BlockEnvelope, peer: u8) -> Verdict {
     engine.ingest_from_judged(env, Source::Directed(Some([peer; 32])))
+}
+
+/// In answer to this node's own sync request, from a peer the operator did
+/// not configure.
+fn requested(engine: &mut Engine, env: BlockEnvelope, peer: u8) -> Verdict {
+    engine.ingest_from_judged(env, Source::Requested(Some([peer; 32])))
 }
 
 fn nothing_remembered_as_failed(engine: &Engine) -> bool {
@@ -881,6 +890,119 @@ fn the_memory_of_refused_envelopes_is_trimmed_with_the_per_duty_record() {
         let after = source[at + record.len()..].trim_start();
         assert!(after.starts_with(memory), "the memory is trimmed right after the record");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Whose the configured peer's place is.
+// ---------------------------------------------------------------------------
+
+/// The transport makes two statements about a block: whether it is verified
+/// under the allowance gossip cannot spend, and whether the peer it was read
+/// from is one the operator configured. Only both together are a configured
+/// peer's block. An answer to this node's own sync request from any other
+/// peer keeps the allowance and is gossip in everything else.
+#[test]
+fn only_a_block_from_a_configured_peer_is_a_configured_peers_block() {
+    let peer = Some([0x5E; 32]);
+    assert_eq!(Source::of_network_block(true, true, peer), Source::Directed(peer));
+    assert_eq!(Source::of_network_block(true, false, peer), Source::Requested(peer));
+    assert_eq!(Source::of_network_block(false, false, peer), Source::Gossip(peer));
+    assert_eq!(Source::of_network_block(false, true, peer), Source::Gossip(peer), "no transport states this");
+    assert_eq!(Source::of_network_block(true, false, None), Source::Requested(None));
+
+    let requested = Source::Requested(peer);
+    assert!(requested.bounded_by_wall_clock(), "untrusted like every block off the wire");
+    assert_eq!(requested.verification_source(), peer);
+    assert_eq!(
+        requested.block_verification_allowance(),
+        Source::Directed(peer).block_verification_allowance(),
+        "catch-up keeps the allowance gossip cannot spend"
+    );
+    assert_ne!(requested.block_verification_allowance(), Source::Gossip(peer).block_verification_allowance());
+    assert!(requested.same_retention_share(Source::Gossip(peer)), "one peer, one retention share");
+    assert!(requested.same_retention_share(Source::Directed(peer)));
+    assert!(!requested.same_retention_share(Source::Gossip(Some([0x5F; 32]))));
+    assert!(!requested.same_retention_share(Source::Local));
+
+    // The event loop hands the door what the transport stated, and nothing
+    // else decides the variant.
+    let source = include_str!("../engine.rs");
+    assert_eq!(source.matches("Source::of_network_block(").count(), 1, "one mapping, at the event loop");
+}
+
+/// The parent's post-state is not at hand, so nothing can be judged. A
+/// sync answer from a peer the operator did not configure is then ignored
+/// above the count like gossip, under however many identities; the same
+/// block from a configured peer is stored on that peer's place.
+#[test]
+fn unjudged_above_the_count_a_sync_answer_from_an_unconfigured_peer_has_no_place() {
+    let _clock = validator_lifecycle::clock_at(64);
+    let mut t = on_a_side_branch_with_the_count_taken();
+    let id = id_of(&t.block);
+    let stored = t.engine.blocks.len();
+    let before = on_record(&t.engine, &t.block);
+    let runs_before = judgements_above_the_duty_count();
+
+    for peer in 0x40..0x60u8 {
+        let junk = refused(&t.engine, &t.block, peer);
+        assert_eq!(requested(&mut t.engine, junk.clone(), peer), Verdict::Ignore, "identity {peer:#x}");
+        assert!(!t.engine.blocks.contains_key(&id_of(&junk)));
+        assert_eq!(parked_with_id(&t.engine, &id_of(&junk)), 0);
+        assert_eq!(requested(&mut t.engine, t.block.clone(), peer), Verdict::Ignore, "the valid block too");
+    }
+    assert_eq!(t.engine.blocks.len(), stored, "nothing is stored");
+    assert_eq!(on_record(&t.engine, &t.block), before, "no place is taken");
+    assert_eq!(judgements_above_the_duty_count(), runs_before);
+    assert_eq!(t.engine.refused_envelopes.len(), 0);
+    assert_eq!(t.engine.rejected_unsigned, 0, "and it is nobody's fault");
+
+    // The configured peer's place is as it was, under the same identity.
+    assert_eq!(directed(&mut t.engine, t.block.clone(), 0x40), Verdict::Accept);
+    assert!(t.engine.blocks.contains_key(&id));
+    assert_eq!(on_record(&t.engine, &t.block).directed, vec![Some([0x40; 32])]);
+    // What a parked block builds on is stored from any source, as before.
+    let wanted = refused(&t.engine, &t.block, 0x61);
+    let child = built_on(&t.engine, &t.block, id_of(&wanted));
+    assert_eq!(gossip(&mut t.engine, child, 0xC3), Verdict::Ignore, "parked");
+    assert_eq!(requested(&mut t.engine, wanted.clone(), 0x41), Verdict::Accept, "built on: stored");
+    assert!(t.engine.blocks.contains_key(&id_of(&wanted)));
+}
+
+/// The parent's post-state is at hand. A sync answer from a peer the
+/// operator did not configure is judged like gossip: a block that passes is
+/// stored while a judged place is free, and then no further one, while a
+/// configured peer still has its own place.
+#[test]
+fn judged_above_the_count_a_sync_answer_from_an_unconfigured_peer_is_treated_as_gossip() {
+    let _clock = validator_lifecycle::clock_at(8);
+    let mut t = on_head();
+    let blocks: Vec<BlockEnvelope> = (0..6u8).map(|n| accepted(&t, 0x90 + n)).collect();
+    let ids: Vec<[u8; 32]> = blocks.iter().map(id_of).collect();
+    for n in [0, 1] {
+        assert_eq!(requested(&mut t.engine, blocks[n].clone(), 0xE1), Verdict::Accept, "block {n}: within the count");
+    }
+    for n in [2, 3] {
+        assert_eq!(requested(&mut t.engine, blocks[n].clone(), 0xE1), Verdict::Accept, "block {n}: judged, then stored");
+    }
+    assert_eq!(on_record(&t.engine, &t.next), DutyProposals { admitted: 2, judged: 2, directed: Vec::new() });
+
+    let stored = t.engine.blocks.len();
+    let runs_before = judgements_above_the_duty_count();
+    for peer in 0xE1..0xF1u8 {
+        assert_eq!(requested(&mut t.engine, blocks[4].clone(), peer), Verdict::Ignore, "identity {peer:#x}");
+    }
+    assert!(!t.engine.blocks.contains_key(&ids[4]));
+    assert_eq!(t.engine.blocks.len(), stored);
+    assert_eq!(judgements_above_the_duty_count(), runs_before, "no place is open for it: not run");
+    assert_eq!(on_record(&t.engine, &t.next).directed, Vec::new());
+
+    assert_eq!(directed(&mut t.engine, blocks[4].clone(), 0xE1), Verdict::Accept, "a configured peer has its place");
+    assert!(t.engine.blocks.contains_key(&ids[4]));
+    assert_eq!(judgements_above_the_duty_count() - runs_before, 1);
+    assert_eq!(requested(&mut t.engine, blocks[5].clone(), 0xE1), Verdict::Ignore, "which is not that identity's by another road");
+    assert!(!t.engine.blocks.contains_key(&ids[5]));
+    assert_eq!(on_record(&t.engine, &t.next).directed, vec![Some([0xE1; 32])]);
+    assert_eq!(t.engine.rejected_unsigned, 0);
 }
 
 #[path = "duty_count_review_tests.rs"]
