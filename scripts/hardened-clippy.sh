@@ -165,6 +165,17 @@
 # part of this change. From here the rule above applies to them as to every
 # other line: the numbers only go down.
 #
+# "Every panic site is printed" holds for each crate below, whatever the
+# number: the scorer lists all of them, in a fixed order (file, line, column),
+# under a line that carries their count. A site that goes while another comes
+# leaves the count where it was and changes a line of the job log. `--show`
+# limits only the findings printed with a failure, and a list it cuts ends
+# with the number of entries left out.
+#
+# A binary is asked for by name (`bin:bloch-pos`): the run is void when a
+# binary named here was not linted, and when the log holds a binary of the
+# package that is not named here.
+#
 # ── TOOLCHAIN ────────────────────────────────────────────────────────────────
 #
 # A lint count is a property of (source, toolchain). rustc and clippy add
@@ -238,9 +249,11 @@ FAILED=0
 
 # ratchet <label> <pkg> <panics> <arith> <other> <kinds> <cargo-clippy args...>
 #
-# <kinds> names, comma separated, every target kind the cargo arguments ask
-# for: `lib` for --lib, `bin` for --bins. The scorer voids the run unless each
-# of them was linted. Keep the two in step when a line below changes.
+# <kinds> names, comma separated, every target the cargo arguments ask for:
+# `lib` for --lib, and `bin:NAME` for each binary that --bins selects. The
+# scorer voids the run unless each of them was linted, and when cargo built a
+# binary of the package that is not named. Keep the two in step when a line
+# below changes.
 ratchet() {
   local label="$1" pkg="$2" panics="$3" arith="$4" other="$5" kinds="$6"; shift 6
   echo
@@ -269,7 +282,7 @@ ratchet "bloch-pos-committee — Genesis-4 consensus, LIVE" \
 # The package is a library and the `bloch-pos` binary built on it: both
 # targets are asked for, and both must have been linted.
 ratchet "bloch-pos-node — the bloch-pos binary, LIVE" \
-  bloch-pos-node 20 119 0 lib,bin --lib --bins --no-deps
+  bloch-pos-node 20 119 0 lib,bin:bloch-pos --lib --bins --no-deps
 
 # ── CLOSED: Genesis-3 ────────────────────────────────────────────────────────
 # 2026-09-17: strict shared snapshot-row decoding removes five unchecked

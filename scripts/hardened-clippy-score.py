@@ -48,9 +48,26 @@ at `error` severity in one (which is what withholds the artifact). Records of
 the build script are counted as findings and never as a linted target, and a
 build script that fails to compile voids the run: nothing after it was built.
 
+A package has one library and any number of binaries, so a binary is asked
+for by name (`--expect-kind bin:NAME`, once for each): one binary that was
+linted says nothing about another. Every binary named must have been linted,
+and a binary of the package that is in the log without having been named
+voids the run, so the list cannot fall behind the package.
+
+WHAT IS PRINTED
+---------------
+The panic sites are printed on every run, every one of them, in a fixed order
+(file, line, column) under a line that carries their number. A count that
+stays the same while one site goes and another comes is then a changed line
+in the job log, which the three counts alone would not show. `--show` does
+not apply to that list. It limits the findings printed with a failure, and a
+list it cuts ends with the number of entries left out.
+
 Usage:
   hardened-clippy-score.py --pkg PKG --panics N --arith N --other N \
-      --expect-kind KIND [--expect-kind KIND ...] LOGFILE
+      --expect-kind KIND [--expect-kind KIND ...] [--show N] LOGFILE
+
+  KIND is `lib`, or `bin:NAME` for the binary target NAME.
 
 Exit: 0 at-or-below every baseline, 1 a count rose, 2 the run is void (the
 crate, or one of the target kinds asked for, never got linted, or it failed to
@@ -106,6 +123,9 @@ def matches_package(record: dict, package: str) -> bool:
 # Cargo's name for the target that is a package's build script.
 BUILD_SCRIPT_KIND = "custom-build"
 
+# Stands for the name of a binary target whose record carries none.
+UNNAMED_TARGET = "<unnamed>"
+
 # Every kind cargo reports for a library target. `--lib` selects the package's
 # library whatever its crate types are, so they all answer to "lib".
 _LIBRARY_KINDS = {"lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"}
@@ -126,11 +146,42 @@ def _kinds(record: dict) -> set:
     return {"lib" if kind in _LIBRARY_KINDS else kind for kind in kinds if isinstance(kind, str)}
 
 
+def _binaries(record: dict) -> set:
+    """The name of the binary target one cargo record belongs to, if any.
+
+    A record of a binary that carries no name still counts as a binary seen:
+    it can never match a name the caller asked for.
+    """
+    if "bin" not in _kinds(record):
+        return set()
+    name = record["target"].get("name")
+    return {name if isinstance(name, str) and name else UNNAMED_TARGET}
+
+
+def _site_order(location: str) -> tuple:
+    """Sort key of a `file:line:column` location: by file, then numerically."""
+    name, _, rest = location.partition(":")
+    line, _, column = rest.partition(":")
+    return (name, int(line) if line.isdigit() else 0, int(column) if column.isdigit() else 0, location)
+
+
+def print_cut(lines: list, limit: int) -> None:
+    """Print at most `limit` of `lines`, and say how many were left out."""
+    shown = lines[: max(limit, 0)]
+    for line in shown:
+        print(line)
+    hidden = len(lines) - len(shown)
+    if hidden > 0:
+        print(f"    ... and {hidden} more not shown (--show {limit}).")
+
+
 def score(path: str, package: str) -> dict:
     ran = False
     success = None
     target_seen = False
     linted = set()  # target kinds whose lint pass is known to have finished
+    linted_binaries = set()  # binary targets, by name, of which the same is known
+    seen_binaries = set()  # binary targets of the package with any record at all
     build_script_errors = []
     foreign_errors = []
     cargo_errors = []
@@ -161,6 +212,8 @@ def score(path: str, package: str) -> dict:
                 # The artifact is written after the last lint pass over the
                 # target. The build script's artifact is not a linted target.
                 linted |= _kinds(rec) - {BUILD_SCRIPT_KIND}
+                linted_binaries |= _binaries(rec)
+                seen_binaries |= _binaries(rec)
             if rec.get("reason") != "compiler-message":
                 continue
             msg = rec.get("message") or {}
@@ -170,6 +223,7 @@ def score(path: str, package: str) -> dict:
                     foreign_errors.append(msg.get("message", "dependency compilation failed"))
                 continue
             target_seen = True
+            seen_binaries |= _binaries(rec)
             if level not in ("error", "warning"):
                 continue
             text = msg.get("message") or ""
@@ -183,6 +237,7 @@ def score(path: str, package: str) -> dict:
                 # short: rustc reports it with the target's other findings
                 # and then withholds the artifact. The target was linted.
                 linted |= kinds
+                linted_binaries |= _binaries(rec)
             if code is None and text.startswith(_SUMMARY_PREFIXES):
                 continue
 
@@ -216,6 +271,8 @@ def score(path: str, package: str) -> dict:
         "success": success,
         "target_seen": target_seen,
         "linted": linted,
+        "linted_binaries": linted_binaries,
+        "seen_binaries": seen_binaries,
         "build_script_errors": build_script_errors,
         "foreign_errors": foreign_errors,
         "cargo_errors": cargo_errors,
@@ -238,10 +295,16 @@ def main() -> int:
         action="append",
         required=True,
         metavar="KIND",
-        help="a target kind the cargo arguments ask for (lib, bin); repeat for each. "
-        "The run is void unless every one of them was linted.",
+        help="a target the cargo arguments ask for: `lib`, or `bin:NAME` for each binary; "
+        "repeat for each. The run is void unless every one of them was linted.",
     )
-    ap.add_argument("--show", type=int, default=12, help="max sites to print per signal")
+    ap.add_argument(
+        "--show",
+        type=int,
+        default=12,
+        help="max findings to print with a failure; a list that is cut says by how many. "
+        "The panic sites are always printed in full.",
+    )
     ap.add_argument("logfile")
     args = ap.parse_args()
 
@@ -271,8 +334,7 @@ def main() -> int:
     # baseline for targets that were never compiled.
     if r["build_script_errors"]:
         print("  BUILD FAILURE — the package's build script did not compile; no target was linted.")
-        for text in r["build_script_errors"][: args.show]:
-            print(f"    {text}")
+        print_cut([f"    {text}" for text in r["build_script_errors"]], args.show)
         return 2
     if r["parse_errors"] or r["foreign_errors"] or r["cargo_errors"]:
         print("  BUILD FAILURE — malformed diagnostics or a dependency/Cargo error prevents scoring.")
@@ -288,20 +350,41 @@ def main() -> int:
 
     if r["broken"]:
         print("  BUILD FAILURE (not a lint finding):")
-        for _lvl, code, loc, text in r["broken"][: args.show]:
-            print(f"    {code} {loc}  {text}")
+        print_cut([f"    {code} {loc}  {text}" for _lvl, code, loc, text in r["broken"]], args.show)
         return 2
 
-    # Every target kind the caller asked cargo for must have been linted. A
-    # kind that is missing was not measured, whatever the other kinds say.
-    expected = {"lib" if kind in _LIBRARY_KINDS else kind for kind in args.expect_kind}
-    if BUILD_SCRIPT_KIND in expected or "" in expected:
-        print("  DID NOT RUN — `--expect-kind` names a target kind that is never a linted target.")
-        return 2
+    # Every target the caller asked cargo for must have been linted. One that
+    # is missing was not measured, whatever the others say. The library is
+    # asked for by kind; a binary by name, because there can be several.
+    expected, expected_binaries = set(), set()
+    for item in args.expect_kind:
+        kind, named, name = item.partition(":")
+        kind = "lib" if kind in _LIBRARY_KINDS else kind
+        if kind in (BUILD_SCRIPT_KIND, ""):
+            print("  DID NOT RUN — `--expect-kind` names a target kind that is never a linted target.")
+            return 2
+        if kind == "bin":
+            if not name:
+                print("  DID NOT RUN — `--expect-kind bin` does not say which binary: name each one, `bin:NAME`.")
+                return 2
+            expected_binaries.add(name)
+        elif named:
+            print(f"  DID NOT RUN — `--expect-kind {item}`: only a binary target is asked for by name.")
+            return 2
+        else:
+            expected.add(kind)
     missing = sorted(expected - r["linted"])
+    missing += sorted(f"bin:{name}" for name in expected_binaries - r["linted_binaries"])
     if missing:
         print(f"  DID NOT RUN — target kind(s) not linted: {', '.join(missing)}.")
         print("  The findings of the kinds that were linted are not a measurement of the package.")
+        return 2
+    # A binary of the package that cargo built and the caller did not name:
+    # had cargo stopped before it, nothing would have said so.
+    unnamed = sorted(r["seen_binaries"] - expected_binaries)
+    if unnamed:
+        print(f"  DID NOT RUN — binary target(s) in the log that the gate does not name: {', '.join(unnamed)}.")
+        print("  Name each one (`--expect-kind bin:NAME`), so that a run without it is void.")
         return 2
 
     rose = False
@@ -317,8 +400,7 @@ def main() -> int:
             print(f"  FAIL {name}: {n} findings, baseline {baseline}.")
             print("  Something new tripped the hardened profile. Remove it, or argue")
             print("  for it in review — do not raise the baseline to go green.")
-            for _lvl, code, loc, text in found[: args.show]:
-                print(f"    {code or '-'} {loc}  {text}")
+            print_cut([f"    {code or '-'} {loc}  {text}" for _lvl, code, loc, text in found], args.show)
         elif n < baseline:
             print(f"  IMPROVED {name}: {n} findings, baseline {baseline}.")
             print("  Lower the baseline in scripts/hardened-clippy.sh to lock it in.")
@@ -326,10 +408,13 @@ def main() -> int:
             print(f"  OK {name}: at baseline ({n}).")
 
     # Panic sites are the point of the profile; show them even when at baseline
-    # so a swap (one removed, one added) is visible in the job log.
+    # so a swap (one removed, one added) is visible in the job log. Every one
+    # is printed, whatever `--show` says: a site left out could be swapped
+    # unseen. The order is fixed so that two job logs compare line by line.
     if r["panics"]:
-        print("  panic sites:")
-        for _lvl, _code, loc, _text in r["panics"][: args.show]:
+        sites = sorted((loc for _lvl, _code, loc, _text in r["panics"]), key=_site_order)
+        print(f"  panic sites ({len(sites)}, every one listed):")
+        for loc in sites:
             print(f"    {loc}")
 
     return 1 if rose else 0
