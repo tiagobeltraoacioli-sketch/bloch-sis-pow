@@ -434,6 +434,15 @@ fn two_refused_headers_use_up_the_duty_on_the_head(other_authority: bool) {
     let duty = (next.header.proposer_index, next.header.slot);
     assert!(engine.genesis_validator_indices.contains(&duty.0), "fixture: a genesis index, so the duty is counted");
     assert_eq!(*engine.head_id().as_bytes(), parent, "fixture: the block is the next one on the head");
+    // The fixture PRODUCED `next` on this engine before it rewound, so the
+    // block's id is on record for the duty (a proposal of this node's own
+    // counts like any other). The node under test is one that has not seen
+    // the block yet: nothing is on record for the duty.
+    assert_eq!(engine.proposal_admission_counts.get(&duty).copied(), Some(1), "fixture: the engine's own proposal");
+    assert!(engine.proposal_admission_seen.contains_key(&id), "fixture: the engine's own proposal");
+    engine.proposal_admission_counts.clear();
+    engine.proposal_admission_seen.clear();
+    engine.observed_proposals.clear();
 
     let named = other_authority.then(|| name_the_other_key(&mut engine, parent));
     for (tag, source) in [(0xA1u8, 0xE1u8), (0xA2, 0xE2)] {
