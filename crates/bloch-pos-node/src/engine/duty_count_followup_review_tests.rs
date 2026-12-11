@@ -428,3 +428,6 @@ fn the_per_duty_count_is_kept_for_genesis_indices_only() {
     assert!(ids.iter().all(|id| !engine.blocks.contains_key(id)), "each is refused when it is judged");
     assert_eq!(*engine.head_id().as_bytes(), tip);
 }
+
+#[path = "door_stored_blocks_review_tests.rs"]
+mod stored;
