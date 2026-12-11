@@ -49,6 +49,18 @@
 //! - **Network binding.** `network` is the genesis id. A node from another
 //!   chain (a devnet dialling mainnet by mistake) is refused before any key
 //!   material is spent on it.
+//! - **Input check on the encapsulation key.** Before it encapsulates, the
+//!   responder applies the two checks FIPS 203 section 7.2 requires of an
+//!   encapsulation key: its length (fixed by the layout of `msg1`) and the
+//!   modulus check (every 12-bit coefficient is below q = 3329, that is, the
+//!   key is the canonical encoding of itself). The linked ML-KEM code reduces
+//!   such coefficients instead of refusing the key, so the check is made
+//!   here ([`mlkem_encapsulation_key_is_canonical`]). No conforming key
+//!   generator produces a key that fails it, so a released node is never
+//!   refused for it. The initiator's decapsulation key is generated for one
+//!   handshake and never stored or loaded, so the decapsulation-key checks
+//!   of section 7.3 have nothing to apply to; the ciphertext check of that
+//!   section is its length, fixed by the layout of `msg2`.
 //! - **Records.** Every frame after the handshake is
 //!   `u32 LE ciphertext length ‖ ChaCha20-Poly1305(frame) ‖ tag`, the length
 //!   bound as associated data, the nonce a per-direction counter that is
@@ -861,6 +873,62 @@ pub fn plain_peer_refusal(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|inner| inner.is::<PlainPeerRefused>())
 }
 
+/// q, the modulus of ML-KEM (FIPS 203, section 2.4).
+const MLKEM_Q: u16 = 3329;
+/// The 32-byte seed that ends every ML-KEM encapsulation key (FIPS 203,
+/// algorithm 13: `ek = ByteEncode12(t) ‖ rho`).
+const MLKEM_SEED_LEN: usize = 32;
+
+/// The modulus check of FIPS 203 section 7.2 (ML-KEM.Encaps, input check 2)
+/// on an encapsulation key of any parameter set: every 12-bit coefficient of
+/// `ek[..len - 32]` is below q = 3329, which is the same as
+/// `ByteEncode12(ByteDecode12(ek[..len - 32])) == ek[..len - 32]`.
+///
+/// The length (input check 1, "type check") is the caller's: `ek` must
+/// already be the exact length of its parameter set. This function only
+/// requires what the encoding itself needs: the seed, and three bytes for
+/// every two coefficients.
+///
+/// `pqcrypto-mlkem` 0.1.1 (PQClean) does not make this check; it reduces
+/// the coefficients modulo q and encapsulates, so a key has several byte
+/// strings and a conforming implementation refuses what this one would
+/// accept. The key is public: the function is not constant time and does
+/// not need to be.
+fn mlkem_encapsulation_key_is_canonical(ek: &[u8]) -> bool {
+    if ek.len() < MLKEM_SEED_LEN || (ek.len() - MLKEM_SEED_LEN) % 3 != 0 {
+        return false;
+    }
+    ek[..ek.len() - MLKEM_SEED_LEN].chunks_exact(3).all(|c| {
+        // ByteDecode12: two coefficients in three bytes, little-endian bits.
+        let first = u16::from(c[0]) | (u16::from(c[1] & 0x0f) << 8);
+        let second = u16::from(c[1] >> 4) | (u16::from(c[2]) << 4);
+        first < MLKEM_Q && second < MLKEM_Q
+    })
+}
+
+/// A responder refused the dialer's ML-KEM encapsulation key: it fails the
+/// modulus check of FIPS 203 section 7.2.
+#[derive(Debug)]
+struct KemKeyRefused;
+
+impl fmt::Display for KemKeyRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "mesh: the peer's ML-KEM encapsulation key is not canonical: a coefficient is not below \
+             q = 3329 (FIPS 203 section 7.2, modulus check)",
+        )
+    }
+}
+
+impl std::error::Error for KemKeyRefused {}
+
+/// True when a handshake error is the responder refusing an ML-KEM
+/// encapsulation key that fails the modulus check of FIPS 203 section 7.2.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn kem_key_refusal(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<KemKeyRefused>())
+}
+
 // ── Record layer ────────────────────────────────────────────────────────────
 
 fn nonce(counter: u64) -> Nonce {
@@ -1178,7 +1246,14 @@ pub fn handshake_inbound(sock: &mut TcpStream, sec: &MeshSecurity) -> io::Result
     let from_self = sec.is_live(&msg1[msg1.len() - NONCE_LEN..]);
     let to_itself = || sec.own_identity_error(OwnIdentity::SelfConnection, "the dialer");
     let x_i = &msg1[37..37 + X25519_LEN];
-    let ek = mlkem768::PublicKey::from_bytes(&msg1[37 + X25519_LEN..37 + X25519_LEN + mlkem768::public_key_bytes()])
+    let ek = &msg1[37 + X25519_LEN..37 + X25519_LEN + mlkem768::public_key_bytes()];
+    // FIPS 203 section 7.2: the length is fixed by the layout above; the
+    // modulus check is made here because the linked code does not make it.
+    // Before any key work, so a refused key costs this node nothing.
+    if !mlkem_encapsulation_key_is_canonical(ek) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, KemKeyRefused));
+    }
+    let ek = mlkem768::PublicKey::from_bytes(ek)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "mesh: bad ML-KEM key"))?;
     let (kem, ct) = mlkem768::encapsulate(&ek);
     let x_secret = x25519_dalek::EphemeralSecret::random_from_rng(rand_core::OsRng);
@@ -2183,5 +2258,256 @@ mod tests {
         expected.extend_from_slice(&NET);
         assert_eq!(reference.0[..37], expected[..]);
         assert_eq!(reference.0[msg1_len()..msg1_len() + 4], ((auth_len() + TAG_LEN) as u32).to_le_bytes());
+    }
+
+    // ── FIPS 203 section 7.2: the modulus check on the encapsulation key ────
+    //
+    // The released node (`0067547f`) does not make this check. Adding it
+    // changes nothing between honest nodes, because no conforming key
+    // generator emits a coefficient that is not reduced; the tests below
+    // show the refusal, NIST's own verdicts, and that released nodes still
+    // connect in both roles.
+
+    /// NIST ACVP sample vectors for the encapsulation-key check, ten keys
+    /// per parameter set. Provenance: `tests/fixtures/mesh/PROVENANCE.md`.
+    const ACVP_KEY_CHECK: &str = include_str!("../tests/fixtures/mesh/acvp-mlkem-encapsulation-key-check.txt");
+
+    struct AcvpKeyCheck {
+        parameter_set: &'static str,
+        tc_id: u32,
+        valid: bool,
+        ek: Vec<u8>,
+    }
+
+    fn acvp_key_check_cases() -> Vec<AcvpKeyCheck> {
+        // The fixture is the extract recorded in PROVENANCE.md, not a file
+        // that drifted.
+        let digest = Sha3_256::digest(ACVP_KEY_CHECK.as_bytes());
+        assert_eq!(crate::codec::hex(&digest), "a56ba2709b1b109ea101d540a6ee8d0ac92deab06025f3febc333006f938ac6c");
+        ACVP_KEY_CHECK
+            .lines()
+            .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
+            .map(|line| {
+                let fields: Vec<&'static str> = line.split(' ').collect();
+                assert_eq!(fields.len(), 5, "{line}");
+                AcvpKeyCheck {
+                    parameter_set: fields[0],
+                    tc_id: fields[1].parse().expect("tcId"),
+                    valid: match fields[2] {
+                        "valid" => true,
+                        "invalid" => false,
+                        other => panic!("verdict `{other}`"),
+                    },
+                    ek: crate::codec::unhex(fields[4]).expect("hex key"),
+                }
+            })
+            .collect()
+    }
+
+    /// Coefficient `index` of an encoded ML-KEM key (`ByteEncode12`: two
+    /// 12-bit coefficients in three bytes).
+    fn coefficient(ek: &[u8], index: usize) -> u16 {
+        let at = index / 2 * 3;
+        if index % 2 == 0 {
+            u16::from(ek[at]) | (u16::from(ek[at + 1] & 0x0f) << 8)
+        } else {
+            u16::from(ek[at + 1] >> 4) | (u16::from(ek[at + 2]) << 4)
+        }
+    }
+
+    fn set_coefficient(ek: &mut [u8], index: usize, value: u16) {
+        assert!(value < 4096, "a coefficient has 12 bits");
+        let at = index / 2 * 3;
+        if index % 2 == 0 {
+            ek[at] = (value & 0xff) as u8;
+            ek[at + 1] = (ek[at + 1] & 0xf0) | (value >> 8) as u8;
+        } else {
+            ek[at + 1] = (ek[at + 1] & 0x0f) | (((value & 0x0f) as u8) << 4);
+            ek[at + 2] = (value >> 4) as u8;
+        }
+        assert_eq!(coefficient(ek, index), value);
+    }
+
+    #[test]
+    fn the_modulus_check_refuses_exactly_the_keys_with_a_coefficient_not_below_q() {
+        use pqcrypto_mlkem::mlkem1024;
+        let honest_768 = mlkem768::keypair().0.as_bytes().to_vec();
+        let honest_1024 = mlkem1024::keypair().0.as_bytes().to_vec();
+        assert_eq!((honest_768.len(), honest_1024.len()), (1184, 1568));
+        for honest in [honest_768, honest_1024] {
+            assert!(mlkem_encapsulation_key_is_canonical(&honest));
+            let coefficients = (honest.len() - MLKEM_SEED_LEN) / 3 * 2;
+            assert!(coefficients == 768 || coefficients == 1024);
+            // Both halves of a three-byte group, at the start, in the
+            // middle and at the end of the key.
+            for index in [0, 1, 2, coefficients / 2 - 1, coefficients / 2, coefficients - 2, coefficients - 1] {
+                for not_below_q in [3329u16, 3330, 4095] {
+                    let mut bad = honest.clone();
+                    set_coefficient(&mut bad, index, not_below_q);
+                    assert!(!mlkem_encapsulation_key_is_canonical(&bad), "coefficient {index} = {not_below_q} accepted");
+                }
+                for below_q in [0u16, 1, 3328] {
+                    let mut good = honest.clone();
+                    set_coefficient(&mut good, index, below_q);
+                    assert!(mlkem_encapsulation_key_is_canonical(&good), "coefficient {index} = {below_q} refused");
+                }
+            }
+            // The last 32 bytes are a seed, not coefficients: any value.
+            let mut seed = honest.clone();
+            let seed_at = seed.len() - MLKEM_SEED_LEN;
+            seed[seed_at..].fill(0xff);
+            assert!(mlkem_encapsulation_key_is_canonical(&seed));
+            // The length is the caller's check; what the function refuses
+            // on its own is a string that is not a seed after whole
+            // three-byte groups.
+            assert!(!mlkem_encapsulation_key_is_canonical(&honest[..MLKEM_SEED_LEN - 1]));
+            assert!(!mlkem_encapsulation_key_is_canonical(&honest[1..]));
+            assert!(!mlkem_encapsulation_key_is_canonical(&honest[2..]));
+            assert!(!mlkem_encapsulation_key_is_canonical(&[]));
+        }
+    }
+
+    /// A dialer that sends a version 1 `msg1` carrying `ek` as its ML-KEM
+    /// key, then only listens. Returns the bytes the responder sent back
+    /// before the connection ended, and the responder's error. (It always
+    /// ends in one: this dialer never sends an identity record.)
+    fn responder_given_key(ek: &[u8], sec: Arc<MeshSecurity>) -> (Vec<u8>, io::Error) {
+        use std::io::Read;
+        assert_eq!(ek.len(), mlkem768::public_key_bytes());
+        let network = sec.network;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            handshake_inbound(&mut s, &sec).err().expect("a dialer that never authenticates got a session")
+        });
+        let mut c = TcpStream::connect(addr).unwrap();
+        let x_secret = x25519_dalek::EphemeralSecret::random_from_rng(rand_core::OsRng);
+        let mut msg1 = Vec::with_capacity(msg1_len());
+        msg1.extend_from_slice(&MAGIC);
+        msg1.push(VERSION);
+        msg1.extend_from_slice(&network);
+        msg1.extend_from_slice(x25519_dalek::PublicKey::from(&x_secret).as_bytes());
+        msg1.extend_from_slice(ek);
+        msg1.extend_from_slice(&random_nonce().unwrap());
+        assert_eq!(msg1.len(), msg1_len());
+        c.write_all(&msg1).unwrap();
+        // A responder that accepted the key answers `msg2` and its sealed
+        // identity record, then waits for the dialer's; one that refused
+        // closes without a byte.
+        let whole_reply = msg2_len() + 4 + auth_len() + TAG_LEN;
+        let mut reply = Vec::new();
+        let mut buf = [0u8; 4096];
+        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        while reply.len() < whole_reply {
+            match c.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => reply.extend_from_slice(&buf[..n]),
+            }
+        }
+        // Hanging up is what ends the responder's wait.
+        drop(c);
+        (reply, srv.join().unwrap())
+    }
+
+    #[test]
+    fn the_responder_refuses_a_key_with_a_coefficient_not_below_q_before_any_reply() {
+        let whole_reply = msg2_len() + 4 + auth_len() + TAG_LEN;
+        for mode in [Mode::Require, Mode::Offer] {
+            let node = || Arc::new(MeshSecurity::ephemeral(mode, NET, None));
+            let honest = mlkem768::keypair().0.as_bytes().to_vec();
+
+            // Control: the same dialer with the key untouched is answered.
+            let (reply, error) = responder_given_key(&honest, node());
+            assert_eq!(reply.len(), whole_reply, "{mode:?}: an honest key was not answered");
+            assert_eq!(reply[..5], [MAGIC[0], MAGIC[1], MAGIC[2], MAGIC[3], VERSION]);
+            assert!(!kem_key_refusal(&error), "{mode:?}: {error}");
+
+            for (index, value) in [(0usize, 3329u16), (1, 3329), (300, 3330), (766, 4095), (767, 3329)] {
+                let mut bad = honest.clone();
+                set_coefficient(&mut bad, index, value);
+                let (reply, error) = responder_given_key(&bad, node());
+                assert!(kem_key_refusal(&error), "{mode:?}: coefficient {index} = {value} was not refused for the key: {error}");
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                assert!(error.to_string().contains("FIPS 203 section 7.2"), "{error}");
+                // Refused before `msg2`: nothing was encapsulated, signed
+                // or sent for this key.
+                assert!(reply.is_empty(), "{mode:?}: {} bytes were sent before the refusal", reply.len());
+            }
+            // The largest reduced value and zero are valid encodings.
+            for (index, value) in [(0usize, 3328u16), (767, 3328), (300, 0)] {
+                let mut edge = honest.clone();
+                set_coefficient(&mut edge, index, value);
+                let (reply, error) = responder_given_key(&edge, node());
+                assert_eq!(reply.len(), whole_reply, "{mode:?}: coefficient {index} = {value} was refused: {error}");
+                assert!(!kem_key_refusal(&error), "{error}");
+            }
+        }
+        // The refusal is told apart from every other one.
+        assert!(!kem_key_refusal(&io::Error::new(io::ErrorKind::InvalidData, "mesh: bad ML-KEM key")));
+        assert!(!kem_key_refusal(&io::Error::new(io::ErrorKind::PermissionDenied, PlainPeerRefused)));
+    }
+
+    #[test]
+    fn nist_acvp_encapsulation_key_check_vectors_get_nists_verdict() {
+        let cases = acvp_key_check_cases();
+        assert_eq!(cases.len(), 20);
+        let whole_reply = msg2_len() + 4 + auth_len() + TAG_LEN;
+        for (parameter_set, ek_len) in [("ML-KEM-768", 1184usize), ("ML-KEM-1024", 1568)] {
+            let set: Vec<&AcvpKeyCheck> = cases.iter().filter(|case| case.parameter_set == parameter_set).collect();
+            assert_eq!(set.len(), 10, "{parameter_set}");
+            assert_eq!(set.iter().filter(|case| case.valid).count(), 5, "{parameter_set}");
+            for case in set {
+                assert_eq!(case.ek.len(), ek_len, "{parameter_set} tcId {}", case.tc_id);
+                assert_eq!(
+                    mlkem_encapsulation_key_is_canonical(&case.ek),
+                    case.valid,
+                    "{parameter_set} tcId {}: NIST says {}",
+                    case.tc_id,
+                    if case.valid { "valid" } else { "invalid" },
+                );
+            }
+        }
+        // The same verdicts through the version 1 responder, which is where
+        // an ML-KEM-768 key from a peer is used.
+        for case in cases.iter().filter(|case| case.parameter_set == "ML-KEM-768") {
+            let (reply, error) = responder_given_key(&case.ek, Arc::new(MeshSecurity::ephemeral(Mode::Require, NET, None)));
+            assert_eq!(kem_key_refusal(&error), !case.valid, "tcId {}: {error}", case.tc_id);
+            assert_eq!(reply.len(), if case.valid { whole_reply } else { 0 }, "tcId {}", case.tc_id);
+        }
+    }
+
+    #[test]
+    fn honest_keys_pass_the_modulus_check_and_released_nodes_connect_in_both_roles() {
+        // Keys from the generator this node and the released node use.
+        for _ in 0..200 {
+            assert!(mlkem_encapsulation_key_is_canonical(mlkem768::keypair().0.as_bytes()));
+        }
+        let ours = |mode| Arc::new(MeshSecurity::ephemeral(mode, NET, None));
+        let theirs = |mode| Arc::new(released::MeshSecurity::ephemeral(released_mode(mode), NET, None));
+        let key_in = |to_listener: &[u8]| to_listener[37 + X25519_LEN..37 + X25519_LEN + mlkem768::public_key_bytes()].to_vec();
+        for round in 0..6 {
+            for mode in [Mode::Offer, Mode::Require] {
+                // The released node dials: its key reaches this build's
+                // responder, the side that now checks it. `recorded` fails
+                // unless both ends complete the handshake.
+                let (released_dialer, this_listener) = (theirs(mode), ours(mode));
+                let (to_listener, _) = recorded(
+                    move |sock: &mut TcpStream, dialed: &str| released::handshake_outbound(sock, &released_dialer, dialed),
+                    move |sock: &mut TcpStream| handshake_inbound(sock, &this_listener),
+                );
+                assert!(mlkem_encapsulation_key_is_canonical(&key_in(&to_listener)), "round {round} {mode:?}: a released dialer's key");
+
+                // This build dials a released responder: the dialer is
+                // unchanged, and the key it sends is one this build's own
+                // responder accepts.
+                let (this_dialer, released_listener) = (ours(mode), theirs(mode));
+                let (to_listener, _) = recorded(
+                    move |sock: &mut TcpStream, dialed: &str| handshake_outbound(sock, &this_dialer, dialed),
+                    move |sock: &mut TcpStream| released::handshake_inbound(sock, &released_listener),
+                );
+                assert!(mlkem_encapsulation_key_is_canonical(&key_in(&to_listener)), "round {round} {mode:?}: this build's key");
+            }
+        }
     }
 }
