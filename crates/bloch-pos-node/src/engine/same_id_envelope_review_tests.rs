@@ -10,17 +10,14 @@
 //!   the door's authority changing between admission and verdict, with a
 //!   block already stored on the envelope that fails). These pass because
 //!   the change is right there.
-//! - `residual_*`: what a peer, or the holder of a key the door accepts,
-//!   can still cost the block the consensus rules accept. Each PINS the
-//!   behaviour at `a643ae53`: it passes today, and the assertions marked
-//!   `RESIDUAL` state the loss. When the behaviour is changed these are
-//!   the assertions to invert; until then they keep the cost on record.
-//! - `fixed_*`: a `residual_*` test whose behaviour has since been changed
-//!   (the per-duty proposal count: per authority, and no longer a refusal
-//!   of everything above it). The assertions that pinned the loss are
-//!   inverted and marked `FIXED`; the fixture and the steps before them
-//!   are the ones the review wrote. The bounds of that change have their
-//!   own tests in the child module `duty_count`.
+//! - `residual_*`: a stated limit of the door, pinned as it is. Each
+//!   passes today, and the assertions marked `RESIDUAL` state the limit.
+//!   When the behaviour is changed these are the assertions to invert.
+//! - `fixed_*`: the per-duty proposal count, which is kept per authority
+//!   and above which a block is judged before it is stored. The fixture
+//!   and the steps are the ones the review wrote; the assertions marked
+//!   `FIXED` state what the door does with them. The bounds of the count
+//!   have their own tests in the child module `duty_count`.
 //!
 //! The divergence between the door and the transition is produced as in
 //! the parent module (the state the door reads for a parent names another
@@ -403,9 +400,8 @@ fn residual_an_envelope_waiting_on_a_stored_one_rewinds_the_sync_cursor_and_outl
 }
 
 // ---------------------------------------------------------------------------
-// The per-duty proposal count (outside the four commits; same actor, same
-// window, same kind of loss). Changed since the review: see `fixed_*` in the
-// module documentation.
+// The per-duty proposal count (outside the four commits): see `fixed_*` in
+// the module documentation.
 // ---------------------------------------------------------------------------
 
 /// The authority fingerprint the door reads for `proposer` in `epoch` on
@@ -420,11 +416,8 @@ fn authority_on(state: &CommittedState, proposer: u32, epoch: u64) -> [u8; 32] {
 /// after authentication, on the door's word alone, and is released only
 /// when finality passes the slot.
 ///
-/// As reviewed, the count was kept for the duty whatever authority the
-/// door had read, and every further id was refused from every network
-/// source. Two headers the transition refuses were then enough to keep out
-/// the block the consensus rules accept for the duty, by gossip and by
-/// sync, until the record went.
+/// The count is kept per authority, and a block above it is judged
+/// before it is stored.
 ///
 /// Here on the head: the two headers are stored, run through the
 /// transition, refused and removed, and both stay on record. The valid
@@ -541,7 +534,8 @@ fn two_refused_headers_for_a_duty_on_the_head(other_authority: bool, delivered_b
     assert!(*engine.head_id().as_bytes() == id);
 }
 
-/// Was `residual_two_headers_under_another_authority_use_up_the_duty_and_the_valid_block_is_refused`.
+/// Two headers on record under another authority, and the block the
+/// consensus rules accept for the duty.
 #[test]
 fn fixed_two_headers_under_another_authority_do_not_keep_out_the_valid_block() {
     two_refused_headers_for_a_duty_on_the_head(true, Source::Gossip(Some([0xE3; 32])));
@@ -553,8 +547,7 @@ fn fixed_two_headers_under_another_authority_do_not_keep_out_the_valid_block_by_
 }
 
 /// The count itself, with no divergence between the door and the
-/// transition: two junk headers signed by the proposer's own key. Was
-/// `residual_two_junk_headers_by_the_proposers_own_key_use_up_the_duty_and_the_valid_block_is_refused`.
+/// transition: two junk headers signed by the proposer's own key.
 #[test]
 fn fixed_two_junk_headers_by_the_proposers_own_key_do_not_keep_out_the_valid_block() {
     two_refused_headers_for_a_duty_on_the_head(false, Source::Gossip(Some([0xE3; 32])));
@@ -570,11 +563,9 @@ fn fixed_two_junk_headers_by_the_proposers_own_key_do_not_keep_out_the_valid_blo
 /// and where a real network meets the divergence: a head that predates the
 /// bind (or a rotation) still authenticates the key the transition no
 /// longer accepts. The block's own envelope, parked for its proposer's
-/// authority, used to be DROPPED from the pool when the door finally could
-/// judge it, because the duty was used up, and every later delivery was
-/// refused. It is now held: the two headers are on record under the
-/// authority they were authenticated under, not under the block's. Was
-/// `residual_past_the_gate_the_parked_block_is_dropped_when_its_duty_was_used_up_under_the_earlier_authority`.
+/// authority, is held when the door finally can judge it: the two headers
+/// are on record under the authority they were authenticated under, not
+/// under the block's.
 #[test]
 fn fixed_past_the_gate_the_parked_block_is_kept_although_its_duty_was_used_up_under_the_earlier_authority() {
     let (mut engine, _dir, _clock, id, signed, _unsigned) = orphan_twins();

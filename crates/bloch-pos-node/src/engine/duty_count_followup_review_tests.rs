@@ -106,14 +106,23 @@ fn the_memory_of_refused_envelopes_agrees_with_a_plain_list_under_any_order_of_w
 // ---------------------------------------------------------------------------
 
 /// The transition refuses a block that is run on a state other than its
-/// parent's own post-state, and the memories would see that refusal as one
-/// the block id fixes. So they rest on every run being made on the
-/// parent's own post-state, which is the case at each of their write sites.
+/// parent's own post-state. Such a refusal, and the two that say the body
+/// is not the header's, are a class of their own (`BlockFailure::NoVerdict`)
+/// and not a refusal the block id fixes: neither memory is written from
+/// one. The memories still rest on every run being made on the parent's own
+/// post-state, which is the case at each of their write sites.
 #[test]
-fn a_run_on_a_state_that_is_not_the_parents_own_is_a_refusal_the_block_id_fixes() {
-    assert_eq!(BlockFailure::of(&TransitionError::WrongParent), BlockFailure::Block);
-    assert_eq!(BlockFailure::of(&TransitionError::BodyRootMismatch), BlockFailure::Block);
-    assert_eq!(BlockFailure::of(&TransitionError::AttestationRootMismatch), BlockFailure::Block);
+fn a_run_on_a_state_that_is_not_the_parents_own_is_no_verdict_on_the_block() {
+    // The class a memory is written from.
+    let a_refusal_the_block_id_fixes = BlockFailure::Block;
+    for err in [
+        TransitionError::WrongParent,
+        TransitionError::BodyRootMismatch,
+        TransitionError::AttestationRootMismatch,
+    ] {
+        assert_eq!(BlockFailure::of(&err), BlockFailure::NoVerdict, "{err:?}");
+        assert_ne!(BlockFailure::of(&err), a_refusal_the_block_id_fixes, "{err:?}");
+    }
 
     let _clock = validator_lifecycle::clock_at(8);
     let t = on_head();
@@ -123,7 +132,8 @@ fn a_run_on_a_state_that_is_not_the_parents_own_is_a_refusal_the_block_id_fixes(
     let child = built_on(&t.engine, &t.next, id_of(&t.next));
     match t.engine.transition_judged(&state_of_the_parent, &child) {
         Err((failure, why)) => {
-            assert_eq!(failure, BlockFailure::Block);
+            assert_eq!(failure, BlockFailure::NoVerdict);
+            assert_ne!(failure, a_refusal_the_block_id_fixes);
             assert!(why.contains("WrongParent"), "refused for the state it was run on: {why}");
         }
         Ok(_) => panic!("a block is not applied to a state that is not its parent's"),
@@ -179,7 +189,9 @@ fn a_block_the_head_refuses_for_its_proposer_signature_is_no_entry_and_the_accep
 /// stored, and nothing that follows a stored block follows it: a block
 /// parked on its id is not scheduled for the door, and a sync rewind is not
 /// noted as having yielded a block. Another signature over the same header
-/// is another envelope: stored, run and removed as before, and both follow.
+/// is answered the same way: the block id is remembered, not the envelope
+/// alone. Another header for the duty is another block: stored, run and
+/// removed, and what follows a stored block of its slot follows.
 #[test]
 fn a_repeat_of_an_envelope_the_head_refused_moves_nothing_that_follows_a_stored_block() {
     let _clock = validator_lifecycle::clock_at(8);
@@ -216,26 +228,40 @@ fn a_repeat_of_an_envelope_the_head_refused_moves_nothing_that_follows_a_stored_
     assert_eq!(t.engine.sync_rewind.fruitless, 3, "and no rewind is noted as settled");
     assert_eq!(*t.engine.head_id().as_bytes(), t.parent);
 
-    // Another signature over the same header: stored, run, removed.
+    // Another signature over the same header: the same answer. Were the
+    // envelope alone remembered, this one would be stored and run.
+    let stored_and_run = Verdict::Accept;
     let signed_again = signed(&t.engine, header.clone());
     assert_eq!(id_of(&signed_again), header_id);
-    assert_eq!(gossip(&mut t.engine, signed_again, 0xC5), Verdict::Accept, "as before");
+    assert_ne!(signed_again.proposer_sig, header.proposer_sig, "fixture: another envelope with the block id");
+    let verdict = gossip(&mut t.engine, signed_again, 0xC5);
+    assert_eq!(verdict, Verdict::Ignore, "answered from the block id");
+    assert_ne!(verdict, stored_and_run);
+    assert_eq!(root_computations(), roots_before, "not run");
+    assert_eq!(t.engine.blocks.len(), stored, "not stored");
+    assert!(waiting(&t.engine) && !queued(&t.engine), "what waits for the block is not scheduled");
+    assert_eq!(t.engine.orphans_admitted, admitted);
+    assert_eq!(t.engine.sync_rewind.fruitless, 3, "and no rewind is noted as settled");
+
+    // Another header for the duty: stored, run, removed, and the stored
+    // block of that slot settles the rewind.
+    let other = refused(&t.engine, &t.next, 0x11);
+    assert_eq!(gossip(&mut t.engine, other.clone(), 0xC6), Verdict::Accept);
     assert!(root_computations() > roots_before, "it was run");
-    assert!(!t.engine.blocks.contains_key(&header_id));
-    assert_eq!(t.engine.orphans_admitted, admitted + 1, "what waited for the block was scheduled, as before");
-    assert!(queued(&t.engine) && !waiting(&t.engine));
-    assert_eq!(t.engine.sync_rewind.fruitless, 0, "and the stored block settled the rewind, as before");
+    assert!(!t.engine.blocks.contains_key(&id_of(&other)));
+    assert_eq!(t.engine.sync_rewind.fruitless, 0, "and the stored block settled the rewind");
     while t.engine.release_orphan_turn() {}
-    assert!(!t.engine.blocks.contains_key(&child_id), "it still has no stored parent");
+    assert!(waiting(&t.engine), "the block parked on the first header still waits: its parent is never stored");
+    assert!(!t.engine.blocks.contains_key(&child_id));
     assert_eq!(t.engine.rejected_unsigned, 0);
 }
 
 /// The repeat is answered from the memory wherever its parent stands. Once
 /// the head has moved past the parent, the remembered envelope is still not
 /// stored and not run, and the memory of failed side blocks is not written
-/// for it. Another signature over the same header is stored as any block on
-/// a canonical parent is, and is refused by whichever of the head and the
-/// side-branch validation runs it.
+/// for it. Another signature over the same header is answered the same way,
+/// from the block id: it is not stored on the canonical parent, and neither
+/// the head nor the side-branch validation runs it.
 #[test]
 fn once_the_head_has_moved_the_repeat_is_still_answered_from_the_memory() {
     let _clock = validator_lifecycle::clock_at(8);
@@ -260,25 +286,37 @@ fn once_the_head_has_moved_the_repeat_is_still_answered_from_the_memory() {
     assert_eq!(remembered_as_failed(&t.engine), failed, "the memory of failed side blocks is not written for it");
     assert_eq!(t.engine.refused_on_adoption.len(), 1);
 
+    // Were the envelope alone remembered, another signature over the
+    // header would be stored on the canonical parent and run.
+    let stored_as_another_envelope = Verdict::Accept;
     let signed_again = signed(&t.engine, header.clone());
-    assert_eq!(gossip(&mut t.engine, signed_again.clone(), 0xC5), Verdict::Accept, "another envelope: stored, as before");
+    assert_ne!(signed_again.proposer_sig, header.proposer_sig, "fixture: another envelope with the block id");
+    let verdict = gossip(&mut t.engine, signed_again.clone(), 0xC5);
+    assert_eq!(verdict, Verdict::Ignore, "answered from the block id");
+    assert_ne!(verdict, stored_as_another_envelope);
     fold(&mut t.engine, 8);
-    assert!(root_computations() > roots_before, "and run");
-    assert!(!t.engine.blocks.contains_key(&header_id), "and refused and removed");
-    let by_the_validation = t.engine.reorg_anchors.side.failed_index.contains(&header_id);
-    let by_the_head = t.engine.refused_on_adoption.contains(&header_id, &signed_again.proposer_sig);
-    assert!(by_the_validation || by_the_head, "remembered by whichever of the two ran it");
+    assert_eq!(root_computations(), roots_before, "not run, by the head or by the side-branch validation");
+    assert!(!t.engine.blocks.contains_key(&header_id));
+    assert_eq!(t.engine.blocks.len(), stored, "not stored");
+    assert_eq!(remembered_as_failed(&t.engine), failed, "the memory of failed side blocks is not written for it");
+    assert_eq!(t.engine.refused_on_adoption.len(), 1, "the one envelope the head ran");
+    assert!(t.engine.refused_blocks.contains(&header_id));
     assert!(*t.engine.head_id().as_bytes() == id_of(&t.next), "the head is where it was");
 }
 
 /// Every new signature over ONE refused header is a new envelope with the
-/// same block id, and each is run once: at the door above the count, and on
-/// the head within it. The record of the duty does not move (one id, at
-/// most one place), a refused run takes no place, and the block the
-/// consensus rules accept is stored and adopted afterwards.
+/// same block id, and the header is run once however many there are: at the
+/// door above the count, and on the head within it. A further run takes a
+/// further header. The record of the duty does not move (one id, at most
+/// one place), a refused run takes no place, and the block the consensus
+/// rules accept is stored and adopted afterwards.
 #[test]
-fn a_new_signature_over_a_refused_header_is_a_new_envelope_and_is_run_each_time() {
+fn a_refused_header_is_run_once_however_many_signatures_over_it_are_offered() {
     const SIGNATURES: usize = 40;
+    // What a memory of envelopes alone gives, and what the memory by block
+    // id gives.
+    let one_run_for_each_signature = SIGNATURES;
+    let one_run_for_the_header = 1;
     // More than one source's share of the verifications of a wall slot.
     const _: () = assert!(SIGNATURES > BLOCK_VERIFICATIONS_PER_SOURCE_PER_SLOT);
     let source = |n: usize| 0xD0 + u8::from(n >= 30);
@@ -303,10 +341,12 @@ fn a_new_signature_over_a_refused_header_is_a_new_envelope_and_is_run_each_time(
             assert!(!seen.contains(&envelope.proposer_sig), "fixture: signature {n} is a new one");
             seen.push(envelope.proposer_sig.clone());
             assert_eq!(gossip(&mut t.engine, envelope, source(n)), Verdict::Ignore, "signature {n}");
-            assert_eq!(judgements_above_the_duty_count() - runs_before, n + 1, "one run for signature {n}");
-            assert_eq!(t.engine.refused_envelopes.len(), remembered + n + 1);
+            assert_eq!(judgements_above_the_duty_count() - runs_before, one_run_for_the_header, "signature {n}");
+            assert_eq!(t.engine.refused_envelopes.len(), remembered + 1, "the envelope that was run");
             assert_eq!(on_record(&t.engine, &t.next), taken, "no place is taken by a refused run");
         }
+        assert_ne!(judgements_above_the_duty_count() - runs_before, one_run_for_each_signature);
+        assert!(t.engine.refused_blocks.contains(&header_id), "the block id is what is remembered");
         assert!(!t.engine.blocks.contains_key(&header_id));
         assert!(nothing_remembered_as_failed(&t.engine));
         assert_eq!(gossip(&mut t.engine, t.next.clone(), 0xE1), Verdict::Accept);
@@ -320,15 +360,24 @@ fn a_new_signature_over_a_refused_header_is_a_new_envelope_and_is_run_each_time(
         let header = refused(&t.engine, &t.next, 0x10);
         let header_id = id_of(&header);
         let runs_before = judgements_above_the_duty_count();
+        let mut runs_on_the_head = 0;
         for n in 0..SIGNATURES {
             let envelope = signed(&t.engine, header.clone());
             let roots_before = root_computations();
-            assert_eq!(gossip(&mut t.engine, envelope, source(n)), Verdict::Accept, "signature {n}");
-            assert!(root_computations() > roots_before, "signature {n} was run on the head");
-            assert!(!t.engine.blocks.contains_key(&header_id), "and removed");
-            assert_eq!(t.engine.refused_on_adoption.len(), n + 1);
+            let verdict = gossip(&mut t.engine, envelope, source(n));
+            runs_on_the_head += usize::from(root_computations() > roots_before);
+            if n == 0 {
+                assert_eq!(verdict, Verdict::Accept, "the first signature: stored and run on the head");
+            } else {
+                assert_eq!(verdict, Verdict::Ignore, "signature {n}: answered from the block id");
+            }
+            assert_eq!(runs_on_the_head, one_run_for_the_header, "signature {n}");
+            assert!(!t.engine.blocks.contains_key(&header_id), "and not stored");
+            assert_eq!(t.engine.refused_on_adoption.len(), 1, "the envelope that was run");
             assert_eq!(on_record(&t.engine, &t.next).admitted, 1, "one id, one place of the count");
         }
+        assert_ne!(runs_on_the_head, one_run_for_each_signature);
+        assert!(t.engine.refused_blocks.contains(&header_id), "the block id is what is remembered");
         assert_eq!(judgements_above_the_duty_count(), runs_before, "none of them above the count");
         assert!(nothing_remembered_as_failed(&t.engine));
         assert_eq!(gossip(&mut t.engine, t.next.clone(), 0xE1), Verdict::Accept);
