@@ -1952,7 +1952,10 @@ mod tests {
         });
         let mut c = TcpStream::connect(addr).unwrap();
         c.write_all(&9u32.to_le_bytes()).unwrap();
-        c.write_all(&[0x03, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+        // A listener that refuses this peer may close the connection after
+        // the first bytes; the rest of the frame then fails to go out. That
+        // is the refusal the caller reads below, not a failure of this dial.
+        let _ = c.write_all(&[0x03, 0, 0, 0, 0, 0, 0, 0, 0]);
         srv.join().unwrap()
     }
 
