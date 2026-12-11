@@ -16,6 +16,11 @@
 //! - the per-duty record, the memory of failed side blocks, and what the
 //!   equivocation watch is shown.
 //!
+//! Another signature over a header the head refused for something its
+//! block id fixes is not an entry here either. The door answers it from
+//! the memory by block id, which is written beside this one (the child
+//! module `refused_blocks` of the parent module has its tests).
+//!
 //! What no memory of the door is written from: a run that was no verdict on
 //! the block (`BlockFailure::NoVerdict`), because it was made on a state
 //! that is not the parent's or of a body that is not the header's.
@@ -74,13 +79,13 @@ fn an_envelope_the_head_refused_is_run_once_and_not_stored_again() {
     assert!(t.engine.refused_on_adoption.contains(&id_of(&unseen), &unseen.proposer_sig));
 }
 
-/// Only the byte-identical repeat is answered from the memory. A second
-/// signature over the same refused header is another envelope: it is
-/// stored, run and removed, and remembered as itself. Another header for
-/// the duty takes the next place of the count. The block the consensus
-/// rules accept is stored and adopted.
+/// Only the byte-identical repeat is an entry of this memory. A second
+/// signature over the same refused header is another envelope and is not
+/// written here: the door answers it from the block id, without a run.
+/// Another header for the duty takes the next place of the count. The
+/// block the consensus rules accept is stored and adopted.
 #[test]
-fn another_envelope_is_treated_as_before_whatever_is_remembered() {
+fn another_envelope_is_no_entry_and_another_header_and_the_accepted_block_are_stored() {
     let _clock = validator_lifecycle::clock_at(8);
     let mut t = on_head();
     let header = refused(&t.engine, &t.next, 0x10);
@@ -93,10 +98,11 @@ fn another_envelope_is_treated_as_before_whatever_is_remembered() {
     assert_eq!(id_of(&signed_again), header_id);
     assert_ne!(signed_again.proposer_sig, header.proposer_sig, "fixture: a second signature over the same header");
     let roots_before = root_computations();
-    assert_eq!(gossip(&mut t.engine, signed_again.clone(), 0xC2), Verdict::Accept, "stored and run");
-    assert!(root_computations() > roots_before, "it was run");
-    assert!(!t.engine.blocks.contains_key(&header_id), "and refused and removed");
-    assert_eq!(t.engine.refused_on_adoption.len(), 2, "remembered as itself");
+    assert_eq!(gossip(&mut t.engine, signed_again.clone(), 0xC2), Verdict::Ignore, "answered from the block id");
+    assert_eq!(root_computations(), roots_before, "not run");
+    assert!(!t.engine.blocks.contains_key(&header_id), "and not stored");
+    assert!(!t.engine.refused_on_adoption.contains(&header_id, &signed_again.proposer_sig), "no entry of this memory");
+    assert_eq!(t.engine.refused_on_adoption.len(), 1, "which holds the envelope that was run");
     assert_eq!(
         on_record(&t.engine, &t.next),
         DutyProposals { admitted: 1, judged: 0, directed: Vec::new() },
@@ -115,7 +121,7 @@ fn another_envelope_is_treated_as_before_whatever_is_remembered() {
     assert_eq!(gossip(&mut t.engine, t.next.clone(), 0xC4), Verdict::Accept);
     assert!(*t.engine.head_id().as_bytes() == id_of(&t.next));
     assert!(!t.engine.refused_on_adoption.contains(&id_of(&t.next), &t.next.proposer_sig));
-    assert_eq!(t.engine.refused_on_adoption.len(), 3, "the three refused envelopes, and nothing else");
+    assert_eq!(t.engine.refused_on_adoption.len(), 2, "the two envelopes the head ran and refused, and nothing else");
     assert_eq!(t.engine.rejected_unsigned, 0);
 }
 
@@ -218,13 +224,14 @@ fn the_memory_is_read_for_network_blocks_only_and_trimmed_with_the_record() {
 // ---------------------------------------------------------------------------
 
 /// What the memories of the door hold: the two memories of refused
-/// envelopes, and the memory of failed side blocks (its queue, its ids, its
-/// refused signatures).
-fn everything_remembered(engine: &Engine) -> (usize, usize, (usize, usize, usize)) {
+/// envelopes, the memory by block id, and the memory of failed side blocks
+/// (its queue, its ids, its refused signatures).
+fn everything_remembered(engine: &Engine) -> (usize, usize, usize, (usize, usize, usize)) {
     let side = &engine.reorg_anchors.side;
     (
         engine.refused_envelopes.len(),
         engine.refused_on_adoption.len(),
+        engine.refused_blocks.len(),
         (side.failed.len(), side.failed_index.len(), side.failed_signatures.len()),
     )
 }
@@ -298,8 +305,9 @@ fn a_run_on_a_state_that_is_not_the_parents_is_no_verdict_whatever_the_refusal_i
 }
 
 /// A block whose run was no verdict leaves the store and is remembered
-/// nowhere, whoever ran it: neither memory of refused envelopes and no part
-/// of the memory of failed side blocks is written. Offered afterwards, the
+/// nowhere, whoever ran it: neither memory of refused envelopes, not the
+/// memory by block id, and no part of the memory of failed side blocks is
+/// written. Offered afterwards, the
 /// block is judged like one this node has not seen.
 #[test]
 fn a_run_that_is_no_verdict_removes_the_block_and_writes_no_memory() {
@@ -413,6 +421,7 @@ fn a_run_above_the_count_on_a_state_that_is_not_the_parents_is_remembered_nowher
     assert_eq!(gossip(&mut engine, above.clone(), 0xC3), Verdict::Ignore);
     assert_eq!(judgements_above_the_duty_count() - runs_before, runs + 1, "run on its parent's own post-state");
     assert!(engine.refused_envelopes.contains(&above_id, &above.proposer_sig), "refused for what it is: remembered");
+    assert!(engine.refused_blocks.contains(&above_id), "as that envelope and as that block id");
     assert_eq!(gossip(&mut engine, above.clone(), 0xC4), Verdict::Ignore);
     assert_eq!(judgements_above_the_duty_count() - runs_before, runs + 1, "and not run again");
     assert_eq!(*engine.head_id().as_bytes(), tip);

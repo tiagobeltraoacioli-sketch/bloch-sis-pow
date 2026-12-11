@@ -22,6 +22,9 @@
 //! - an envelope above the count that the transition refused at the door is
 //!   remembered, exactly, and not run again; the memory is bounded, and it
 //!   cannot keep out anything that would otherwise be stored;
+//! - a block refused for something every envelope with its id is refused
+//!   for is remembered by that id as well (the child module
+//!   `refused_blocks`);
 //! - the place of a configured peer belongs to a peer the operator
 //!   configured: an answer to this node's own sync request from any other
 //!   peer has none.
@@ -839,7 +842,9 @@ fn the_memory_of_refused_envelopes_is_bounded_and_the_oldest_leaves_first() {
 
 /// An envelope that was pushed out of the memory is run once more when it
 /// is next offered, and remembered again: forgetting costs one run and
-/// never an outcome.
+/// never an outcome. While its block id is still remembered
+/// (`RefusedBlocks`, a larger memory) it costs no run at all; the run is
+/// made once that one has forgotten it too.
 #[test]
 fn an_envelope_pushed_out_of_the_memory_is_run_once_more_and_remembered_again() {
     let _clock = validator_lifecycle::clock_at(8);
@@ -864,10 +869,25 @@ fn an_envelope_pushed_out_of_the_memory_is_run_once_more_and_remembered_again() 
     assert_eq!(t.engine.refused_envelopes.len(), REFUSED_ENVELOPES_REMEMBERED);
     assert!(!t.engine.refused_envelopes.contains(&junk_id, &junk.proposer_sig), "fixture: the envelope was pushed out");
 
+    // Its block id is still remembered: no run.
+    assert!(t.engine.refused_blocks.contains(&junk_id));
+    assert_eq!(gossip(&mut t.engine, junk.clone(), 0xC3), Verdict::Ignore);
+    assert_eq!(judgements_above_the_duty_count() - runs_before, 1, "answered from the block id");
+    // As many other refused blocks as that memory holds.
+    for n in 0..REFUSED_BLOCKS_REMEMBERED as u64 {
+        let mut other = [0x7Eu8; 32];
+        other[..8].copy_from_slice(&n.to_le_bytes());
+        t.engine.refused_blocks.remember(other, junk.header.slot);
+    }
+    assert_eq!(t.engine.refused_blocks.len(), REFUSED_BLOCKS_REMEMBERED);
+    assert!(!t.engine.refused_blocks.contains(&junk_id), "fixture: the block id was pushed out as well");
+
     assert_eq!(gossip(&mut t.engine, junk.clone(), 0xC3), Verdict::Ignore, "refused again");
     assert_eq!(judgements_above_the_duty_count() - runs_before, 2, "one run more");
     assert!(t.engine.refused_envelopes.contains(&junk_id, &junk.proposer_sig), "and it is remembered again");
+    assert!(t.engine.refused_blocks.contains(&junk_id), "in both memories");
     assert_eq!(t.engine.refused_envelopes.len(), REFUSED_ENVELOPES_REMEMBERED);
+    assert_eq!(t.engine.refused_blocks.len(), REFUSED_BLOCKS_REMEMBERED);
     assert_eq!(gossip(&mut t.engine, junk.clone(), 0xC4), Verdict::Ignore);
     assert_eq!(judgements_above_the_duty_count() - runs_before, 2);
     assert!(!t.engine.blocks.contains_key(&junk_id));
@@ -1256,3 +1276,6 @@ mod bounds_review;
 
 #[path = "refused_on_adoption_tests.rs"]
 mod refused_on_adoption;
+
+#[path = "refused_blocks_tests.rs"]
+mod refused_blocks;

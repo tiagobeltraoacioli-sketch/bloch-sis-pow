@@ -1442,6 +1442,10 @@ fn a_static_twin_of_a_bind_crossing_block_cannot_cost_it_its_place() {
         matches!(verdict, DoorKes::Judge { .. } | DoorKes::JudgeWantingParentState { .. }),
         "a block on B is judged, not dropped for its parent's id"
     );
+    // The twin was refused for its proposer signature: the memory by block
+    // id was not written, for B's id or for any other.
+    assert!(!engine.refused_blocks.contains(&b));
+    assert_eq!(engine.refused_blocks.len(), 0);
 }
 
 /// The fixture of the RC2-03 and RC3-01 end-to-end tests: on a registered
