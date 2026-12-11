@@ -1974,9 +1974,10 @@ struct DutyProposals {
     /// Blocks stored above that count after passing the transition, on no
     /// other ground. At most [`MAX_JUDGED_PROPOSALS_PER_GENESIS_DUTY`].
     judged: usize,
-    /// The configured peers (`Source::Directed`, by transport identity)
-    /// whose one block above that count was stored on their own place:
-    /// at most one entry per configured peer.
+    /// The configured peers (`Source::Directed`, by transport identity:
+    /// a network address on the devnet mesh, a peer id on libp2p) whose
+    /// one block above that count was stored on their own place: at most
+    /// one entry per identity.
     directed: Vec<Option<[u8; 32]>>,
 }
 
@@ -6506,11 +6507,15 @@ impl Engine {
         // The signature proves the key equivocated, not that the relay is
         // malicious. Two variants retain the complete evidence pair. A
         // third is not admitted on this door's word: it is held nowhere,
-        // and stored only if it passes the stronger test below
-        // (`admit_above_the_duty_count`), because it may be the one block
-        // the consensus rules accept for the duty. Whatever becomes of it,
-        // its relay is never charged: every refusal from here on is
-        // `Ignore` for such a block.
+        // and stored only on one of the grounds of
+        // `admit_above_the_duty_count` below, because it may be the one
+        // block the consensus rules accept for the duty. Where its parent's
+        // own post-state is at hand, that means it passed the transition
+        // first. Where it is not, a block that a parked block builds on,
+        // and a configured peer's one block for the duty, are stored
+        // without having been run, and judged later like any stored block.
+        // Whatever becomes of it, its relay is never charged: every refusal
+        // from here on is `Ignore` for such a block.
         let above_count = self.admit_proposal_variant(
             id,
             env.header.proposer_index,
@@ -7166,12 +7171,18 @@ impl Engine {
     ///    within the count of its own duty, and a wanted block, being
     ///    stored, cannot make its own parent wanted in turn.
     /// 2. **A configured peer's own place** ([`Self::take_directed_place`]):
-    ///    `Source::Directed` is a block read from a connection this node
-    ///    dialled to an address its operator configured, the connections
-    ///    sync is asked on. Each such peer has ONE place per duty and
-    ///    authority, which no other source can take. So what a node is
-    ///    given by the peers it syncs from does not depend on what anyone
-    ///    else sent it for the duty before.
+    ///    `Source::Directed` is a block from a peer the operator
+    ///    configured, as the transport states it. On the devnet mesh: read
+    ///    from a connection this node dialled to a configured address. On
+    ///    libp2p: gossiped or sent in answer to a sync request by a peer
+    ///    this node dialled. A place belongs to a transport identity, which
+    ///    is the peer's network address on the mesh (peers behind one
+    ///    address share one place) and its peer id on libp2p. Each identity
+    ///    has ONE place per duty and authority, which no other source can
+    ///    take. An answer to a sync request from any other peer
+    ///    ([`Source::Requested`]) has none. So what a node is given by its
+    ///    configured peers does not depend on what anyone else sent it for
+    ///    the duty before.
     /// 3. **Judged** ([`Self::take_judged_place`]): it passed the
     ///    transition just now, so it is a block the consensus rules accept,
     ///    and one of [`MAX_JUDGED_PROPOSALS_PER_GENESIS_DUTY`] places for
@@ -7198,8 +7209,11 @@ impl Engine {
     ///
     /// Each run follows a signature verification its source paid for from
     /// its lane, so there are no more runs per source and wall slot than
-    /// the lane verifies. A run that refuses takes neither the side-branch
-    /// fold's allowance nor the door's own for a long roll.
+    /// the lane verifies. That, and the two rules above, are the whole
+    /// bound: a run here takes neither the side-branch fold's allowance
+    /// nor the door's own for a long roll, so on a parent that is not the
+    /// head the lanes admit more runs in a wall slot than the fold makes
+    /// for blocks stored within the count.
     ///
     /// Nothing here is a verdict on the sender: the caller answers `Ignore`
     /// for whatever is not stored.
