@@ -1253,3 +1253,6 @@ fn measure_one_judgement_at_the_door_of_a_block_full_of_votes() {
 
 #[path = "duty_count_review_tests.rs"]
 mod bounds_review;
+
+#[path = "refused_on_adoption_tests.rs"]
+mod refused_on_adoption;

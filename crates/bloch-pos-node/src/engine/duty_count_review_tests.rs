@@ -11,7 +11,8 @@
 //!
 //! - the transition runs the door makes for ONE block above the count that
 //!   is offered again: per wall slot, per source, and on which parents;
-//! - what the same costs for a header within the count (the comparison);
+//! - what the same costs for a header within the count (the comparison),
+//!   which is now one run as well;
 //! - how many blocks that cannot be judged one duty can have stored through
 //!   `Source::Directed`, and that a sync answer from a peer the operator did
 //!   not configure is not such a source;
@@ -119,13 +120,17 @@ fn fixed_a_block_with_no_place_left_is_not_run_at_the_door_however_often_it_is_o
 }
 
 /// What the runs above are compared with. A header WITHIN the count that
-/// the transition refuses on the head is stored, run, refused and removed,
-/// and leaves no memory: offered again it is verified, stored and run
-/// again, as often as its source's share of the allowance verifies it, and
-/// the door answers `Accept` each time. This is the door as it was before
-/// the count was kept per authority; nothing here is above the count.
+/// the transition refuses on the head is stored, run, refused and removed
+/// on its first offer, and the door answers `Accept`, as before. The
+/// envelope is then remembered: offered again it is verified, as often as
+/// its source's share of the allowance verifies it, and answered `Ignore`
+/// each time, not stored and not run. Nothing here is above the count.
+///
+/// Was `a_refused_header_within_the_count_is_run_on_the_head_again_on_every_offer`:
+/// stored, run to the state root and removed on every offer, `Accept` each
+/// time.
 #[test]
-fn a_refused_header_within_the_count_is_run_on_the_head_again_on_every_offer() {
+fn fixed_a_refused_header_within_the_count_is_run_on_the_head_once_however_often_it_is_offered() {
     let _clock = validator_lifecycle::clock_at(8);
     let mut t = on_head();
     let header = refused(&t.engine, &t.next, 0x10);
@@ -133,17 +138,26 @@ fn a_refused_header_within_the_count_is_run_on_the_head_again_on_every_offer() {
     let stored = t.engine.blocks.len();
     let runs_before = judgements_above_the_duty_count();
     let roots_before = root_computations();
+    let runs_when_every_offer_was_run = BLOCK_VERIFICATIONS_PER_SOURCE_PER_SLOT;
 
-    for offer in 0..BLOCK_VERIFICATIONS_PER_SOURCE_PER_SLOT {
-        assert_eq!(gossip(&mut t.engine, header.clone(), 0xC1), Verdict::Accept, "offer {offer}");
-        assert!(!t.engine.blocks.contains_key(&header_id), "offer {offer}: refused on the head and removed");
+    assert_eq!(gossip(&mut t.engine, header.clone(), 0xC1), Verdict::Accept, "offer 0: as before");
+    assert!(!t.engine.blocks.contains_key(&header_id), "offer 0: refused on the head and removed");
+    let roots_of_one_run = root_computations() - roots_before;
+    assert!(roots_of_one_run >= 1, "one run to the state root");
+    for offer in 1..BLOCK_VERIFICATIONS_PER_SOURCE_PER_SLOT {
+        assert_eq!(
+            gossip(&mut t.engine, header.clone(), 0xC1),
+            Verdict::Ignore,
+            "FIXED: offer {offer} is not stored again (was `Accept`)"
+        );
+        assert!(!t.engine.blocks.contains_key(&header_id), "offer {offer}");
         assert_eq!(t.engine.blocks.len(), stored);
         assert_eq!(*t.engine.head_id().as_bytes(), t.parent);
     }
-    assert!(
-        root_computations() - roots_before >= BLOCK_VERIFICATIONS_PER_SOURCE_PER_SLOT as u64,
-        "one run to the state root for every offer: {} roots",
-        root_computations() - roots_before
+    assert_eq!(
+        root_computations() - roots_before,
+        roots_of_one_run,
+        "FIXED: one run for the {runs_when_every_offer_was_run} offers (was one run to the state root for every offer)"
     );
     assert_eq!(judgements_above_the_duty_count(), runs_before, "none of them a judgement above the count");
     assert_eq!(

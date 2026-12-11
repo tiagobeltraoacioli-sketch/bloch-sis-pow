@@ -3509,6 +3509,17 @@ struct Engine {
     /// Envelopes above the duty count that the transition refused at the
     /// door, so that a repeat is not run again ([`RefusedEnvelopes`]).
     refused_envelopes: RefusedEnvelopes,
+    /// Envelopes that were stored, run through the transition on their
+    /// parent's own post-state when the head tried to adopt them
+    /// ([`Self::advance`], [`Self::do_reorg`]), refused for something
+    /// their block id fixes, and removed ([`Self::side_block_failed`]).
+    /// The block door does not store such an envelope a second time: the
+    /// same bytes on the same state are refused again. Exact, bounded and
+    /// trimmed as [`RefusedEnvelopes`] says, and a memory of its own:
+    /// neither this one nor [`Self::refused_envelopes`] can push out an
+    /// entry of the other, and neither writes to the memory of failed
+    /// side blocks.
+    refused_on_adoption: RefusedEnvelopes,
     /// Envelopes turned away at the door, by reason.
     rejected_unsigned: u64,
     rejected_future: u64,
@@ -6670,13 +6681,22 @@ impl Engine {
         // catch, symmetric with the attestation hook in `apply_decision`.
         let proposer_index = env.header.proposer_index;
         let proposer_slot = env.header.slot;
+        // This very envelope (the body was checked against the header
+        // above, so the id and the proposer signature name all of it) was
+        // stored before, run on its parent's own post-state when the head
+        // tried to adopt it, refused for something its block id fixes, and
+        // removed. Stored again it would be run, refused and removed again.
+        let refused_on_adoption =
+            src.bounded_by_wall_clock() && self.refused_on_adoption.contains(&id, &env.proposer_sig);
         if above_count
-            && (self.blocks.contains_key(&id)
+            && (refused_on_adoption
+                || self.blocks.contains_key(&id)
                 || !self.admit_above_the_duty_count(id, &env, src, &authenticated_authority))
         {
             // Above the duty count and not stored on the stronger standard
             // (or another envelope with its id is stored: nothing above the
-            // count waits in the orphan pool for that one's verdict).
+            // count waits in the orphan pool for that one's verdict; or it
+            // is known to be refused, and takes no place).
             return (Verdict::Ignore, None);
         }
         if let Some(held) = self.blocks.get(&id) {
@@ -6706,6 +6726,12 @@ impl Engine {
                 // (`side_block_failed`). It asks for no gap: there is none.
                 self.park_envelope(id, env, src, Some(authenticated), false);
             }
+            return (Verdict::Ignore, None);
+        }
+        if refused_on_adoption {
+            // Not stored a second time. The equivocation watch is shown
+            // the header as it was each time the envelope was stored.
+            self.observe_proposer_equivocation(&env);
             return (Verdict::Ignore, None);
         }
         self.observe_proposer_equivocation(&env);
@@ -7001,9 +7027,11 @@ impl Engine {
     /// are offered to the door again.
     ///
     /// `remember_block`: whether a refusal the block id fixes is remembered
-    /// (the side-branch fold and the block door do; `advance` and
-    /// `do_reorg` never did, and still do not). A refused proposer
-    /// signature is always remembered, as that envelope and not as the id.
+    /// by id (the side-branch fold and the block door do; `advance` and
+    /// `do_reorg` never did, and still do not: what they refuse is
+    /// remembered as that envelope only, in
+    /// [`Self::refused_on_adoption`]). A refused proposer signature is
+    /// always remembered, as that envelope and not as the id.
     fn side_block_failed(&mut self, id: [u8; 32], failure: BlockFailure, remember_block: bool) {
         if self.canonical.contains(&id) {
             // Never reached: every caller names a block beside the chain.
@@ -7023,7 +7051,13 @@ impl Engine {
             // Not stored (any more): there is no envelope to name.
             (BlockFailure::ProposerSignature, None) => {}
             (BlockFailure::Block, _) if remember_block => self.reorg_anchors.side.remember_failed(id),
-            (BlockFailure::Block, _) => {}
+            // `advance` and `do_reorg`: not remembered by id, as before.
+            // The envelope that was run is remembered as itself, so that
+            // the door does not store, run and remove the same bytes again.
+            (BlockFailure::Block, Some(env)) => {
+                self.refused_on_adoption.remember(id, &env.proposer_sig, env.header.slot);
+            }
+            (BlockFailure::Block, None) => {}
         }
         self.release_parked_envelopes_of(&id);
     }
@@ -7311,6 +7345,7 @@ impl Engine {
         self.proposal_admission_seen.retain(|_, (_, slot)| *slot >= floor);
         self.proposal_admission_counts.retain(|(_, slot, _), _| *slot >= floor);
         self.refused_envelopes.trim_below(floor);
+        self.refused_on_adoption.trim_below(floor);
     }
 
     /// Drop non-canonical blocks — stored and parked — that sit below the
@@ -7336,6 +7371,7 @@ impl Engine {
         self.proposal_admission_seen.retain(|_, (_, slot)| *slot >= floor);
         self.proposal_admission_counts.retain(|(_, slot, _), _| *slot >= floor);
         self.refused_envelopes.trim_below(floor);
+        self.refused_on_adoption.trim_below(floor);
         let mut pending: VecDeque<[u8; 32]> = self.blocks.iter()
             .filter(|(id, env)| env.header.slot < floor && !self.canonical.contains(*id))
             .map(|(id, _)| *id).collect();
@@ -12006,6 +12042,7 @@ pub fn run(cfg: Config) -> io::Result<()> {
         proposal_admission_seen: BTreeMap::new(),
         proposal_admission_counts: BTreeMap::new(),
         refused_envelopes: RefusedEnvelopes::default(),
+        refused_on_adoption: RefusedEnvelopes::default(),
         rejected_unsigned: 0,
         rejected_future: 0,
         last_applied_ms: now_ms(),
@@ -16002,6 +16039,7 @@ mod transfer_v2_end_to_end {
             proposal_admission_seen: BTreeMap::new(),
             proposal_admission_counts: BTreeMap::new(),
             refused_envelopes: RefusedEnvelopes::default(),
+            refused_on_adoption: RefusedEnvelopes::default(),
             rejected_unsigned: 0,
             rejected_future: 0,
             last_applied_ms: now_ms(),
@@ -17394,6 +17432,7 @@ mod perf_support {
             proposal_admission_seen: BTreeMap::new(),
             proposal_admission_counts: BTreeMap::new(),
             refused_envelopes: RefusedEnvelopes::default(),
+            refused_on_adoption: RefusedEnvelopes::default(),
             rejected_unsigned: 0,
             rejected_future: 0,
             last_applied_ms: now_ms(),
@@ -19903,6 +19942,7 @@ mod duty_view_anchor {
             proposal_admission_seen: BTreeMap::new(),
             proposal_admission_counts: BTreeMap::new(),
             refused_envelopes: RefusedEnvelopes::default(),
+            refused_on_adoption: RefusedEnvelopes::default(),
             rejected_unsigned: 0,
             rejected_future: 0,
             last_applied_ms: now_ms(),
@@ -20257,6 +20297,7 @@ mod slot_horizon {
             proposal_admission_seen: BTreeMap::new(),
             proposal_admission_counts: BTreeMap::new(),
             refused_envelopes: RefusedEnvelopes::default(),
+            refused_on_adoption: RefusedEnvelopes::default(),
             rejected_unsigned: 0,
             rejected_future: 0,
             slashprot: SlashingProtection::open(&dir).expect("open slashing protection"),

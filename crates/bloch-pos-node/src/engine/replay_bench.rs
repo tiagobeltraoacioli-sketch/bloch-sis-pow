@@ -708,6 +708,7 @@ pub(super) fn boot_engine(manifest: Manifest, dir: &Path) -> Engine {
         proposal_admission_seen: BTreeMap::new(),
         proposal_admission_counts: BTreeMap::new(),
         refused_envelopes: Default::default(),
+        refused_on_adoption: Default::default(),
         rejected_unsigned: 0,
         rejected_future: 0,
         last_applied_ms: now_ms(),
