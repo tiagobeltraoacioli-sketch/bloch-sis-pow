@@ -295,8 +295,8 @@ pub struct NodeMetrics {
     /// Stored blocks removed together with an ancestor the transition
     /// refused for something its block id fixes.
     pub side_blocks_removed_with_refused_ancestor_total: AtomicU64,
-    /// Blocks the door did not read on because a body vote's signature
-    /// field is longer than any signing mode produces.
+    /// Authenticated blocks the door did not store because a body vote's
+    /// signature field is longer than any signing mode produces.
     pub blocks_refused_for_vote_signature_length_total: AtomicU64,
     /// Network events reserved in the engine queue budget and not yet handled
     /// (`net::QueueBudget`, external audit 2026-09-07 O06). Bounded by
@@ -686,7 +686,7 @@ impl NodeMetrics {
         series(
             "bloch_pos_blocks_refused_for_vote_signature_length_total",
             "counter",
-            "Blocks not read on: a body vote signature field longer than any signing mode produces",
+            "Authenticated blocks not stored: a body vote signature field longer than any signing mode produces",
             self.get(&self.blocks_refused_for_vote_signature_length_total),
         );
         series(

@@ -49,7 +49,10 @@
 //! **What is not stored at all.** A block whose parent is canonical below
 //! the finality latch: adopting it would cut the chain below this node's
 //! finalized checkpoint, which the head refuses
-//! ([`Engine::cut_below_finalized_latch`]).
+//! ([`Engine::cut_below_finalized_latch`]). And a block with a body vote
+//! whose signature field is longer than [`MAX_BODY_VOTE_SIGNATURE_BYTES`]:
+//! no signing mode produces one, so the transition refuses the body on
+//! every branch.
 //!
 //! **What leaves with a refused block.** When the transition refuses a
 //! stored block for something its block id fixes, the blocks stored above
@@ -66,12 +69,15 @@
 //!
 //! **The sizes.** A slot is 30 seconds, so 512 blocks are more than four
 //! hours of one block per slot, and 128 blocks more than one hour. One
-//! proposer key holds 16 blocks: an honest key proposes once in the slots
-//! it is drawn for. A proposer's byte share holds one block as large as a
-//! producer builds (`p2p::MAX_PROPOSAL_ENVELOPE_BYTES`) and a configured
-//! peer's share holds one envelope as long as a frame may be
-//! (`codec::MAX_FIELD_LEN`), each with its bookkeeping; both are asserted
-//! below.
+//! proposer key holds 64 blocks: one for every slot of two epochs, which
+//! is as many as a key signs in two epochs without signing twice for a
+//! slot, however few validators there are (asserted below). A block that
+//! is judged frees its place, and the side-branch validation judges
+//! several blocks in every wall slot. A proposer's byte share holds one
+//! block as large as a producer builds (`p2p::MAX_PROPOSAL_ENVELOPE_BYTES`)
+//! and a configured peer's share holds one envelope as long as a frame may
+//! be (`codec::MAX_FIELD_LEN`), each with its bookkeeping; both are
+//! asserted below.
 
 use super::{derive, BlockEnvelope, BlockFailure, CommittedState, Engine, KeyLookup, Source};
 use sha3::{Digest, Sha3_256};
@@ -83,8 +89,9 @@ type Root = [u8; 32];
 pub(super) const UNJUDGED_BLOCKS_MAX: usize = 512;
 /// Bytes ([`retained_bytes`]) of unjudged blocks in the shared room.
 pub(super) const UNJUDGED_BYTES_MAX: usize = 32 * 1024 * 1024;
-/// Unjudged blocks of one proposer key in the shared room.
-pub(super) const UNJUDGED_BLOCKS_PER_PROPOSER: usize = 16;
+/// Unjudged blocks of one proposer key in the shared room: a block for
+/// every slot of two epochs.
+pub(super) const UNJUDGED_BLOCKS_PER_PROPOSER: usize = 64;
 /// Bytes of unjudged blocks of one proposer key in the shared room.
 pub(super) const UNJUDGED_BYTES_PER_PROPOSER: usize = 6 * 1024 * 1024;
 /// Unjudged blocks in the room of configured peers.
@@ -111,7 +118,7 @@ pub(super) const STORED_BLOCK_OVERHEAD_BYTES: usize = 1024;
 /// memory and not on the wire. An estimate, not a measurement.
 pub(super) const STORED_ITEM_OVERHEAD_BYTES: usize = 64;
 
-/// The longest signature field of a body vote the block door reads on.
+/// The longest signature field of a body vote in a block the door stores.
 ///
 /// No signing mode produces, and no verification accepts, a validator
 /// signature this long:
@@ -149,6 +156,7 @@ const _: () = assert!(
             + STORED_BLOCK_OVERHEAD_BYTES
             + STORED_ITEM_OVERHEAD_BYTES * (4_096 + 65_536)
 );
+const _: () = assert!(UNJUDGED_BLOCKS_PER_PROPOSER >= 2 * super::SLOTS_PER_EPOCH as usize);
 const _: () = assert!(UNJUDGED_BYTES_PER_PROPOSER <= UNJUDGED_BYTES_MAX);
 const _: () = assert!(UNJUDGED_BLOCKS_PER_PROPOSER <= UNJUDGED_BLOCKS_MAX);
 const _: () = assert!(UNJUDGED_BYTES_PER_CONFIGURED_PEER <= UNJUDGED_BYTES_FROM_CONFIGURED_PEERS_MAX);
@@ -233,7 +241,7 @@ pub(super) struct Unjudged {
     /// Stored blocks removed with an ancestor the transition refused for
     /// something its id fixes.
     pub(super) removed_with_refused_ancestor: u64,
-    /// Blocks the door did not read on because a body vote's signature
+    /// Authenticated blocks not stored because a body vote's signature
     /// field is longer than [`MAX_BODY_VOTE_SIGNATURE_BYTES`].
     pub(super) refused_for_vote_signature_length: u64,
 }
@@ -398,6 +406,9 @@ impl Engine {
     ) -> Option<Room> {
         let id = *env.block_id().as_bytes();
         let parent = env.header.parent;
+        if self.refuses_body_vote_length(&id, env) {
+            return None;
+        }
         let bytes = retained_bytes(env);
         let proposer = Self::unjudged_share_key(judged, env.header.proposer_index, authority);
         if parent == *self.head_id().as_bytes() {
@@ -481,10 +492,10 @@ impl Engine {
         }
     }
 
-    /// Count and log a block the door does not read on because a body vote
-    /// has a signature field longer than [`MAX_BODY_VOTE_SIGNATURE_BYTES`].
+    /// Count and log a block that is not stored because a body vote has a
+    /// signature field longer than [`MAX_BODY_VOTE_SIGNATURE_BYTES`].
     /// Returns whether `env` is such a block.
-    pub(super) fn refuses_body_vote_length(&mut self, id: &[u8; 32], env: &BlockEnvelope) -> bool {
+    fn refuses_body_vote_length(&mut self, id: &[u8; 32], env: &BlockEnvelope) -> bool {
         if body_vote_signatures_fit(env) {
             return false;
         }

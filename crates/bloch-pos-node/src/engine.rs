@@ -6593,14 +6593,6 @@ impl Engine {
             ));
             return (Verdict::Ignore, None);
         }
-        // A body vote whose signature field is longer than any signing mode
-        // produces and any verification accepts
-        // (`side_store_budget::MAX_BODY_VOTE_SIGNATURE_BYTES`): a body the
-        // transition refuses on every branch. Not stored and not parked.
-        // `Ignore`, as for the vote slots above.
-        if self.refuses_body_vote_length(&id, &env) {
-            return (Verdict::Ignore, None);
-        }
         // A block carrying transactions used to be rejected here, because the
         // node had no tx codec and failing closed was the honest response. The
         // codec exists now (`PosTransaction::from_canonical_bytes`), so bytes
@@ -6746,9 +6738,10 @@ impl Engine {
         }
         // The transition has not judged this block. It is stored if there is
         // room for one more such block (`side_store_budget`), or if its
-        // parent is the head, which judges it in this call. Otherwise it is
-        // not stored: the equivocation watch and the watches of this node's
-        // own key are shown it all the same, and the answer is `Ignore`.
+        // parent is the head, which judges it in this call. Otherwise, or if
+        // it is one of the two kinds that module does not store, it is not
+        // stored: the equivocation watch and the watches of this node's own
+        // key are shown it all the same, and the answer is `Ignore`.
         let Some(room) = self.room_for_unjudged(&env, src, &judged_state, &authenticated_authority) else {
             self.observe_proposer_equivocation(&env);
             self.note_own_signature(

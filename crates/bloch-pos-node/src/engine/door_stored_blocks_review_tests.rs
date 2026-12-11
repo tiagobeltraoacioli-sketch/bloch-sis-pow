@@ -390,7 +390,7 @@ fn a_header_for_a_slot_of_another_proposer_is_stored_and_refused_only_when_judge
 /// With as many proposers on each, the side-branch validation takes the
 /// longer stored branch first: a branch of one block is validated after
 /// every stored branch of two. Of 40 branches of two by one key the store
-/// holds the eight the key has room for. When the first block of a branch
+/// holds the 32 the key has room for. When the first block of a branch
 /// is refused it is removed, and the block above it leaves with it.
 #[test]
 fn a_branch_of_one_block_is_validated_after_every_longer_one_and_the_block_above_a_refused_one_leaves_with_it() {
