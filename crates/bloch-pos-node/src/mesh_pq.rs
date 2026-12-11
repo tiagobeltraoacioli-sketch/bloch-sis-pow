@@ -895,10 +895,10 @@ const MLKEM_SEED_LEN: usize = 32;
 /// accept. The key is public: the function is not constant time and does
 /// not need to be.
 fn mlkem_encapsulation_key_is_canonical(ek: &[u8]) -> bool {
-    if ek.len() < MLKEM_SEED_LEN || (ek.len() - MLKEM_SEED_LEN) % 3 != 0 {
+    let Some(encoded_len) = ek.len().checked_sub(MLKEM_SEED_LEN).filter(|encoded| encoded % 3 == 0) else {
         return false;
-    }
-    ek[..ek.len() - MLKEM_SEED_LEN].chunks_exact(3).all(|c| {
+    };
+    ek[..encoded_len].chunks_exact(3).all(|c| {
         // ByteDecode12: two coefficients in three bytes, little-endian bits.
         let first = u16::from(c[0]) | (u16::from(c[1] & 0x0f) << 8);
         let second = u16::from(c[1] >> 4) | (u16::from(c[2]) << 4);
