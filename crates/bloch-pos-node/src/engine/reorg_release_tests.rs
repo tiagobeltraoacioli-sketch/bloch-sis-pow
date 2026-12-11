@@ -459,3 +459,6 @@ fn the_slot_loop_releases_bodies_when_a_rewrite_is_published() {
         "a published rewrite must release the finalized bodies that waited for it"
     );
 }
+
+/// Further cases of the same rule, from an independent review.
+mod review;
