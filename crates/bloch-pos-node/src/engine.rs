@@ -1987,8 +1987,8 @@ const REFUSED_ENVELOPES_REMEMBERED: usize = 1_024;
 /// Envelopes the block door ran through the transition on their parent's
 /// own post-state, ABOVE the count of their duty
 /// ([`Engine::admit_above_the_duty_count`]), and that the transition
-/// refused. Such an envelope is stored nowhere, so nothing else knows it:
-/// offered again, it would be run again, by whoever sends it.
+/// refused. Such an envelope is stored nowhere; this memory is what knows
+/// it, and a repeat of it is answered from here without a run.
 ///
 /// **What an entry is.** One envelope exactly: the block id and the SHA3-256
 /// of its proposer signature. A block id is the hash of the header alone and
@@ -3513,9 +3513,10 @@ struct Engine {
     /// parent's own post-state when the head tried to adopt them
     /// ([`Self::advance`], [`Self::do_reorg`]), refused for something
     /// their block id fixes, and removed ([`Self::side_block_failed`]).
-    /// The block door does not store such an envelope a second time: the
-    /// same bytes on the same state are refused again. Exact, bounded and
-    /// trimmed as [`RefusedEnvelopes`] says, and a memory of its own:
+    /// The block door answers such an envelope without storing it: the
+    /// verdict on the same bytes and the same state is known. Exact,
+    /// bounded and trimmed as [`RefusedEnvelopes`] says, and a memory of
+    /// its own:
     /// neither this one nor [`Self::refused_envelopes`] can push out an
     /// entry of the other, and neither writes to the memory of failed
     /// side blocks.
@@ -6681,11 +6682,11 @@ impl Engine {
         // catch, symmetric with the attestation hook in `apply_decision`.
         let proposer_index = env.header.proposer_index;
         let proposer_slot = env.header.slot;
-        // This very envelope (the body was checked against the header
-        // above, so the id and the proposer signature name all of it) was
-        // stored before, run on its parent's own post-state when the head
-        // tried to adopt it, refused for something its block id fixes, and
-        // removed. Stored again it would be run, refused and removed again.
+        // Whether this very envelope (the body was checked against the
+        // header above, so the id and the proposer signature name all of
+        // it) is one the head ran on its parent's own post-state and
+        // refused for something its block id fixes. The verdict is known:
+        // such an envelope is answered below and not stored.
         let refused_on_adoption =
             src.bounded_by_wall_clock() && self.refused_on_adoption.contains(&id, &env.proposer_sig);
         if above_count
@@ -6729,8 +6730,8 @@ impl Engine {
             return (Verdict::Ignore, None);
         }
         if refused_on_adoption {
-            // Not stored a second time. The equivocation watch is shown
-            // the header as it was each time the envelope was stored.
+            // Not stored. The equivocation watch is shown the header, as
+            // it is for every block that reaches this point.
             self.observe_proposer_equivocation(&env);
             return (Verdict::Ignore, None);
         }
@@ -7028,10 +7029,9 @@ impl Engine {
     ///
     /// `remember_block`: whether a refusal the block id fixes is remembered
     /// by id (the side-branch fold and the block door do; `advance` and
-    /// `do_reorg` never did, and still do not: what they refuse is
-    /// remembered as that envelope only, in
-    /// [`Self::refused_on_adoption`]). A refused proposer signature is
-    /// always remembered, as that envelope and not as the id.
+    /// `do_reorg` do not: what they refuse is remembered as that envelope
+    /// only, in [`Self::refused_on_adoption`]). A refused proposer
+    /// signature is always remembered, as that envelope and not as the id.
     fn side_block_failed(&mut self, id: [u8; 32], failure: BlockFailure, remember_block: bool) {
         if self.canonical.contains(&id) {
             // Never reached: every caller names a block beside the chain.
@@ -7051,9 +7051,9 @@ impl Engine {
             // Not stored (any more): there is no envelope to name.
             (BlockFailure::ProposerSignature, None) => {}
             (BlockFailure::Block, _) if remember_block => self.reorg_anchors.side.remember_failed(id),
-            // `advance` and `do_reorg`: not remembered by id, as before.
-            // The envelope that was run is remembered as itself, so that
-            // the door does not store, run and remove the same bytes again.
+            // `advance` and `do_reorg`: not remembered by id. The envelope
+            // that was run is remembered as itself, and the door answers a
+            // repeat of it from that memory.
             (BlockFailure::Block, Some(env)) => {
                 self.refused_on_adoption.remember(id, &env.proposer_sig, env.header.slot);
             }
@@ -7179,12 +7179,10 @@ impl Engine {
     /// this node holds, is stored all the same.
     ///
     /// The count bounds what is admitted on the door's word alone: blocks
-    /// that may be anything, kept and run through the transition later. It
-    /// used to refuse everything above it, from gossip and from sync alike,
-    /// and what took the two places needed only a signature this door
-    /// accepts. So the record of a duty could keep out the one block the
-    /// consensus rules accept for it, for as long as the record lasted. A
-    /// block above the count is still not admitted on the door's word.
+    /// that may be anything, kept and run through the transition later. A
+    /// block above the count is not admitted on the door's word. It may be
+    /// the one block the consensus rules accept for the duty, so it is
+    /// stored on the stronger grounds below and otherwise ignored.
     ///
     /// **Judged first.** When the parent's own post-state is at hand (the
     /// head, the reorg ring, a state of the side-branch fold) and at most
@@ -7224,8 +7222,8 @@ impl Engine {
     ///
     /// Bounds. Nothing is displaced and nothing is given back. A refused
     /// block is stored nowhere and writes nothing to the memory of failed
-    /// side blocks (which it could otherwise be used to flush); the
-    /// envelope is remembered in a memory of its own
+    /// side blocks, whose entries are therefore not displaced from here;
+    /// the envelope is remembered in a memory of its own
     /// ([`RefusedEnvelopes`]). Retention above the count, per duty and
     /// authority: transition-valid blocks (two, plus wanted ones, plus one
     /// per configured peer) and unjudged ones (one per authenticated parked

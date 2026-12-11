@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! The per-duty proposal count: what it still bounds, and what it no longer
-//! keeps out.
+//! The per-duty proposal count: what it bounds, and what it does not keep
+//! out.
 //!
 //! The count (`MAX_PROPOSALS_PER_GENESIS_DUTY`) is what a genesis validator
 //! duty may have admitted on the door's word alone. It is kept per
@@ -18,7 +18,7 @@
 //!   what is stated, and the block the consensus rules accept still lands;
 //! - blocks the consensus rules accept are bounded above the count too;
 //! - nothing above the count is held for later, anywhere;
-//! - the first two blocks of a duty are treated exactly as before;
+//! - the first two blocks of a duty are admitted on the door's word;
 //! - an envelope above the count that the transition refused at the door is
 //!   remembered, exactly, and not run again; the memory is bounded, and it
 //!   cannot keep out anything that would otherwise be stored;

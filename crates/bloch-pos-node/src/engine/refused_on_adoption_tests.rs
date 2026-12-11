@@ -1,16 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! An envelope the head refused to adopt is not stored a second time.
+//! The memory of envelopes the head refused to adopt.
 //!
 //! A stored block that the transition refuses when the head tries to adopt
-//! it (`advance`, `do_reorg`) is removed, and was not remembered: offered
-//! again, the same envelope was stored, run and removed again, and the door
-//! answered `Accept` each time. The envelope is now remembered, exactly
-//! (block id and proposer signature; the body is fixed by the id), in a
-//! memory of its own, and the door answers a byte-identical repeat `Ignore`
-//! without storing it.
+//! it (`advance`, `do_reorg`) is removed, and the envelope is remembered,
+//! exactly (block id and proposer signature; the body is fixed by the id),
+//! in a memory of its own. The door answers a byte-identical repeat of a
+//! remembered envelope `Ignore` and does not store it.
 //!
-//! What must stay as it was:
+//! What the memory does not touch:
 //! - the first offer of any envelope, in every respect;
 //! - every envelope that is not a byte-identical repeat of a remembered one:
 //!   another header for the duty, another signature over the same header,
@@ -22,8 +20,8 @@ use super::*;
 use bloch_pos_committee::transition::root_computations;
 
 /// A header within the count that the transition refuses on the head is
-/// stored, run, refused and removed on its first offer, as before. The
-/// same envelope offered again, by any source, by gossip or from a peer, in
+/// stored, run, refused and removed on its first offer. The same envelope
+/// offered again, by any source, by gossip or from a peer, in
 /// this wall slot or a later one, is answered `Ignore`: not stored, not
 /// run, and nothing else moves.
 #[test]
@@ -36,7 +34,7 @@ fn an_envelope_the_head_refused_is_run_once_and_not_stored_again() {
     assert_eq!(t.engine.refused_on_adoption.len(), 0, "fixture: nothing is remembered");
 
     let roots_before = root_computations();
-    assert_eq!(gossip(&mut t.engine, header.clone(), 0xC1), Verdict::Accept, "the first offer, as before");
+    assert_eq!(gossip(&mut t.engine, header.clone(), 0xC1), Verdict::Accept, "the first offer is stored");
     let roots_of_one_run = root_computations() - roots_before;
     assert!(roots_of_one_run >= 1, "fixture: the head ran it as far as the state root");
     assert!(!t.engine.blocks.contains_key(&header_id), "refused on the head and removed");
@@ -67,16 +65,16 @@ fn an_envelope_the_head_refused_is_run_once_and_not_stored_again() {
     let _late = validator_lifecycle::clock_at(4_000);
     let unseen = refused(&t.engine, &t.next, 0x12);
     let roots_before = root_computations();
-    assert_eq!(gossip(&mut t.engine, unseen.clone(), 0xC7), Verdict::Accept, "an unseen header, as before");
+    assert_eq!(gossip(&mut t.engine, unseen.clone(), 0xC7), Verdict::Accept, "an unseen header is stored");
     assert!(root_computations() > roots_before, "it was run");
     assert!(t.engine.refused_on_adoption.contains(&id_of(&unseen), &unseen.proposer_sig));
 }
 
 /// Only the byte-identical repeat is answered from the memory. A second
 /// signature over the same refused header is another envelope: it is
-/// stored, run and removed as before, and remembered as itself. Another
-/// header for the duty is treated as before. The block the consensus rules
-/// accept is stored and adopted.
+/// stored, run and removed, and remembered as itself. Another header for
+/// the duty takes the next place of the count. The block the consensus
+/// rules accept is stored and adopted.
 #[test]
 fn another_envelope_is_treated_as_before_whatever_is_remembered() {
     let _clock = validator_lifecycle::clock_at(8);
@@ -91,9 +89,9 @@ fn another_envelope_is_treated_as_before_whatever_is_remembered() {
     assert_eq!(id_of(&signed_again), header_id);
     assert_ne!(signed_again.proposer_sig, header.proposer_sig, "fixture: a second signature over the same header");
     let roots_before = root_computations();
-    assert_eq!(gossip(&mut t.engine, signed_again.clone(), 0xC2), Verdict::Accept, "stored and run, as before");
+    assert_eq!(gossip(&mut t.engine, signed_again.clone(), 0xC2), Verdict::Accept, "stored and run");
     assert!(root_computations() > roots_before, "it was run");
-    assert!(!t.engine.blocks.contains_key(&header_id), "and refused and removed, as before");
+    assert!(!t.engine.blocks.contains_key(&header_id), "and refused and removed");
     assert_eq!(t.engine.refused_on_adoption.len(), 2, "remembered as itself");
     assert_eq!(
         on_record(&t.engine, &t.next),
@@ -101,7 +99,7 @@ fn another_envelope_is_treated_as_before_whatever_is_remembered() {
         "one id, one place of the count"
     );
 
-    // Another header for the duty: the second place of the count, as before.
+    // Another header for the duty: the second place of the count.
     let other = refused(&t.engine, &t.next, 0x11);
     let roots_before = root_computations();
     assert_eq!(gossip(&mut t.engine, other.clone(), 0xC3), Verdict::Accept);
@@ -146,7 +144,7 @@ fn an_envelope_refused_in_a_reorganisation_is_not_stored_again() {
     assert!(!t.engine.blocks.contains_key(&header_id), "its block is removed");
     assert_eq!(*t.engine.head_id().as_bytes(), t.parent);
     assert!(t.engine.refused_on_adoption.contains(&header_id, &header.proposer_sig), "and remembered");
-    assert!(nothing_remembered_as_failed(&t.engine), "not by id, as before");
+    assert!(nothing_remembered_as_failed(&t.engine), "not by id");
 
     let roots_before = root_computations();
     assert_eq!(gossip(&mut t.engine, header.clone(), 0xC1), Verdict::Ignore);
@@ -176,9 +174,9 @@ fn a_remembered_envelope_above_the_count_takes_no_place() {
     assert_eq!(t.engine.blocks.len(), stored);
     assert_eq!(on_record(&t.engine, &t.block), before, "no place is taken");
     // Another signature over the same header is another envelope, and the
-    // peer's place is still its own.
+    // peer's place is its own.
     let signed_again = signed(&t.engine, known.clone());
-    assert_eq!(directed(&mut t.engine, signed_again, 0xD1), Verdict::Accept, "stored on the peer's place, as before");
+    assert_eq!(directed(&mut t.engine, signed_again, 0xD1), Verdict::Accept, "stored on the peer's place");
     assert!(t.engine.blocks.contains_key(&known_id));
     assert_eq!(on_record(&t.engine, &t.block).directed, vec![Some([0xD1; 32])]);
 }
@@ -195,7 +193,7 @@ fn the_memory_is_read_for_network_blocks_only_and_trimmed_with_the_record() {
     t.engine.refused_on_adoption.remember(header_id, &header.proposer_sig, header.header.slot);
     let roots_before = root_computations();
     t.engine.ingest_from(header.clone(), Source::Local);
-    assert!(root_computations() > roots_before, "a local block goes the whole way, as before");
+    assert!(root_computations() > roots_before, "a local block goes the whole way");
     assert!(!t.engine.blocks.contains_key(&header_id));
 
     let source = include_str!("../engine.rs");

@@ -11,11 +11,11 @@
 //!
 //! - the transition runs the door makes for ONE block above the count that
 //!   is offered again: per wall slot, per source, and on which parents;
-//! - what the same costs for a header within the count (the comparison),
-//!   which is now one run as well;
+//! - what the same costs for a header within the count (the comparison):
+//!   one run as well;
 //! - how many blocks that cannot be judged one duty can have stored through
-//!   `Source::Directed`, and that a sync answer from a peer the operator did
-//!   not configure is not such a source;
+//!   `Source::Directed` (one for each configured identity), and that a sync
+//!   answer from a peer the operator did not configure is not such a source;
 //! - what a node holds of a chain whose two consecutive duties have every
 //!   place taken, by gossip and from a directed source.
 
@@ -121,16 +121,12 @@ fn fixed_a_block_with_no_place_left_is_not_run_at_the_door_however_often_it_is_o
 
 /// What the runs above are compared with. A header WITHIN the count that
 /// the transition refuses on the head is stored, run, refused and removed
-/// on its first offer, and the door answers `Accept`, as before. The
-/// envelope is then remembered: offered again it is verified, as often as
-/// its source's share of the allowance verifies it, and answered `Ignore`
-/// each time, not stored and not run. Nothing here is above the count.
-///
-/// Was `a_refused_header_within_the_count_is_run_on_the_head_again_on_every_offer`:
-/// stored, run to the state root and removed on every offer, `Accept` each
-/// time.
+/// on its first offer, and the door answers `Accept`. The envelope is then
+/// remembered: offered again it is verified, as often as its source's
+/// share of the allowance verifies it, and answered `Ignore` each time,
+/// not stored and not run. Nothing here is above the count.
 #[test]
-fn fixed_a_refused_header_within_the_count_is_run_on_the_head_once_however_often_it_is_offered() {
+fn a_refused_header_within_the_count_is_run_on_the_head_once_however_often_it_is_offered() {
     let _clock = validator_lifecycle::clock_at(8);
     let mut t = on_head();
     let header = refused(&t.engine, &t.next, 0x10);
@@ -138,9 +134,9 @@ fn fixed_a_refused_header_within_the_count_is_run_on_the_head_once_however_often
     let stored = t.engine.blocks.len();
     let runs_before = judgements_above_the_duty_count();
     let roots_before = root_computations();
-    let runs_when_every_offer_was_run = BLOCK_VERIFICATIONS_PER_SOURCE_PER_SLOT;
+    let offers = BLOCK_VERIFICATIONS_PER_SOURCE_PER_SLOT;
 
-    assert_eq!(gossip(&mut t.engine, header.clone(), 0xC1), Verdict::Accept, "offer 0: as before");
+    assert_eq!(gossip(&mut t.engine, header.clone(), 0xC1), Verdict::Accept, "offer 0: stored on the door's word");
     assert!(!t.engine.blocks.contains_key(&header_id), "offer 0: refused on the head and removed");
     let roots_of_one_run = root_computations() - roots_before;
     assert!(roots_of_one_run >= 1, "one run to the state root");
@@ -148,7 +144,7 @@ fn fixed_a_refused_header_within_the_count_is_run_on_the_head_once_however_often
         assert_eq!(
             gossip(&mut t.engine, header.clone(), 0xC1),
             Verdict::Ignore,
-            "FIXED: offer {offer} is not stored again (was `Accept`)"
+            "offer {offer}: the envelope is remembered, and is not stored"
         );
         assert!(!t.engine.blocks.contains_key(&header_id), "offer {offer}");
         assert_eq!(t.engine.blocks.len(), stored);
@@ -157,7 +153,7 @@ fn fixed_a_refused_header_within_the_count_is_run_on_the_head_once_however_often
     assert_eq!(
         root_computations() - roots_before,
         roots_of_one_run,
-        "FIXED: one run for the {runs_when_every_offer_was_run} offers (was one run to the state root for every offer)"
+        "one run for the {offers} offers"
     );
     assert_eq!(judgements_above_the_duty_count(), runs_before, "none of them a judgement above the count");
     assert_eq!(
@@ -253,31 +249,28 @@ fn fixed_a_header_above_the_count_on_a_retained_side_state_is_run_once_whatever_
 /// identities below deliver it first in answer to this node's own sync
 /// request, as peers the operator did not configure (`Source::Requested`):
 /// nothing is stored and no place is taken, however many identities there
-/// are. Delivered as configured peers, each has its one place: the bound
-/// is the number of peers the operator configured, which the transport
-/// states and the engine does not know.
-///
-/// Was `unjudged_above_the_count_one_duty_stores_one_block_for_each_directed_identity`:
-/// every identity that answered a sync request was a `Source::Directed`
-/// identity, and each had a place.
+/// are. Delivered as configured peers, each has its one place, and one
+/// duty has one unjudged block stored for each of them: the bound is the
+/// number of identities the transport states as configured, which the
+/// engine does not limit.
 #[test]
-fn fixed_unjudged_above_the_count_one_duty_stores_nothing_for_identities_the_operator_did_not_configure() {
+fn unjudged_above_the_count_one_duty_stores_one_block_for_each_configured_identity_and_none_for_any_other() {
     const IDENTITIES: u8 = 40;
     let _clock = validator_lifecycle::clock_at(64);
     let mut t = on_a_side_branch_with_the_count_taken();
     let stored = t.engine.blocks.len();
     let runs_before = judgements_above_the_duty_count();
-    let stored_when_every_identity_had_a_place = usize::from(IDENTITIES);
+    let one_block_for_each_identity = usize::from(IDENTITIES);
 
     for n in 0..IDENTITIES {
         let header = refused(&t.engine, &t.block, 0x30 + n);
         let header_id = id_of(&header);
-        assert_eq!(requested(&mut t.engine, header, 0x40 + n), Verdict::Ignore, "FIXED: identity {n}");
-        assert!(!t.engine.blocks.contains_key(&header_id), "FIXED: identity {n}: not stored");
+        assert_eq!(requested(&mut t.engine, header, 0x40 + n), Verdict::Ignore, "identity {n}, not configured");
+        assert!(!t.engine.blocks.contains_key(&header_id), "identity {n}, not configured: not stored");
     }
-    assert_eq!(t.engine.blocks.len(), stored, "FIXED: nothing is stored for them");
-    assert_ne!(t.engine.blocks.len(), stored + stored_when_every_identity_had_a_place);
-    assert_eq!(on_record(&t.engine, &t.block).directed.len(), 0, "FIXED: and no place is taken");
+    assert_eq!(t.engine.blocks.len(), stored, "nothing is stored for them");
+    assert_ne!(t.engine.blocks.len(), stored + one_block_for_each_identity);
+    assert_eq!(on_record(&t.engine, &t.block).directed.len(), 0, "and no place is taken");
     assert_eq!(judgements_above_the_duty_count(), runs_before, "none of them could be judged at the door");
 
     // The same identities as peers the operator configured: one place each.
@@ -287,7 +280,7 @@ fn fixed_unjudged_above_the_count_one_duty_stores_nothing_for_identities_the_ope
         assert_eq!(directed(&mut t.engine, header, 0x40 + n), Verdict::Accept, "identity {n}");
         assert!(t.engine.blocks.contains_key(&header_id), "identity {n}: stored, unjudged");
     }
-    assert_eq!(t.engine.blocks.len(), stored + stored_when_every_identity_had_a_place);
+    assert_eq!(t.engine.blocks.len(), stored + one_block_for_each_identity, "one unjudged block for each of them");
     assert_eq!(on_record(&t.engine, &t.block).directed.len(), usize::from(IDENTITIES));
     assert_eq!(judgements_above_the_duty_count(), runs_before, "none of them could be judged at the door");
     assert_eq!(t.engine.proposal_admission_counts.len(), 1, "one record for the duty and authority");
