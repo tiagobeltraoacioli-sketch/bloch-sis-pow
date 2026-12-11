@@ -47,6 +47,42 @@ pub(super) fn native_slashing_admission_active(wall_epoch: u64) -> bool {
     params::native_slashing_active(wall_epoch)
 }
 
+#[cfg(test)]
+thread_local! {
+    static PROPOSER_WATCH_FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static EQUIVOCATIONS_REPORTED: std::cell::RefCell<Vec<SlashingEvidence>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Test-only: open the proposer equivocation watch for this thread until
+/// the guard drops (also on unwind), whatever epoch the head is in.
+#[cfg(test)]
+pub(super) fn proposer_watch_open() -> impl Drop {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PROPOSER_WATCH_FORCED.with(|c| c.set(self.0));
+        }
+    }
+    Restore(PROPOSER_WATCH_FORCED.with(|c| c.replace(true)))
+}
+
+/// Test-only: the evidence [`Engine::report_equivocation`] was handed on
+/// this thread since the last call, in order.
+#[cfg(test)]
+pub(super) fn take_reported_equivocations() -> Vec<SlashingEvidence> {
+    EQUIVOCATIONS_REPORTED.with(|reported| std::mem::take(&mut *reported.borrow_mut()))
+}
+
+/// Is the proposer equivocation watch open at the head's epoch?
+fn proposer_watch_active(head_epoch: u64) -> bool {
+    #[cfg(test)]
+    if PROPOSER_WATCH_FORCED.with(|c| c.get()) {
+        return true;
+    }
+    params::epoch_gate_active(head_epoch, params::SLASHING_EVIDENCE_ACTIVATION_EPOCH)
+}
+
 fn evidence_offender(evidence: &SlashingEvidence) -> u32 {
     match evidence {
         SlashingEvidence::AttestationOffence { first, .. } => first.validator,
@@ -577,6 +613,8 @@ impl Engine {
             SlashingEvidence::ProposerEquivocation { first, .. } => first.header.proposer_index,
         };
         crate::metrics::NodeMetrics::inc(&crate::metrics::NODE.equivocations_observed_total);
+        #[cfg(test)]
+        EQUIVOCATIONS_REPORTED.with(|reported| reported.borrow_mut().push(evidence.clone()));
         match self.on_transaction(PosTransaction::SlashingEvidence(evidence)) {
             Ok(_) => eprintln!("{}", Self::evidence_admitted_log(offender)),
             Err(reason) => {
@@ -588,10 +626,7 @@ impl Engine {
     /// Called after proposer authentication. At most one header per slot/key
     /// in a bounded recent window; invalid signatures never allocate here.
     pub(super) fn observe_proposer_equivocation(&mut self, env: &BlockEnvelope) {
-        if !params::epoch_gate_active(
-            epoch_of(self.state.slot()),
-            params::SLASHING_EVIDENCE_ACTIVATION_EPOCH,
-        ) {
+        if !proposer_watch_active(epoch_of(self.state.slot())) {
             return;
         }
         let key = (env.header.slot, env.header.proposer_index);
