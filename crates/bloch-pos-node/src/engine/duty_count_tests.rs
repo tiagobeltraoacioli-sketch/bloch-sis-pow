@@ -18,7 +18,10 @@
 //!   what is stated, and the block the consensus rules accept still lands;
 //! - blocks the consensus rules accept are bounded above the count too;
 //! - nothing above the count is held for later, anywhere;
-//! - the first two blocks of a duty are treated exactly as before.
+//! - the first two blocks of a duty are treated exactly as before;
+//! - an envelope above the count that the transition refused at the door is
+//!   remembered, exactly, and not run again; the memory is bounded, and it
+//!   cannot keep out anything that would otherwise be stored.
 
 use super::*;
 use crate::engine::proposal_revalidation_tests::{funds_of, spend};
@@ -589,6 +592,295 @@ fn the_door_shows_every_block_it_stores_to_the_equivocation_watch() {
         .expect("the watch sees a block immediately before it is stored");
     let gate = door.find("!self.admit_above_the_duty_count(").expect("the admission above the count");
     assert!(gate < store, "and what is above the count is decided before either");
+}
+
+// ---------------------------------------------------------------------------
+// The memory of envelopes refused at the door (`RefusedEnvelopes`).
+// ---------------------------------------------------------------------------
+
+/// A refused header above the count is run through the transition once.
+/// Offered again, the same envelope costs no run: not from the source that
+/// sent it first, not from any other gossip source, not from a configured
+/// peer, and not in a later wall slot. It takes no place and is stored
+/// nowhere. The block the consensus rules accept is then stored as before.
+#[test]
+fn a_refused_envelope_above_the_count_is_run_once_and_a_repeat_from_anyone_costs_no_run() {
+    let _clock = validator_lifecycle::clock_at(8);
+    let mut t = on_head();
+    for tag in [0x01u8, 0x02] {
+        let header = refused(&t.engine, &t.next, tag);
+        assert_eq!(gossip(&mut t.engine, header, 0xC1), Verdict::Accept, "fixture: the count is taken");
+    }
+    let taken = DutyProposals { admitted: MAX_PROPOSALS_PER_GENESIS_DUTY, judged: 0, directed: Vec::new() };
+    assert_eq!(on_record(&t.engine, &t.next), taken);
+    let junk = refused(&t.engine, &t.next, 0x03);
+    let junk_id = id_of(&junk);
+    let stored = t.engine.blocks.len();
+    let remembered = t.engine.refused_envelopes.len();
+    let runs_before = judgements_above_the_duty_count();
+    let roots_before = bloch_pos_committee::transition::root_computations();
+
+    assert_eq!(gossip(&mut t.engine, junk.clone(), 0xC1), Verdict::Ignore);
+    assert_eq!(judgements_above_the_duty_count() - runs_before, 1, "the first offer is run");
+    assert!(t.engine.refused_envelopes.contains(&junk_id, &junk.proposer_sig), "and the refusal is remembered");
+    assert_eq!(t.engine.refused_envelopes.len(), remembered + 1);
+    let roots_of_one_run = bloch_pos_committee::transition::root_computations() - roots_before;
+    assert!(roots_of_one_run >= 1, "fixture: the run went as far as the state root");
+
+    for (wall, source) in [(8u64, 0xC1u8), (8, 0xC2), (8, 0xC3), (9, 0xC4), (40, 0xC5), (4_000, 0xC6)] {
+        let _later = validator_lifecycle::clock_at(wall);
+        assert_eq!(gossip(&mut t.engine, junk.clone(), source), Verdict::Ignore, "wall slot {wall}, by gossip");
+        assert_eq!(directed(&mut t.engine, junk.clone(), source), Verdict::Ignore, "wall slot {wall}, from a peer");
+    }
+    assert_eq!(judgements_above_the_duty_count() - runs_before, 1, "no repeat is run");
+    assert_eq!(
+        bloch_pos_committee::transition::root_computations() - roots_before,
+        roots_of_one_run,
+        "and none computes a state root"
+    );
+    assert_eq!(t.engine.refused_envelopes.len(), remembered + 1, "one entry, however often it is offered");
+    assert!(!t.engine.blocks.contains_key(&junk_id));
+    assert_eq!(t.engine.blocks.len(), stored);
+    assert_eq!(parked_with_id(&t.engine, &junk_id), 0);
+    assert_eq!(on_record(&t.engine, &t.next), taken, "a refused envelope takes no place, of any kind");
+    assert!(nothing_remembered_as_failed(&t.engine), "the memory of failed side blocks is not written");
+    assert_eq!(t.engine.rejected_unsigned, 0);
+
+    // Another header for the duty is another envelope: one run, once.
+    let more = refused(&t.engine, &t.next, 0x04);
+    assert_eq!(gossip(&mut t.engine, more.clone(), 0xC7), Verdict::Ignore);
+    assert_eq!(gossip(&mut t.engine, more, 0xC8), Verdict::Ignore);
+    assert_eq!(judgements_above_the_duty_count() - runs_before, 2);
+    assert_eq!(t.engine.refused_envelopes.len(), remembered + 2);
+
+    // The block the consensus rules accept: judged, stored, adopted.
+    assert_eq!(gossip(&mut t.engine, t.next.clone(), 0xC9), Verdict::Accept);
+    assert!(*t.engine.head_id().as_bytes() == id_of(&t.next));
+    assert_eq!(judgements_above_the_duty_count() - runs_before, 3);
+    assert!(!t.engine.refused_envelopes.contains(&id_of(&t.next), &t.next.proposer_sig), "a block that passed is no entry");
+    assert_eq!(t.engine.refused_envelopes.len(), remembered + 2);
+}
+
+/// One block id, two envelopes. The entry of the memory is the envelope
+/// that was refused, never its id: the envelope the consensus rules accept,
+/// which has the same header and another proposer signature, is still run
+/// and stored, above the count of its duty, although an envelope with its
+/// id is remembered as refused. (The door reads another key for the
+/// proposer than the transition does while the first envelope is judged, as
+/// in the parent modules; then it reads the registered key.)
+#[test]
+fn the_accepted_envelope_is_stored_although_another_with_its_id_is_remembered_as_refused() {
+    let _clock = validator_lifecycle::clock_at(8);
+    let mut t = on_head();
+    let id = id_of(&t.next);
+    let by_the_other_key = |env: &BlockEnvelope| {
+        let mut twin = env.clone();
+        twin.proposer_sig = other_key_signature(&twin.header.proposal_signing_root());
+        twin
+    };
+    let with_state_root = |tag: u8| {
+        let mut header = t.next.clone();
+        header.header.state_root = [tag; 32];
+        header
+    };
+
+    // The door reads the other key. Two headers under it take that count.
+    let named = name_the_other_key(&mut t.engine, t.parent);
+    for tag in [0x01u8, 0x02] {
+        let header = by_the_other_key(&with_state_root(tag));
+        assert_eq!(gossip(&mut t.engine, header, 0xC1), Verdict::Accept, "fixture: the count under the other key");
+    }
+    // The block's own header under the other key: above that count, run on
+    // the head's own state, refused for its proposer signature, remembered.
+    let twin = by_the_other_key(&t.next);
+    assert_eq!(id_of(&twin), id, "fixture: one block id");
+    assert_ne!(twin.proposer_sig, t.next.proposer_sig, "fixture: two envelopes");
+    let remembered = t.engine.refused_envelopes.len();
+    let runs_before = judgements_above_the_duty_count();
+    assert_eq!(gossip(&mut t.engine, twin.clone(), 0xC2), Verdict::Ignore);
+    assert_eq!(judgements_above_the_duty_count() - runs_before, 1);
+    assert!(t.engine.refused_envelopes.contains(&id, &twin.proposer_sig));
+    assert!(!t.engine.refused_envelopes.contains(&id, &t.next.proposer_sig), "the entry names one envelope, not the id");
+    assert_eq!(gossip(&mut t.engine, twin.clone(), 0xC3), Verdict::Ignore);
+    assert_eq!(judgements_above_the_duty_count() - runs_before, 1, "the repeat is not run");
+    // A second signature by the other key over the same header is another
+    // envelope with the id: it is run, and remembered as itself.
+    let twin_again = by_the_other_key(&t.next);
+    assert_ne!(twin_again.proposer_sig, twin.proposer_sig, "fixture: a second signature over the same header");
+    assert_eq!(gossip(&mut t.engine, twin_again.clone(), 0xC4), Verdict::Ignore);
+    assert_eq!(judgements_above_the_duty_count() - runs_before, 2, "another envelope with the id is still judged");
+    assert_eq!(t.engine.refused_envelopes.len(), remembered + 2);
+
+    // The door reads the registered key. Two headers under it take the
+    // count of the block's own duty and authority.
+    name_the_registered_key(&mut t.engine, t.parent, named);
+    for tag in [0x11u8, 0x12] {
+        let header = signed(&t.engine, with_state_root(tag));
+        assert_eq!(gossip(&mut t.engine, header, 0xC5), Verdict::Accept, "fixture: the count under the registered key");
+    }
+    assert_eq!(on_record(&t.engine, &t.next).admitted, MAX_PROPOSALS_PER_GENESIS_DUTY);
+    assert!(!t.engine.proposal_admission_seen.contains_key(&id), "fixture: the block is above the count of its duty");
+
+    // The same header and signature over another body is not the block:
+    // refused before anything is run or remembered, and never a peer fault.
+    let mut other_body = t.next.clone();
+    other_body.body.transactions = vec![vec![0xEE; 40]];
+    assert_eq!(id_of(&other_body), id);
+    assert_eq!(gossip(&mut t.engine, other_body, 0xC6), Verdict::Ignore);
+    assert_eq!(judgements_above_the_duty_count() - runs_before, 2, "not run");
+    assert_eq!(t.engine.refused_envelopes.len(), remembered + 2, "not remembered");
+    assert_eq!(t.engine.rejected_unsigned, 0);
+
+    // The accepted envelope: same id as two remembered ones. Run, stored, adopted.
+    assert_eq!(gossip(&mut t.engine, t.next.clone(), 0xC7), Verdict::Accept);
+    assert_eq!(judgements_above_the_duty_count() - runs_before, 3, "it is judged like any block above the count");
+    assert_eq!(t.engine.blocks.get(&id).map(|held| held.proposer_sig == t.next.proposer_sig), Some(true));
+    assert!(*t.engine.head_id().as_bytes() == id, "and the head advances to it");
+    assert_eq!(on_record(&t.engine, &t.next).judged, 1);
+    assert_eq!(t.engine.refused_envelopes.len(), remembered + 2);
+}
+
+/// What was not run is not remembered. A block above the count whose
+/// parent's post-state is not at hand is ignored, or stored on a ground that
+/// needs no judgement; neither leaves an entry, so it is judged like any
+/// block once it can be.
+#[test]
+fn a_block_that_could_not_be_judged_leaves_no_entry() {
+    let _clock = validator_lifecycle::clock_at(64);
+    let mut t = on_a_side_branch_with_the_count_taken();
+    let id = id_of(&t.block);
+    let junk = refused(&t.engine, &t.block, 0xA3);
+    let runs_before = judgements_above_the_duty_count();
+    assert_eq!(t.engine.refused_envelopes.len(), 0, "fixture: nothing is remembered");
+
+    assert_eq!(gossip(&mut t.engine, junk.clone(), 0xC2), Verdict::Ignore, "no ground: ignored");
+    assert_eq!(gossip(&mut t.engine, t.block.clone(), 0xC2), Verdict::Ignore, "the valid block too, by gossip");
+    assert_eq!(directed(&mut t.engine, junk.clone(), 0xD1), Verdict::Accept, "a configured peer's place: stored unjudged");
+    assert_eq!(directed(&mut t.engine, t.block.clone(), 0xD2), Verdict::Accept);
+    assert_eq!(judgements_above_the_duty_count(), runs_before, "fixture: nothing could be run at the door");
+    assert_eq!(t.engine.refused_envelopes.len(), 0, "and nothing is remembered");
+
+    // The fold judges what is stored; its refusals go to its own memory.
+    fold(&mut t.engine, 900);
+    assert!(t.engine.blocks.is_validated(&id));
+    assert!(!t.engine.blocks.contains_key(&id_of(&junk)));
+    assert_eq!(t.engine.refused_envelopes.len(), 0);
+}
+
+/// The memory is bounded and exact. It holds at most
+/// `REFUSED_ENVELOPES_REMEMBERED` entries, the oldest leaves first, an
+/// entry is one envelope, and entries of blocks below a floor go when the
+/// floor is passed.
+#[test]
+fn the_memory_of_refused_envelopes_is_bounded_and_the_oldest_leaves_first() {
+    let id = |n: usize| {
+        let mut id = [0x5Au8; 32];
+        id[..8].copy_from_slice(&(n as u64).to_le_bytes());
+        id
+    };
+    let signature = |n: usize| (n as u64).to_le_bytes().repeat(8);
+    let mut memory = RefusedEnvelopes::default();
+    assert_eq!(REFUSED_ENVELOPES_REMEMBERED, 1_024);
+
+    for n in 0..REFUSED_ENVELOPES_REMEMBERED {
+        memory.remember(id(n), &signature(n), n as u64);
+        memory.remember(id(n), &signature(n), n as u64);
+    }
+    assert_eq!(memory.len(), REFUSED_ENVELOPES_REMEMBERED, "a repeat adds nothing");
+    assert!((0..REFUSED_ENVELOPES_REMEMBERED).all(|n| memory.contains(&id(n), &signature(n))));
+    assert!(!memory.contains(&id(0), &signature(1)), "another signature under a remembered id is not an entry");
+    assert!(!memory.contains(&id(REFUSED_ENVELOPES_REMEMBERED), &signature(0)), "nor a remembered signature under another id");
+
+    // Ten more: the ten oldest leave, nothing else.
+    for n in REFUSED_ENVELOPES_REMEMBERED..REFUSED_ENVELOPES_REMEMBERED + 10 {
+        memory.remember(id(n), &signature(n), n as u64);
+    }
+    assert_eq!(memory.len(), REFUSED_ENVELOPES_REMEMBERED);
+    assert!((0..10).all(|n| !memory.contains(&id(n), &signature(n))));
+    assert!((10..REFUSED_ENVELOPES_REMEMBERED + 10).all(|n| memory.contains(&id(n), &signature(n))));
+    assert_eq!(memory.by_id.len(), REFUSED_ENVELOPES_REMEMBERED, "the index holds what the queue holds");
+
+    // Several envelopes of one id: each is its own entry and leaves alone.
+    let mut memory = RefusedEnvelopes::default();
+    for n in 0..4 {
+        memory.remember(id(7), &signature(n), 70);
+    }
+    assert_eq!((memory.len(), memory.by_id.len()), (4, 1));
+    for n in 0..REFUSED_ENVELOPES_REMEMBERED - 2 {
+        memory.remember(id(100 + n), &signature(n), 80);
+    }
+    assert_eq!(memory.len(), REFUSED_ENVELOPES_REMEMBERED);
+    assert!(!memory.contains(&id(7), &signature(0)) && !memory.contains(&id(7), &signature(1)));
+    assert!(memory.contains(&id(7), &signature(2)) && memory.contains(&id(7), &signature(3)));
+
+    // The floor: entries of blocks below it go, the others stay in order.
+    let mut memory = RefusedEnvelopes::default();
+    for n in 0..20 {
+        memory.remember(id(n), &signature(n), n as u64);
+    }
+    memory.trim_below(12);
+    assert_eq!(memory.len(), 8);
+    assert!((0..12).all(|n| !memory.contains(&id(n), &signature(n))));
+    assert!((12..20).all(|n| memory.contains(&id(n), &signature(n))));
+    assert_eq!(memory.order.front().map(|(first, _)| *first), Some(id(12)), "oldest first, still");
+    assert_eq!(memory.by_id.len(), 8);
+    memory.trim_below(u64::MAX);
+    assert_eq!((memory.len(), memory.by_id.len()), (0, 0));
+}
+
+/// An envelope that was pushed out of the memory is run once more when it
+/// is next offered, and remembered again: forgetting costs one run and
+/// never an outcome.
+#[test]
+fn an_envelope_pushed_out_of_the_memory_is_run_once_more_and_remembered_again() {
+    let _clock = validator_lifecycle::clock_at(8);
+    let mut t = on_head();
+    for tag in [0x01u8, 0x02] {
+        let header = refused(&t.engine, &t.next, tag);
+        assert_eq!(gossip(&mut t.engine, header, 0xC1), Verdict::Accept, "fixture: the count is taken");
+    }
+    let junk = refused(&t.engine, &t.next, 0x03);
+    let junk_id = id_of(&junk);
+    let runs_before = judgements_above_the_duty_count();
+    assert_eq!(gossip(&mut t.engine, junk.clone(), 0xC1), Verdict::Ignore);
+    assert_eq!(gossip(&mut t.engine, junk.clone(), 0xC2), Verdict::Ignore);
+    assert_eq!(judgements_above_the_duty_count() - runs_before, 1);
+
+    // As many other refusals as the memory holds.
+    for n in 0..REFUSED_ENVELOPES_REMEMBERED as u64 {
+        let mut other = [0x7Fu8; 32];
+        other[..8].copy_from_slice(&n.to_le_bytes());
+        t.engine.refused_envelopes.remember(other, &n.to_le_bytes(), junk.header.slot);
+    }
+    assert_eq!(t.engine.refused_envelopes.len(), REFUSED_ENVELOPES_REMEMBERED);
+    assert!(!t.engine.refused_envelopes.contains(&junk_id, &junk.proposer_sig), "fixture: the envelope was pushed out");
+
+    assert_eq!(gossip(&mut t.engine, junk.clone(), 0xC3), Verdict::Ignore, "refused again");
+    assert_eq!(judgements_above_the_duty_count() - runs_before, 2, "one run more");
+    assert!(t.engine.refused_envelopes.contains(&junk_id, &junk.proposer_sig), "and it is remembered again");
+    assert_eq!(t.engine.refused_envelopes.len(), REFUSED_ENVELOPES_REMEMBERED);
+    assert_eq!(gossip(&mut t.engine, junk.clone(), 0xC4), Verdict::Ignore);
+    assert_eq!(judgements_above_the_duty_count() - runs_before, 2);
+    assert!(!t.engine.blocks.contains_key(&junk_id));
+    // The valid block is stored whatever the memory holds.
+    assert_eq!(gossip(&mut t.engine, t.next.clone(), 0xC5), Verdict::Accept);
+    assert!(*t.engine.head_id().as_bytes() == id_of(&t.next));
+}
+
+/// The memory is trimmed where the per-duty record is: at both sweeps of
+/// the finalized floor. (The source text, not behaviour: no fixture of this
+/// module finalizes an epoch.)
+#[test]
+fn the_memory_of_refused_envelopes_is_trimmed_with_the_per_duty_record() {
+    let source = include_str!("../engine.rs");
+    let record = "self.proposal_admission_counts.retain(|(_, slot, _), _| *slot >= floor);";
+    let memory = "self.refused_envelopes.trim_below(floor);";
+    assert_eq!(source.matches(record).count(), 2, "the two sweeps of the record");
+    assert_eq!(source.matches(memory).count(), 2);
+    for (at, _) in source.match_indices(record) {
+        let after = source[at + record.len()..].trim_start();
+        assert!(after.starts_with(memory), "the memory is trimmed right after the record");
+    }
 }
 
 #[path = "duty_count_review_tests.rs"]

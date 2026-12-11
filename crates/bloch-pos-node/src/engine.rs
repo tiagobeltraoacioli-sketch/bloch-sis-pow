@@ -1980,6 +1980,99 @@ struct DutyProposals {
     directed: Vec<Option<[u8; 32]>>,
 }
 
+/// Entries of [`RefusedEnvelopes`]: 72 bytes each, oldest out first.
+const REFUSED_ENVELOPES_REMEMBERED: usize = 1_024;
+
+/// Envelopes the block door ran through the transition on their parent's
+/// own post-state, ABOVE the count of their duty
+/// ([`Engine::admit_above_the_duty_count`]), and that the transition
+/// refused. Such an envelope is stored nowhere, so nothing else knows it:
+/// offered again, it would be run again, by whoever sends it.
+///
+/// **What an entry is.** One envelope exactly: the block id and the SHA3-256
+/// of its proposer signature. A block id is the hash of the header alone and
+/// the body is fixed by the header's roots, which the door has checked
+/// before it gets this far, so the two name every byte of the envelope (see
+/// [`BlockFailure`]). An entry is written only after the transition refused
+/// that envelope on its parent's own post-state, and that verdict is a
+/// function of the envelope and its ancestry and of nothing else: not of
+/// the clock, not of what this node holds, not of who delivered it. So a
+/// second run of a remembered envelope reaches the same refusal, and the
+/// entry is read in place of that run and nowhere else.
+///
+/// **What is never an entry.** A block that passed; a block that was not
+/// run (its parent's state not at hand, its slot ahead of the clock, its
+/// parent unknown, no place open for it); another envelope with the same id
+/// (another proposer signature may be the one the transition accepts); an
+/// envelope whose body does not match its header.
+///
+/// **Bounds.** At most [`REFUSED_ENVELOPES_REMEMBERED`] entries; a new one
+/// pushes out the oldest; entries below the finalized floor go with the
+/// per-duty record; in memory only. Every entry cost a proposer signature
+/// that the door accepts for a duty whose count is used up, and one
+/// transition run here. An envelope that was pushed out is run once more
+/// when it is next offered, and remembered again.
+#[derive(Default)]
+struct RefusedEnvelopes {
+    /// `(block id, proposer signature digest)`, oldest first.
+    order: VecDeque<([u8; 32], [u8; 32])>,
+    /// The same entries by block id, each with the block's slot. A lookup
+    /// hashes a signature only for an id that has an entry.
+    by_id: HashMap<[u8; 32], Vec<([u8; 32], u64)>>,
+}
+
+impl RefusedEnvelopes {
+    /// Whether the envelope with block id `id` and proposer signature
+    /// `proposer_sig` is remembered as refused by the transition.
+    fn contains(&self, id: &[u8; 32], proposer_sig: &[u8]) -> bool {
+        self.by_id.get(id).is_some_and(|held| {
+            let signature = proposer_signature_digest(proposer_sig);
+            held.iter().any(|(known, _)| *known == signature)
+        })
+    }
+
+    /// Remember that envelope, whose block is of `slot`.
+    fn remember(&mut self, id: [u8; 32], proposer_sig: &[u8], slot: u64) {
+        let signature = proposer_signature_digest(proposer_sig);
+        let held = self.by_id.entry(id).or_default();
+        if held.iter().any(|(known, _)| *known == signature) {
+            return;
+        }
+        held.push((signature, slot));
+        self.order.push_back((id, signature));
+        while self.order.len() > REFUSED_ENVELOPES_REMEMBERED {
+            let Some((oldest_id, oldest_signature)) = self.order.pop_front() else { break };
+            if let Some(held) = self.by_id.get_mut(&oldest_id) {
+                held.retain(|(known, _)| *known != oldest_signature);
+                if held.is_empty() {
+                    self.by_id.remove(&oldest_id);
+                }
+            }
+        }
+    }
+
+    /// Forget every envelope of a block below `floor`: such a block is
+    /// refused by the door before anything is read here.
+    fn trim_below(&mut self, floor: u64) {
+        if self.order.is_empty() {
+            return;
+        }
+        self.by_id.retain(|_, held| {
+            held.retain(|(_, slot)| *slot >= floor);
+            !held.is_empty()
+        });
+        let by_id = &self.by_id;
+        self.order.retain(|(id, signature)| {
+            by_id.get(id).is_some_and(|held| held.iter().any(|(known, _)| known == signature))
+        });
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.order.len()
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// Transition runs [`Engine::admit_above_the_duty_count`] made on this
@@ -3389,6 +3482,9 @@ struct Engine {
     /// enter fork-choice retention.
     proposal_admission_seen: BTreeMap<[u8; 32], (u32, u64)>,
     proposal_admission_counts: BTreeMap<(u32, u64, [u8; 32]), DutyProposals>,
+    /// Envelopes above the duty count that the transition refused at the
+    /// door, so that a repeat is not run again ([`RefusedEnvelopes`]).
+    refused_envelopes: RefusedEnvelopes,
     /// Envelopes turned away at the door, by reason.
     rejected_unsigned: u64,
     rejected_future: u64,
@@ -6979,6 +7075,21 @@ impl Engine {
         true
     }
 
+    /// Whether [`Self::take_directed_place`] would take a place for `src`
+    /// now. Takes nothing.
+    fn directed_place_is_open(&self, duty: &(u32, u64, [u8; 32]), src: Source) -> bool {
+        let Source::Directed(peer) = src else { return false };
+        !self.proposal_admission_counts.get(duty).is_some_and(|on_record| on_record.directed.contains(&peer))
+    }
+
+    /// Whether [`Self::take_judged_place`] would take a place now. Takes
+    /// nothing.
+    fn judged_place_is_open(&self, duty: &(u32, u64, [u8; 32])) -> bool {
+        self.proposal_admission_counts
+            .get(duty)
+            .is_none_or(|on_record| on_record.judged < MAX_JUDGED_PROPOSALS_PER_GENESIS_DUTY)
+    }
+
     /// Take one of the [`MAX_JUDGED_PROPOSALS_PER_GENESIS_DUTY`] places a
     /// duty and authority has for blocks above the count that passed the
     /// transition, if one is left.
@@ -7016,8 +7127,9 @@ impl Engine {
     /// **Judged first.** When the parent's own post-state is at hand (the
     /// head, the reorg ring, a state of the side-branch fold) and at most
     /// [`JUDGED_PROPOSAL_MAX_EPOCH_GAP`] epochs behind the block, the block
-    /// is run through the transition on it, now. Refused: never stored, on
-    /// any ground below.
+    /// is stored only if it passes the transition on it. It is run now,
+    /// unless the answer is known or cannot matter (see "Work" below).
+    /// Refused: never stored, on any ground below.
     ///
     /// Otherwise it is stored on the first of these grounds that holds,
     /// none of which anything admitted earlier for the duty can use up
@@ -7043,16 +7155,28 @@ impl Engine {
     ///    such blocks is left.
     ///
     /// Bounds. Nothing is displaced and nothing is given back. A refused
-    /// block leaves nothing behind (not even an entry in the memory of
-    /// failed side blocks, which it could otherwise be used to flush).
-    /// Work: at most one transition per block that gets here, after a
-    /// signature verification its source paid for from its lane, so no
-    /// more per source and wall slot than the lane allows, which is what
-    /// already bounds the runs of a refused block offered again. Retention
-    /// above the count, per duty and authority: transition-valid blocks
-    /// (two, plus wanted ones, plus one per configured peer) and unjudged
-    /// ones (one per authenticated parked block naming it, one per
-    /// configured peer).
+    /// block is stored nowhere and writes nothing to the memory of failed
+    /// side blocks (which it could otherwise be used to flush); the
+    /// envelope is remembered in a memory of its own
+    /// ([`RefusedEnvelopes`]). Retention above the count, per duty and
+    /// authority: transition-valid blocks (two, plus wanted ones, plus one
+    /// per configured peer) and unjudged ones (one per authenticated parked
+    /// block naming it, one per configured peer).
+    ///
+    /// Work. The transition is run here only when its answer can decide
+    /// something, and only once per envelope:
+    ///
+    /// - not when no place is open for the block (it is not wanted, its
+    ///   source has no place of its own left, and both places for judged
+    ///   blocks are taken): whatever the transition says, it is not stored.
+    ///   So a block that passes is run at most once, and is then stored;
+    /// - not when this very envelope was run here before and refused
+    ///   ([`RefusedEnvelopes`]): the answer is known.
+    ///
+    /// Each run follows a signature verification its source paid for from
+    /// its lane, so there are no more runs per source and wall slot than
+    /// the lane verifies. A run that refuses takes neither the side-branch
+    /// fold's allowance nor the door's own for a long roll.
     ///
     /// Nothing here is a verdict on the sender: the caller answers `Ignore`
     /// for whatever is not stored.
@@ -7070,23 +7194,32 @@ impl Engine {
         }
         let duty = (env.header.proposer_index, env.header.slot, *authority);
         let epoch = epoch_of(env.header.slot);
-        let pre = self
+        let wanted = self.wanted_by_a_parked_block(&id);
+        let Some(pre) = self
             .exact_parent_state(&env.header.parent)
-            .filter(|pre| epoch <= epoch_of(pre.slot()).saturating_add(JUDGED_PROPOSAL_MAX_EPOCH_GAP));
-        let judged = match pre {
-            Some(pre) => {
-                #[cfg(test)]
-                JUDGEMENTS_ABOVE_THE_DUTY_COUNT.with(|runs| runs.set(runs.get().saturating_add(1)));
-                if self.transition_judged(&pre, env).is_err() {
-                    return false;
-                }
-                true
-            }
-            None => false,
+            .filter(|pre| epoch <= epoch_of(pre.slot()).saturating_add(JUDGED_PROPOSAL_MAX_EPOCH_GAP))
+        else {
+            // Cannot be judged now: the two grounds that do not need it.
+            // Nothing is remembered about a block that was not run.
+            return wanted || self.take_directed_place(duty, src);
         };
-        self.wanted_by_a_parked_block(&id)
-            || self.take_directed_place(duty, src)
-            || (judged && self.take_judged_place(duty))
+        if !wanted && !self.directed_place_is_open(&duty, src) && !self.judged_place_is_open(&duty) {
+            // No place is open: a block that passes would not be stored
+            // either, so there is nothing to run it for.
+            return false;
+        }
+        if self.refused_envelopes.contains(&id, &env.proposer_sig) {
+            // This envelope was run on this state before and refused.
+            return false;
+        }
+        #[cfg(test)]
+        JUDGEMENTS_ABOVE_THE_DUTY_COUNT.with(|runs| runs.set(runs.get().saturating_add(1)));
+        if self.transition_judged(&pre, env).is_err() {
+            self.refused_envelopes.remember(id, &env.proposer_sig, env.header.slot);
+            return false;
+        }
+        // A place was open before the run and nothing has taken it since.
+        wanted || self.take_directed_place(duty, src) || self.take_judged_place(duty)
     }
 
     /// The first slot of this node's finalized epoch: the floor below which
@@ -7140,6 +7273,7 @@ impl Engine {
         }
         self.proposal_admission_seen.retain(|_, (_, slot)| *slot >= floor);
         self.proposal_admission_counts.retain(|(_, slot, _), _| *slot >= floor);
+        self.refused_envelopes.trim_below(floor);
     }
 
     /// Drop non-canonical blocks — stored and parked — that sit below the
@@ -7164,6 +7298,7 @@ impl Engine {
         self.finalized_sweeps = self.finalized_sweeps.saturating_add(1);
         self.proposal_admission_seen.retain(|_, (_, slot)| *slot >= floor);
         self.proposal_admission_counts.retain(|(_, slot, _), _| *slot >= floor);
+        self.refused_envelopes.trim_below(floor);
         let mut pending: VecDeque<[u8; 32]> = self.blocks.iter()
             .filter(|(id, env)| env.header.slot < floor && !self.canonical.contains(*id))
             .map(|(id, _)| *id).collect();
@@ -11833,6 +11968,7 @@ pub fn run(cfg: Config) -> io::Result<()> {
         finalized_sweeps: 0,
         proposal_admission_seen: BTreeMap::new(),
         proposal_admission_counts: BTreeMap::new(),
+        refused_envelopes: RefusedEnvelopes::default(),
         rejected_unsigned: 0,
         rejected_future: 0,
         last_applied_ms: now_ms(),
@@ -15825,6 +15961,7 @@ mod transfer_v2_end_to_end {
             finalized_sweeps: 0,
             proposal_admission_seen: BTreeMap::new(),
             proposal_admission_counts: BTreeMap::new(),
+            refused_envelopes: RefusedEnvelopes::default(),
             rejected_unsigned: 0,
             rejected_future: 0,
             last_applied_ms: now_ms(),
@@ -17216,6 +17353,7 @@ mod perf_support {
             finalized_sweeps: 0,
             proposal_admission_seen: BTreeMap::new(),
             proposal_admission_counts: BTreeMap::new(),
+            refused_envelopes: RefusedEnvelopes::default(),
             rejected_unsigned: 0,
             rejected_future: 0,
             last_applied_ms: now_ms(),
@@ -19724,6 +19862,7 @@ mod duty_view_anchor {
             finalized_sweeps: 0,
             proposal_admission_seen: BTreeMap::new(),
             proposal_admission_counts: BTreeMap::new(),
+            refused_envelopes: RefusedEnvelopes::default(),
             rejected_unsigned: 0,
             rejected_future: 0,
             last_applied_ms: now_ms(),
@@ -20077,6 +20216,7 @@ mod slot_horizon {
             finalized_sweeps: 0,
             proposal_admission_seen: BTreeMap::new(),
             proposal_admission_counts: BTreeMap::new(),
+            refused_envelopes: RefusedEnvelopes::default(),
             rejected_unsigned: 0,
             rejected_future: 0,
             slashprot: SlashingProtection::open(&dir).expect("open slashing protection"),

@@ -4,7 +4,10 @@
 //! limits pinned.
 //!
 //! Each test states one number or one limit of the door as it is, so that a
-//! later change to it is seen:
+//! later change to it is seen. A test named `fixed_*` pinned, as the review
+//! wrote it, a bound that has since been changed: its fixture and steps are
+//! the review's, the assertions that stated the old bound are inverted and
+//! marked `FIXED`, and the old name is in its documentation.
 //!
 //! - the transition runs the door makes for ONE block above the count that
 //!   is offered again: per wall slot, per source, and on which parents;
@@ -29,14 +32,18 @@ fn remembered_as_failed(engine: &Engine) -> (usize, usize, usize) {
 
 /// One block the consensus rules accept, above the count of its duty, with
 /// every place a gossip source can take already taken. It is offered again
-/// by sources that delivered nothing else. Every offer the verification
-/// allowance of the wall slot admits is one more full run of the transition
-/// at the door (to the state root), on the post-state of the block before
-/// the head. Nothing is stored, recorded, parked or remembered, so the
-/// number of runs is the allowance: all of it in one wall slot, and again
-/// in the next.
+/// by sources that delivered nothing else, on the post-state of the block
+/// before the head. No place is open for it, so whatever the transition
+/// said it would not be stored, and the door does not run it: not one run
+/// and not one state root, in this wall slot or in the next, however many
+/// offers the verification allowance admits. Nothing is stored, recorded,
+/// parked or remembered.
+///
+/// Was `a_block_with_no_place_left_is_run_at_the_door_on_every_offer_the_allowance_verifies`:
+/// every offer was one full run of the transition, the whole allowance of
+/// the wall slot, and again in the next.
 #[test]
-fn a_block_with_no_place_left_is_run_at_the_door_on_every_offer_the_allowance_verifies() {
+fn fixed_a_block_with_no_place_left_is_not_run_at_the_door_however_often_it_is_offered() {
     let _clock = validator_lifecycle::clock_at(8);
     let mut t = on_head();
     let blocks: Vec<BlockEnvelope> = (0..5u8).map(|n| accepted(&t, 0x80 + n)).collect();
@@ -57,6 +64,7 @@ fn a_block_with_no_place_left_is_run_at_the_door_on_every_offer_the_allowance_ve
     let extra_id = id_of(&extra);
     let stored = t.engine.blocks.len();
     let failed = remembered_as_failed(&t.engine);
+    let refused = t.engine.refused_envelopes.len();
     let runs_before = judgements_above_the_duty_count();
     let roots_before = root_computations();
     // The four blocks above were verified in this wall slot too.
@@ -72,40 +80,41 @@ fn a_block_with_no_place_left_is_run_at_the_door_on_every_offer_the_allowance_ve
         }
     }
     assert_eq!(offers, left, "fixture: the whole allowance of the wall slot was offered");
+    let runs_when_every_offer_was_run = left;
+    let runs = judgements_above_the_duty_count() - runs_before;
     assert_eq!(
-        judgements_above_the_duty_count() - runs_before,
-        left,
-        "one transition run at the door for every offer of the one block"
+        runs, 0,
+        "FIXED: no place is open for the block, so no offer of it is run (was one run for each of the \
+         {runs_when_every_offer_was_run} offers)"
     );
-    assert!(
-        root_computations() - roots_before >= left as u64,
-        "and each run went as far as the state root: {} roots for {left} runs",
-        root_computations() - roots_before
-    );
+    assert_eq!(root_computations() - roots_before, 0, "FIXED: and no state root is computed");
     assert!(!t.engine.blocks.contains_key(&extra_id));
     assert_eq!(t.engine.blocks.len(), stored, "nothing is stored");
     assert_eq!(*t.engine.head_id().as_bytes(), head);
     assert_eq!(on_record(&t.engine, &t.next), taken, "nothing is recorded");
     assert_eq!(parked_with_id(&t.engine, &extra_id), 0, "nothing waits");
     assert_eq!(remembered_as_failed(&t.engine), failed, "nothing is remembered");
+    assert_eq!(t.engine.refused_envelopes.len(), refused, "a block that was not run is not remembered as refused");
     assert_eq!(t.engine.rejected_unsigned, 0);
 
-    // The next wall slot: the allowance is whole again, and so are the runs.
+    // The next wall slot: the allowance is whole again, and there is still
+    // no run.
     let _next = validator_lifecycle::clock_at(9);
     let runs_before = judgements_above_the_duty_count();
     for offer in 0..BLOCK_VERIFICATIONS_PER_SOURCE_PER_SLOT {
         assert_eq!(gossip(&mut t.engine, extra.clone(), 0x41), Verdict::Ignore, "next slot, offer {offer}");
     }
-    assert_eq!(judgements_above_the_duty_count() - runs_before, BLOCK_VERIFICATIONS_PER_SOURCE_PER_SLOT);
-    // One source's share of the allowance is what ends it for that source.
+    // Past its share of the allowance a source is not even verified.
     assert_eq!(gossip(&mut t.engine, extra.clone(), 0x41), Verdict::Ignore);
     assert_eq!(
         judgements_above_the_duty_count() - runs_before,
-        BLOCK_VERIFICATIONS_PER_SOURCE_PER_SLOT,
-        "past its share a source buys no run"
+        0,
+        "FIXED: nor in the next wall slot (was one run for each of the {BLOCK_VERIFICATIONS_PER_SOURCE_PER_SLOT} \
+         offers one source's share verifies)"
     );
     assert!(!t.engine.blocks.contains_key(&extra_id));
     assert_eq!(on_record(&t.engine, &t.next), taken);
+    assert_eq!(t.engine.refused_envelopes.len(), refused);
 }
 
 /// What the runs above are compared with. A header WITHIN the count that
@@ -149,13 +158,19 @@ fn a_refused_header_within_the_count_is_run_on_the_head_again_on_every_offer() {
 
 /// The same above the count on a parent that is not on this node's chain:
 /// a validated side block whose post-state the node retains. A header
-/// above the count on it is run at the door on every offer, in whatever
-/// wall slot it is offered, for as long as that state is retained, and the
-/// memory of failed side blocks is not written. (A header within the count
-/// on such a parent is stored and judged once, by the side-branch fold,
-/// within the fold's own allowance, and then remembered.)
+/// above the count on it is run at the door ONCE, on its first offer. The
+/// envelope is then remembered as refused, and no later offer of it is run,
+/// from whatever source and in whatever wall slot, for as long as that
+/// state is retained. The memory of failed side blocks is not written.
+/// Another header for the duty is another envelope: it is run, once.
+/// (A header within the count on such a parent is stored and judged once,
+/// by the side-branch fold, within the fold's own allowance, and then
+/// remembered.)
+///
+/// Was `a_header_above_the_count_on_a_retained_side_state_is_run_again_in_every_wall_slot`:
+/// a run for every offer, in every wall slot.
 #[test]
-fn a_header_above_the_count_on_a_retained_side_state_is_run_again_in_every_wall_slot() {
+fn fixed_a_header_above_the_count_on_a_retained_side_state_is_run_once_whatever_the_wall_slot() {
     let _clock = validator_lifecycle::clock_at(64);
     let (mut engine, _dir, tip, side) = held_head_with_side_branch(2);
     fold(&mut engine, 500);
@@ -180,9 +195,11 @@ fn a_header_above_the_count_on_a_retained_side_state_is_run_again_in_every_wall_
     assert_eq!(on_record(&engine, &above).admitted, MAX_PROPOSALS_PER_GENESIS_DUTY);
     let stored = engine.blocks.len();
     let failed = remembered_as_failed(&engine);
+    let refused = engine.refused_envelopes.len();
     let runs_before = judgements_above_the_duty_count();
 
     let wall_slots = [64u64, 65, 96, 640, 6_400];
+    let runs_when_every_offer_was_run = 2 * wall_slots.len();
     for (n, wall) in wall_slots.into_iter().enumerate() {
         let _later = validator_lifecycle::clock_at(wall);
         let source = 0x20 + n as u8;
@@ -190,15 +207,26 @@ fn a_header_above_the_count_on_a_retained_side_state_is_run_again_in_every_wall_
         assert_eq!(gossip(&mut engine, above.clone(), source), Verdict::Ignore, "wall slot {wall}, again");
         assert_eq!(
             judgements_above_the_duty_count() - runs_before,
-            2 * (n + 1),
-            "a run for each offer, in wall slot {wall} as in the first"
+            1,
+            "FIXED: one run, on the first offer, and none in wall slot {wall} or after (was a run for each offer: \
+             {runs_when_every_offer_was_run} in all)"
         );
         assert!(!engine.blocks.contains_key(&above_id));
+        assert!(engine.refused_envelopes.contains(&above_id, &above.proposer_sig), "the envelope is remembered");
     }
+    assert_eq!(engine.refused_envelopes.len(), refused + 1, "FIXED: one entry for the one envelope");
     assert_eq!(engine.blocks.len(), stored);
     assert_eq!(remembered_as_failed(&engine), failed, "the memory of failed side blocks was not written");
     assert!(engine.exact_parent_state(&parent).is_some(), "the state is still retained");
     assert_eq!(*engine.head_id().as_bytes(), tip);
+
+    // Another header for the duty is another envelope, and is run: once.
+    let another = header(&engine, 0x04);
+    for offer in 0..3 {
+        assert_eq!(gossip(&mut engine, another.clone(), 0x30), Verdict::Ignore, "another header, offer {offer}");
+    }
+    assert_eq!(judgements_above_the_duty_count() - runs_before, 2, "one run more, for the other envelope");
+    assert_eq!(engine.refused_envelopes.len(), refused + 2);
 }
 
 // ---------------------------------------------------------------------------
