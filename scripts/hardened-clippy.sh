@@ -151,6 +151,20 @@
 # the sites are printed on every run and the crate is one bin. That +1 is
 # flagged for review — it is the one baseline here that should come back down.
 #
+# UPDATE 2026-12-11, bloch-pos-node: the gate now lints the binary target as
+# well as the library, and the scorer voids a run in which a target kind the
+# gate asked for was not linted (`--expect-kind`; see the notes at HARDENED
+# and at `ratchet` below). Measured by this script's command for the package
+# on the tree of this change, toolchain 1.94.1:
+#
+#   bloch-pos-node         20     119       0      (library 4 / 0, binary 16 / 119)
+#
+# The numbers are recorded as measured so that the gate blocks the next
+# finding, NOT because they are acceptable: every panic site is printed on
+# each run, and bringing the counts down is reviewed work on the node, not
+# part of this change. From here the rule above applies to them as to every
+# other line: the numbers only go down.
+#
 # ── TOOLCHAIN ────────────────────────────────────────────────────────────────
 #
 # A lint count is a property of (source, toolchain). rustc and clippy add
@@ -166,8 +180,8 @@
 #
 # `--no-deps` is MANDATORY here: without it, `cargo clippy -p X` also lints
 # workspace path-dependencies (bloch-sis-pow, coherence-core), and a single
-# `-D unwrap_used` hit in one of those aborts the run before the target crate
-# is ever linted.
+# finding at `error` severity in one of those aborts the run before the target
+# crate is ever linted.
 #
 # Usage:  ./scripts/hardened-clippy.sh
 # Self-test (no toolchain needed):  bash scripts/hardened-clippy.selftest.sh
@@ -179,11 +193,18 @@ cd "$(dirname "$0")/.."
 
 SCORE=scripts/hardened-clippy-score.py
 
+# Every signal is requested as a WARNING and counted by lint name in
+# scripts/hardened-clippy-score.py; the severity decides nothing there. It
+# decides how far cargo gets: a lint at `error` severity fails the target it
+# is in, and cargo then builds no later target of the package (the build
+# script comes first, then the library, then the binaries). At warning
+# severity every target is compiled, so every target is linted. The scorer
+# still checks that, per target kind (`--expect-kind`).
 HARDENED=(
   -W clippy::pedantic
   -W clippy::arithmetic_side_effects
-  -D clippy::unwrap_used
-  -D clippy::expect_used
+  -W clippy::unwrap_used
+  -W clippy::expect_used
 )
 
 # ── Resolve the pin ──────────────────────────────────────────────────────────
@@ -215,11 +236,18 @@ rustup run "$CHANNEL" cargo clippy --version
 
 FAILED=0
 
-# ratchet <label> <pkg> <panics> <arith> <other> <cargo-clippy args...>
+# ratchet <label> <pkg> <panics> <arith> <other> <kinds> <cargo-clippy args...>
+#
+# <kinds> names, comma separated, every target kind the cargo arguments ask
+# for: `lib` for --lib, `bin` for --bins. The scorer voids the run unless each
+# of them was linted. Keep the two in step when a line below changes.
 ratchet() {
-  local label="$1" pkg="$2" panics="$3" arith="$4" other="$5"; shift 5
+  local label="$1" pkg="$2" panics="$3" arith="$4" other="$5" kinds="$6"; shift 6
   echo
-  echo "== $label (panics $panics / arith $arith / other $other) =="
+  echo "== $label (panics $panics / arith $arith / other $other; targets $kinds) =="
+  local expect=() parts=() kind
+  IFS=, read -r -a parts <<<"$kinds"
+  for kind in "${parts[@]}"; do expect+=(--expect-kind "$kind"); done
   local log; log="$(mktemp)"
   # --message-format=json puts every diagnostic on stdout with its lint name;
   # stderr keeps cargo's own chatter, which the scorer skips but a human
@@ -229,31 +257,32 @@ ratchet() {
 
   local rc=0
   python3 "$SCORE" --pkg "$pkg" --panics "$panics" --arith "$arith" \
-    --other "$other" "$log" || rc=$?
+    --other "$other" "${expect[@]}" "$log" || rc=$?
   [ "$rc" -eq 0 ] || FAILED=1
   rm -f "$log"
 }
 
 # ── LIVE: Genesis-4 ──────────────────────────────────────────────────────────
 ratchet "bloch-pos-committee — Genesis-4 consensus, LIVE" \
-  bloch-pos-committee 0 186 0 --lib --no-deps
+  bloch-pos-committee 0 186 0 lib --lib --no-deps
 
-# No lib target: this crate is a binary. --bins, not --lib.
+# The package is a library and the `bloch-pos` binary built on it: both
+# targets are asked for, and both must have been linted.
 ratchet "bloch-pos-node — the bloch-pos binary, LIVE" \
-  bloch-pos-node 1 0 0 --bins --no-deps
+  bloch-pos-node 20 119 0 lib,bin --lib --bins --no-deps
 
 # ── CLOSED: Genesis-3 ────────────────────────────────────────────────────────
 # 2026-09-17: strict shared snapshot-row decoding removes five unchecked
 # index/length operations; measured 200 (down from 205), same pinned compiler.
 ratchet "bloch — Genesis-3 consensus/pow/reorg, closed chain" \
-  bloch 59 200 0 --manifest-path legacy/genesis3-node/Cargo.toml --lib --no-deps --no-default-features --features node
+  bloch 59 200 0 lib --manifest-path legacy/genesis3-node/Cargo.toml --lib --no-deps --no-default-features --features node
 
 # 2026-09-17: checked wallet import indices remove three arithmetic findings.
 ratchet "bloch-crypto — tokenomics/emission/sighash" \
-  bloch-crypto 17 74 0 --lib --no-deps --all-features
+  bloch-crypto 17 74 0 lib --lib --no-deps --all-features
 
 ratchet "bloch-euvm — eUTXO VM, Genesis-3, never wired into Genesis-4" \
-  bloch-euvm 0 30 0 --lib --no-deps
+  bloch-euvm 0 30 0 lib --lib --no-deps
 
 echo
 if [ "$FAILED" -ne 0 ]; then

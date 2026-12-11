@@ -10,20 +10,30 @@ import unittest
 SCRIPT = Path(__file__).with_name('hardened-clippy-score.py')
 
 class ScoringTests(unittest.TestCase):
-    def score(self, records):
+    def run_score(self, records, kinds=('lib',)):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'log.json'
             path.write_text('\n'.join(json.dumps(r) if isinstance(r, dict) else r for r in records))
-            return subprocess.run([sys.executable, str(SCRIPT), '--pkg', 'target', '--panics', '1', '--arith', '0', '--other', '0', str(path)], capture_output=True, text=True).returncode
+            command = [sys.executable, str(SCRIPT), '--pkg', 'target', '--panics', '1', '--arith', '0', '--other', '0']
+            for kind in kinds:
+                command += ['--expect-kind', kind]
+            done = subprocess.run(command + [str(path)], capture_output=True, text=True)
+        # argparse also exits 2. A usage error must never stand in for a
+        # verdict of the scorer, or every "void" case below passes unread.
+        self.assertNotIn('usage:', done.stderr)
+        return done
 
-    def artifact(self, package='target'):
-        return {'reason':'compiler-artifact', 'package_id':f'path+file:///workspace#{package}@1.0.0'}
+    def score(self, records, kinds=('lib',)):
+        return self.run_score(records, kinds).returncode
 
-    def message(self, package='target', code='clippy::unwrap_used', level='error'):
-        return {'reason':'compiler-message', 'package_id':f'path+file:///workspace#{package}@1.0.0', 'message': {'message':'test diagnostic', 'code':{'code':code}, 'level':level, 'spans':[]}}
+    def artifact(self, package='target', kind='lib'):
+        return {'reason':'compiler-artifact', 'package_id':f'path+file:///workspace#{package}@1.0.0', 'target': {'kind': [kind]}}
+
+    def message(self, package='target', code='clippy::unwrap_used', level='error', kind='lib'):
+        return {'reason':'compiler-message', 'package_id':f'path+file:///workspace#{package}@1.0.0', 'target': {'kind': [kind]}, 'message': {'message':'test diagnostic', 'code':{'code':code}, 'level':level, 'spans':[]}}
 
     def test_real_cargo_path_identity_with_version_only_fragment(self):
-        record = {'reason':'compiler-artifact', 'package_id':'path+file:///workspace/crates/target#0.1.0-mainnet'}
+        record = {'reason':'compiler-artifact', 'package_id':'path+file:///workspace/crates/target#0.1.0-mainnet', 'target': {'kind': ['lib']}}
         self.assertEqual(self.score([record, {'reason':'build-finished','success':True}]), 0)
         record['package_id'] = 'path+file:///workspace/target/other#0.1.0-mainnet'
         self.assertEqual(self.score([record, {'reason':'build-finished','success':True}]), 2)
@@ -53,6 +63,75 @@ class ScoringTests(unittest.TestCase):
 
     def test_cargo_failure_cannot_hide_behind_an_accepted_lint(self):
         self.assertEqual(self.score([self.message(), 'error: failed to run custom build command', {'reason':'build-finished','success':False}]), 2)
+
+    # Which targets were linted. A package is a build script, a library and
+    # binaries, compiled in that order; a record that names the package is
+    # not a record of each of them.
+
+    FINISHED = {'reason':'build-finished','success':True}
+    FAILED = {'reason':'build-finished','success':False}
+
+    def test_the_expected_kinds_must_be_named(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'log.json'
+            path.write_text(json.dumps(self.artifact()) + '\n' + json.dumps(self.FINISHED))
+            done = subprocess.run([sys.executable, str(SCRIPT), '--pkg', 'target', '--panics', '1', '--arith', '0', '--other', '0', str(path)], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 2)
+        self.assertIn('--expect-kind', done.stderr)
+
+    def test_a_build_script_that_does_not_compile_voids_the_run(self):
+        # One accepted panic site, baseline one: the count alone is "at baseline".
+        done = self.run_score([self.message(kind='custom-build'), 'error: could not compile `target` (build script) due to 1 previous error', self.FAILED], kinds=('lib', 'bin'))
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("the package's build script did not compile; no target was linted", done.stdout)
+        self.assertNotIn('at baseline', done.stdout)
+
+    def test_a_build_script_warning_is_a_finding_and_not_a_linted_target(self):
+        records = [self.artifact(kind='custom-build'), self.message(code='clippy::expect_used', level='warning', kind='custom-build')]
+        done = self.run_score(records + [self.FINISHED])
+        self.assertEqual(done.returncode, 2)
+        self.assertIn('target kind(s) not linted: lib', done.stdout)
+        done = self.run_score(records + [self.artifact(), self.FINISHED])
+        self.assertEqual(done.returncode, 0)
+        self.assertIn('OK panics: at baseline (1)', done.stdout)
+        # The build script's finding counts: a second one in the library is over the baseline.
+        done = self.run_score(records + [self.message(code='clippy::unwrap_used', level='warning'), self.artifact(), self.FINISHED])
+        self.assertEqual(done.returncode, 1)
+
+    def test_library_findings_do_not_stand_for_the_binary(self):
+        # The library carries the one accepted site at `error` severity, which
+        # stops cargo before the binary: the binary was never linted.
+        done = self.run_score([self.message(), self.FAILED], kinds=('lib', 'bin'))
+        self.assertEqual(done.returncode, 2)
+        self.assertIn('target kind(s) not linted: bin', done.stdout)
+        self.assertNotIn('at baseline', done.stdout)
+        # The same finding as a warning, with both targets built, is a measurement.
+        records = [self.message(level='warning'), self.artifact(), self.artifact(kind='bin'), self.FINISHED]
+        self.assertEqual(self.score(records, kinds=('lib', 'bin')), 0)
+
+    def test_binary_findings_are_counted_with_the_library_ones(self):
+        records = [self.message(level='warning'), self.artifact(), self.message(code='clippy::expect_used', level='warning', kind='bin'), self.artifact(kind='bin'), self.FINISHED]
+        done = self.run_score(records, kinds=('lib', 'bin'))
+        self.assertEqual(done.returncode, 1)
+        self.assertIn('FAIL panics: 2 findings, baseline 1', done.stdout)
+
+    def test_a_warning_without_its_artifact_is_not_a_linted_target(self):
+        self.assertEqual(self.score([self.message(level='warning'), self.FINISHED]), 2)
+
+    def test_a_record_without_a_target_is_not_a_linted_target(self):
+        record = {'reason':'compiler-artifact', 'package_id':'path+file:///workspace#target@1.0.0'}
+        done = self.run_score([record, self.FINISHED])
+        self.assertEqual(done.returncode, 2)
+        self.assertIn('target kind(s) not linted: lib', done.stdout)
+
+    def test_every_library_crate_type_answers_to_lib(self):
+        record = {'reason':'compiler-artifact', 'package_id':'path+file:///workspace#target@1.0.0', 'target': {'kind': ['cdylib', 'rlib']}}
+        self.assertEqual(self.score([record, self.FINISHED]), 0)
+
+    def test_the_build_script_is_never_an_expected_kind(self):
+        done = self.run_score([self.artifact(kind='custom-build'), self.FINISHED], kinds=('custom-build',))
+        self.assertEqual(done.returncode, 2)
+        self.assertIn('never a linted target', done.stdout)
 
 if __name__ == '__main__':
     unittest.main()

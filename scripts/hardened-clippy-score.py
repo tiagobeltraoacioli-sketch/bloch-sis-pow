@@ -35,11 +35,26 @@ whole time; the counter was measuring something else.
            catch-all exists so that no future deny-level lint can be emitted
            and go uncounted, which is the exact bug above.
 
+WHICH TARGETS WERE LINTED
+-------------------------
+A package is several compilation targets: a library, binaries, and possibly a
+build script that cargo compiles and runs before any of them. Cargo stops at
+the first target that fails, so a record that names the package says nothing
+about the targets that come after it. The caller therefore names every target
+kind its cargo arguments ask for (`--expect-kind lib`, `--expect-kind bin`),
+and a kind counts as linted only on evidence that the lint pass over it ran to
+its end: cargo's artifact record for a target of that kind, or a lint raised
+at `error` severity in one (which is what withholds the artifact). Records of
+the build script are counted as findings and never as a linted target, and a
+build script that fails to compile voids the run: nothing after it was built.
+
 Usage:
-  hardened-clippy-score.py --pkg PKG --panics N --arith N --other N LOGFILE
+  hardened-clippy-score.py --pkg PKG --panics N --arith N --other N \
+      --expect-kind KIND [--expect-kind KIND ...] LOGFILE
 
 Exit: 0 at-or-below every baseline, 1 a count rose, 2 the run is void (the
-crate never got linted, or it failed to build for a reason that is not a lint).
+crate, or one of the target kinds asked for, never got linted, or it failed to
+build for a reason that is not a lint).
 """
 
 from __future__ import annotations
@@ -88,10 +103,35 @@ def matches_package(record: dict, package: str) -> bool:
 
 
 
+# Cargo's name for the target that is a package's build script.
+BUILD_SCRIPT_KIND = "custom-build"
+
+# Every kind cargo reports for a library target. `--lib` selects the package's
+# library whatever its crate types are, so they all answer to "lib".
+_LIBRARY_KINDS = {"lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"}
+
+
+def _kinds(record: dict) -> set:
+    """The target kinds of one cargo record, with library kinds as "lib".
+
+    Empty when the record carries no target: such a record is evidence that
+    cargo touched the package, never that a particular target was linted.
+    """
+    target = record.get("target")
+    if not isinstance(target, dict):
+        return set()
+    kinds = target.get("kind")
+    if not isinstance(kinds, list):
+        return set()
+    return {"lib" if kind in _LIBRARY_KINDS else kind for kind in kinds if isinstance(kind, str)}
+
+
 def score(path: str, package: str) -> dict:
     ran = False
     success = None
     target_seen = False
+    linted = set()  # target kinds whose lint pass is known to have finished
+    build_script_errors = []
     foreign_errors = []
     cargo_errors = []
     findings = []  # (level, code, location, text)
@@ -118,6 +158,9 @@ def score(path: str, package: str) -> dict:
                 continue
             if rec.get("reason") == "compiler-artifact" and matches_package(rec, package):
                 target_seen = True
+                # The artifact is written after the last lint pass over the
+                # target. The build script's artifact is not a linted target.
+                linted |= _kinds(rec) - {BUILD_SCRIPT_KIND}
             if rec.get("reason") != "compiler-message":
                 continue
             msg = rec.get("message") or {}
@@ -131,6 +174,15 @@ def score(path: str, package: str) -> dict:
                 continue
             text = msg.get("message") or ""
             code = (msg.get("code") or {}).get("code")
+            kinds = _kinds(rec)
+            if BUILD_SCRIPT_KIND in kinds:
+                if level == "error":
+                    build_script_errors.append(text)
+            elif level == "error" and code and not _is_rustc_error_code(code):
+                # A lint at `error` severity does not cut the lint pass
+                # short: rustc reports it with the target's other findings
+                # and then withholds the artifact. The target was linted.
+                linted |= kinds
             if code is None and text.startswith(_SUMMARY_PREFIXES):
                 continue
 
@@ -163,6 +215,8 @@ def score(path: str, package: str) -> dict:
         "ran": ran,
         "success": success,
         "target_seen": target_seen,
+        "linted": linted,
+        "build_script_errors": build_script_errors,
         "foreign_errors": foreign_errors,
         "cargo_errors": cargo_errors,
         "parse_errors": parse_errors,
@@ -179,6 +233,14 @@ def main() -> int:
     ap.add_argument("--panics", type=int, required=True)
     ap.add_argument("--arith", type=int, required=True)
     ap.add_argument("--other", type=int, required=True)
+    ap.add_argument(
+        "--expect-kind",
+        action="append",
+        required=True,
+        metavar="KIND",
+        help="a target kind the cargo arguments ask for (lib, bin); repeat for each. "
+        "The run is void unless every one of them was linted.",
+    )
     ap.add_argument("--show", type=int, default=12, help="max sites to print per signal")
     ap.add_argument("logfile")
     args = ap.parse_args()
@@ -202,6 +264,16 @@ def main() -> int:
     if not r["target_seen"]:
         print(f"  DID NOT RUN — no diagnostic or artifact for `{args.pkg}`.")
         return 2
+
+    # Cargo compiles and runs a package's build script before any target of
+    # the package. When it does not compile, the records that name the
+    # package are the build script's alone, and counting them would report a
+    # baseline for targets that were never compiled.
+    if r["build_script_errors"]:
+        print("  BUILD FAILURE — the package's build script did not compile; no target was linted.")
+        for text in r["build_script_errors"][: args.show]:
+            print(f"    {text}")
+        return 2
     if r["parse_errors"] or r["foreign_errors"] or r["cargo_errors"]:
         print("  BUILD FAILURE — malformed diagnostics or a dependency/Cargo error prevents scoring.")
         return 2
@@ -218,6 +290,18 @@ def main() -> int:
         print("  BUILD FAILURE (not a lint finding):")
         for _lvl, code, loc, text in r["broken"][: args.show]:
             print(f"    {code} {loc}  {text}")
+        return 2
+
+    # Every target kind the caller asked cargo for must have been linted. A
+    # kind that is missing was not measured, whatever the other kinds say.
+    expected = {"lib" if kind in _LIBRARY_KINDS else kind for kind in args.expect_kind}
+    if BUILD_SCRIPT_KIND in expected or "" in expected:
+        print("  DID NOT RUN — `--expect-kind` names a target kind that is never a linted target.")
+        return 2
+    missing = sorted(expected - r["linted"])
+    if missing:
+        print(f"  DID NOT RUN — target kind(s) not linted: {', '.join(missing)}.")
+        print("  The findings of the kinds that were linted are not a measurement of the package.")
         return 2
 
     rose = False
