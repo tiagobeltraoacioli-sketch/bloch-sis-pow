@@ -106,14 +106,23 @@ fn the_memory_of_refused_envelopes_agrees_with_a_plain_list_under_any_order_of_w
 // ---------------------------------------------------------------------------
 
 /// The transition refuses a block that is run on a state other than its
-/// parent's own post-state, and the memories would see that refusal as one
-/// the block id fixes. So they rest on every run being made on the
-/// parent's own post-state, which is the case at each of their write sites.
+/// parent's own post-state. Such a refusal, and the two that say the body
+/// is not the header's, are a class of their own (`BlockFailure::NoVerdict`)
+/// and not a refusal the block id fixes: neither memory is written from
+/// one. The memories still rest on every run being made on the parent's own
+/// post-state, which is the case at each of their write sites.
 #[test]
-fn a_run_on_a_state_that_is_not_the_parents_own_is_a_refusal_the_block_id_fixes() {
-    assert_eq!(BlockFailure::of(&TransitionError::WrongParent), BlockFailure::Block);
-    assert_eq!(BlockFailure::of(&TransitionError::BodyRootMismatch), BlockFailure::Block);
-    assert_eq!(BlockFailure::of(&TransitionError::AttestationRootMismatch), BlockFailure::Block);
+fn a_run_on_a_state_that_is_not_the_parents_own_is_no_verdict_on_the_block() {
+    // The class a memory is written from.
+    let a_refusal_the_block_id_fixes = BlockFailure::Block;
+    for err in [
+        TransitionError::WrongParent,
+        TransitionError::BodyRootMismatch,
+        TransitionError::AttestationRootMismatch,
+    ] {
+        assert_eq!(BlockFailure::of(&err), BlockFailure::NoVerdict, "{err:?}");
+        assert_ne!(BlockFailure::of(&err), a_refusal_the_block_id_fixes, "{err:?}");
+    }
 
     let _clock = validator_lifecycle::clock_at(8);
     let t = on_head();
@@ -123,7 +132,8 @@ fn a_run_on_a_state_that_is_not_the_parents_own_is_a_refusal_the_block_id_fixes(
     let child = built_on(&t.engine, &t.next, id_of(&t.next));
     match t.engine.transition_judged(&state_of_the_parent, &child) {
         Err((failure, why)) => {
-            assert_eq!(failure, BlockFailure::Block);
+            assert_eq!(failure, BlockFailure::NoVerdict);
+            assert_ne!(failure, a_refusal_the_block_id_fixes);
             assert!(why.contains("WrongParent"), "refused for the state it was run on: {why}");
         }
         Ok(_) => panic!("a block is not applied to a state that is not its parent's"),

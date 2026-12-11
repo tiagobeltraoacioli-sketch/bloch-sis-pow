@@ -15,6 +15,10 @@
 //!   the block the consensus rules accept;
 //! - the per-duty record, the memory of failed side blocks, and what the
 //!   equivocation watch is shown.
+//!
+//! What no memory of the door is written from: a run that was no verdict on
+//! the block (`BlockFailure::NoVerdict`), because it was made on a state
+//! that is not the parent's or of a body that is not the header's.
 
 use super::*;
 use bloch_pos_committee::transition::root_computations;
@@ -207,4 +211,209 @@ fn the_memory_is_read_for_network_blocks_only_and_trimmed_with_the_record() {
     assert_eq!(source.matches(reads).count(), 1, "read at one place: the block door");
     let writes = "self.refused_on_adoption.remember(";
     assert_eq!(source.matches(writes).count(), 1, "written at one place: a block the head refused to adopt");
+}
+
+// ---------------------------------------------------------------------------
+// Runs that are no verdict on the block.
+// ---------------------------------------------------------------------------
+
+/// What the memories of the door hold: the two memories of refused
+/// envelopes, and the memory of failed side blocks (its queue, its ids, its
+/// refused signatures).
+fn everything_remembered(engine: &Engine) -> (usize, usize, (usize, usize, usize)) {
+    let side = &engine.reorg_anchors.side;
+    (
+        engine.refused_envelopes.len(),
+        engine.refused_on_adoption.len(),
+        (side.failed.len(), side.failed_index.len(), side.failed_signatures.len()),
+    )
+}
+
+/// The refusals that say what a run was made on or of, and not what the
+/// block is, are a class of their own, by name. The classes beside it are
+/// the proposer signature (step 7) and everything else.
+#[test]
+fn the_refusals_that_are_no_verdict_on_the_block_are_told_apart_by_name() {
+    use bloch_pos_committee::interfaces::ProposalReject;
+    for err in [
+        TransitionError::WrongParent,
+        TransitionError::BodyRootMismatch,
+        TransitionError::AttestationRootMismatch,
+        TransitionError::TooManyTransactions,
+    ] {
+        assert_eq!(BlockFailure::of(&err), BlockFailure::NoVerdict, "{err:?}");
+    }
+    assert_eq!(
+        BlockFailure::of(&TransitionError::Proposal(ProposalReject::BadSignature)),
+        BlockFailure::ProposerSignature
+    );
+    for err in [
+        TransitionError::NonMonotonicSlot,
+        TransitionError::Proposal(ProposalReject::WrongVersion),
+        TransitionError::CoherenceRootMismatch,
+        TransitionError::Proposal(ProposalReject::NotScheduledProposer),
+        TransitionError::Proposal(ProposalReject::BadRandaoReveal),
+        TransitionError::FinalityRegression,
+        TransitionError::Proposal(ProposalReject::UnknownProposer),
+        TransitionError::Attestation(0),
+        TransitionError::Transaction(0),
+        TransitionError::StateRootMismatch,
+    ] {
+        assert_eq!(BlockFailure::of(&err), BlockFailure::Block, "{err:?}");
+    }
+}
+
+/// The name is not enough for a run on a state that is not the parent's.
+/// The transition compares the slots before it compares the parent: on a
+/// state at or past the block's slot such a run ends in `NonMonotonicSlot`,
+/// and only on an earlier one in `WrongParent`. The class of a run is
+/// therefore read from the state it was made on as well
+/// (`BlockFailure::of_run`), and both are no verdict. On the parent's own
+/// post-state, the slot refusal is a fact about the block.
+#[test]
+fn a_run_on_a_state_that_is_not_the_parents_is_no_verdict_whatever_the_refusal_is_called() {
+    let _clock = validator_lifecycle::clock_at(8);
+    let mut t = on_head();
+    let own = t.engine.state.arc();
+    assert_eq!(*own.head().as_bytes(), t.parent, "fixture: the head's state is the parent's own");
+    let before_it = Arc::new(t.engine.manifest.genesis_state());
+    assert!(before_it.slot() < t.next.header.slot && *before_it.head().as_bytes() != t.parent);
+    assert_eq!(gossip(&mut t.engine, t.next.clone(), 0xC1), Verdict::Accept);
+    let past_it = t.engine.state.arc();
+    assert!(past_it.slot() >= t.next.header.slot && *past_it.head().as_bytes() != t.parent);
+
+    for (state, refusal) in [(&before_it, "WrongParent"), (&past_it, "NonMonotonicSlot")] {
+        match t.engine.transition_judged(state, &t.next) {
+            Err((failure, why)) => {
+                assert!(why.contains(refusal), "refused as {refusal}: {why}");
+                assert_eq!(failure, BlockFailure::NoVerdict, "{refusal} on a state that is not the parent's");
+            }
+            Ok(_) => panic!("a block is not applied to a state that is not its parent's"),
+        }
+    }
+    assert!(t.engine.transition_judged(&own, &t.next).is_ok(), "on its parent's own post-state it passes");
+    assert_eq!(BlockFailure::of_run(&own, &t.parent, &TransitionError::NonMonotonicSlot), BlockFailure::Block);
+    assert_eq!(BlockFailure::of_run(&past_it, &t.parent, &TransitionError::NonMonotonicSlot), BlockFailure::NoVerdict);
+    assert_eq!(BlockFailure::of_run(&past_it, &t.parent, &TransitionError::StateRootMismatch), BlockFailure::NoVerdict);
+}
+
+/// A block whose run was no verdict leaves the store and is remembered
+/// nowhere, whoever ran it: neither memory of refused envelopes and no part
+/// of the memory of failed side blocks is written. Offered afterwards, the
+/// block is judged like one this node has not seen.
+#[test]
+fn a_run_that_is_no_verdict_removes_the_block_and_writes_no_memory() {
+    let _clock = validator_lifecycle::clock_at(8);
+    for remembered_by_id_by_the_caller in [false, true] {
+        let mut t = on_head();
+        let id = id_of(&t.next);
+        t.engine.blocks.insert(id, t.next.clone());
+        let before = everything_remembered(&t.engine);
+        t.engine.side_block_failed(id, BlockFailure::NoVerdict, remembered_by_id_by_the_caller);
+        assert!(!t.engine.blocks.contains_key(&id), "removed, as any block that was run and not applied");
+        assert_eq!(everything_remembered(&t.engine), before, "no memory is written");
+        assert_eq!(gossip(&mut t.engine, t.next.clone(), 0xC1), Verdict::Accept);
+        assert!(*t.engine.head_id().as_bytes() == id, "and the block is adopted when it is offered");
+    }
+}
+
+/// A stored envelope whose body is not the one its header commits to. The
+/// door refuses such an envelope before it stores anything, so this one is
+/// put in the store by hand. The head runs it, the run is no verdict on the
+/// block (the body's transactions, its votes, or bytes that do not decode),
+/// it is removed, and nothing is remembered: the block with its own body is
+/// then stored and adopted.
+#[test]
+fn a_stored_envelope_whose_body_is_not_its_headers_is_removed_by_the_head_and_remembered_nowhere() {
+    for other_body in ["transactions", "votes", "bytes that do not decode"] {
+        let _clock = validator_lifecycle::clock_at(8);
+        let mut t = on_head();
+        let id = id_of(&t.next);
+        let mut envelope = t.next.clone();
+        match other_body {
+            "transactions" => envelope.body.transactions = accepted(&t, 0x51).body.transactions,
+            "votes" => {
+                envelope.body.attestations = vec![forkchoice_tests::attest(0, envelope.header.slot, t.parent)];
+            }
+            _ => envelope.body.transactions = vec![vec![0xFF; 3]],
+        }
+        assert_eq!(id_of(&envelope), id, "fixture: the block id is the header's");
+        assert!(
+            envelope.body.transactions != t.next.body.transactions || envelope.body.attestations != t.next.body.attestations,
+            "fixture: another body"
+        );
+        assert_eq!(gossip(&mut t.engine, envelope.clone(), 0xC1), Verdict::Reject, "{other_body}: refused at the door");
+        assert!(!t.engine.blocks.contains_key(&id));
+
+        t.engine.blocks.insert(id, envelope);
+        let before = everything_remembered(&t.engine);
+        t.engine.advance();
+        assert!(!t.engine.blocks.contains_key(&id), "{other_body}: run by the head and removed");
+        assert_eq!(*t.engine.head_id().as_bytes(), t.parent);
+        assert_eq!(everything_remembered(&t.engine), before, "{other_body}: no memory is written");
+
+        assert_eq!(gossip(&mut t.engine, t.next.clone(), 0xC2), Verdict::Accept, "{other_body}");
+        assert!(*t.engine.head_id().as_bytes() == id, "{other_body}: the block with its own body is adopted");
+    }
+}
+
+/// The same above the count, at the door: a state that is not the parent's,
+/// filed under the parent's id, as a fault of this node would file it. The
+/// block is run on it at every offer and nothing is remembered from those
+/// runs. With the parent's own post-state at hand again the envelope is run
+/// once more, refused for what it is, and remembered from then on.
+#[test]
+fn a_run_above_the_count_on_a_state_that_is_not_the_parents_is_remembered_nowhere() {
+    let _clock = validator_lifecycle::clock_at(64);
+    let (mut engine, _dir, tip, side) = held_head_with_side_branch(2);
+    fold(&mut engine, 500);
+    let parent = side[1];
+    assert!(engine.exact_parent_state(&parent).is_some(), "fixture: the side tip's own post-state is retained");
+    let like = engine.blocks[&parent].clone();
+    assert!(engine.genesis_validator_indices.contains(&like.header.proposer_index), "fixture: a counted duty");
+    let header = |engine: &Engine, tag: u8| {
+        let mut env = built_on(engine, &like, parent);
+        env.header.state_root = [tag; 32];
+        signed(engine, env)
+    };
+    for tag in [0x01, 0x02] {
+        let within = header(&engine, tag);
+        assert_eq!(gossip(&mut engine, within, 0xC1), Verdict::Accept, "fixture: the count is taken");
+    }
+    let above = header(&engine, 0x03);
+    let above_id = id_of(&above);
+    let before = everything_remembered(&engine);
+    let runs_before = judgements_above_the_duty_count();
+    let mut runs = 0;
+
+    let past_it = engine.state.arc();
+    let before_it = Arc::new(engine.manifest.genesis_state());
+    for (not_the_parents, refusal) in [(past_it, "NonMonotonicSlot"), (before_it, "WrongParent")] {
+        assert!(
+            matches!(
+                engine.transition_judged(&not_the_parents, &above),
+                Err((BlockFailure::NoVerdict, why)) if why.contains(refusal)
+            ),
+            "fixture: on this state the transition answers {refusal}"
+        );
+        engine.recent_states.retain(|(id, _)| *id != parent);
+        engine.recent_states.push_back((parent, not_the_parents));
+        for offer in 0..3 {
+            assert_eq!(gossip(&mut engine, above.clone(), 0xC2), Verdict::Ignore, "{refusal}, offer {offer}");
+            runs += 1;
+            assert_eq!(judgements_above_the_duty_count() - runs_before, runs, "{refusal}: run at every offer");
+            assert!(!engine.blocks.contains_key(&above_id));
+            assert_eq!(everything_remembered(&engine), before, "{refusal}: no memory is written");
+        }
+    }
+
+    // The parent's own post-state again (the side-branch validation's).
+    engine.recent_states.retain(|(id, _)| *id != parent);
+    assert!(engine.exact_parent_state(&parent).is_some_and(|state| *state.head().as_bytes() == parent));
+    assert_eq!(gossip(&mut engine, above.clone(), 0xC3), Verdict::Ignore);
+    assert_eq!(judgements_above_the_duty_count() - runs_before, runs + 1, "run on its parent's own post-state");
+    assert!(engine.refused_envelopes.contains(&above_id, &above.proposer_sig), "refused for what it is: remembered");
+    assert_eq!(gossip(&mut engine, above.clone(), 0xC4), Verdict::Ignore);
+    assert_eq!(judgements_above_the_duty_count() - runs_before, runs + 1, "and not run again");
+    assert_eq!(*engine.head_id().as_bytes(), tip);
 }

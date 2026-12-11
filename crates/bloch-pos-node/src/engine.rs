@@ -1219,6 +1219,11 @@ const SIDE_FAILED_SIGNATURES_PER_ID: usize = 4;
 /// answers `ProposalReject::BadSignature` and nothing else for a signature
 /// that does not verify. Every other refusal is therefore reached, or not,
 /// whatever the signature is.
+///
+/// That holds for a run on the parent's own post-state, of the body the
+/// header commits to. A run that was not such a run is told apart
+/// ([`BlockFailure::NoVerdict`], [`BlockFailure::of_run`]) instead of
+/// being ruled out by the argument that no caller makes one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BlockFailure {
     /// Refused for something the block id fixes (the header, the body it
@@ -1228,16 +1233,56 @@ enum BlockFailure {
     /// on the parent's own post-state. Another envelope with the same id
     /// may pass.
     ProposerSignature,
+    /// The run says nothing about the block: it was made on a state that is
+    /// not the parent's, or of a body that is not known to be the one the
+    /// header commits to. The same block on its parent's state, with its
+    /// own body, may pass. Nothing is remembered from such a run, about
+    /// the id or about the envelope.
+    NoVerdict,
 }
 
 impl BlockFailure {
+    /// The class of the refusal `err`, by its name.
+    ///
+    /// No verdict on the block, by name:
+    ///
+    /// - `WrongParent`: the state is not the parent's;
+    /// - `BodyRootMismatch`, `AttestationRootMismatch`: the body is not the
+    ///   one the header commits to;
+    /// - `TooManyTransactions`: the one refusal that reads the body and is
+    ///   reached before the body is compared with the header, so it may
+    ///   have counted a body that is not the header's.
+    ///
+    /// Every other refusal either reads no body (the slot, the version) or
+    /// follows the transition's own comparison of the body with the
+    /// header's roots.
     fn of(err: &TransitionError) -> Self {
         match err {
             TransitionError::Proposal(bloch_pos_committee::interfaces::ProposalReject::BadSignature) => {
                 Self::ProposerSignature
             }
+            TransitionError::WrongParent
+            | TransitionError::BodyRootMismatch
+            | TransitionError::AttestationRootMismatch
+            | TransitionError::TooManyTransactions => Self::NoVerdict,
             _ => Self::Block,
         }
+    }
+
+    /// The class of the refusal `err` of a run, on `pre`, of a block whose
+    /// header names `parent`.
+    ///
+    /// A run on a state whose head is not `parent` is no verdict whatever
+    /// the refusal is called. The transition compares the slots before it
+    /// compares the parent, so on a state at or past the block's slot such
+    /// a run ends in `NonMonotonicSlot`, not in `WrongParent`: the name
+    /// alone does not tell. Compared here, the same way the transition
+    /// compares it.
+    fn of_run(pre: &CommittedState, parent: &[u8; 32], err: &TransitionError) -> Self {
+        if pre.head().as_bytes() != parent {
+            return Self::NoVerdict;
+        }
+        Self::of(err)
     }
 }
 
@@ -2005,7 +2050,10 @@ const REFUSED_ENVELOPES_REMEMBERED: usize = 1_024;
 /// run (its parent's state not at hand, its slot ahead of the clock, its
 /// parent unknown, no place open for it); another envelope with the same id
 /// (another proposer signature may be the one the transition accepts); an
-/// envelope whose body does not match its header.
+/// envelope whose body does not match its header; an envelope whose run
+/// was no verdict on it ([`BlockFailure::NoVerdict`]: made on a state that
+/// is not its parent's, or of a body that is not its header's), excluded
+/// by name at both places an entry is written.
 ///
 /// **Bounds.** At most [`REFUSED_ENVELOPES_REMEMBERED`] entries; a new one
 /// pushes out the oldest; entries below the finalized floor go with the
@@ -5819,6 +5867,10 @@ impl Engine {
                     // Only this parent ENVELOPE is refused: see the variant.
                     Err((BlockFailure::ProposerSignature, _)) => return DoorKes::DropFailedParentSignature(parent),
                     Err((BlockFailure::Block, _)) => return DoorKes::DropFailedParent(parent),
+                    // The run was no verdict on the parent: nothing is
+                    // removed and nothing remembered. The side-branch
+                    // validation judges the stored parent on its own turn.
+                    Err((BlockFailure::NoVerdict, _)) => return DoorKes::Drop,
                 }
             }
         };
@@ -7032,6 +7084,9 @@ impl Engine {
     /// `do_reorg` do not: what they refuse is remembered as that envelope
     /// only, in [`Self::refused_on_adoption`]). A refused proposer
     /// signature is always remembered, as that envelope and not as the id.
+    /// A run that was no verdict on the block ([`BlockFailure::NoVerdict`])
+    /// is remembered nowhere: the block leaves the store, and offered
+    /// again it is judged again.
     fn side_block_failed(&mut self, id: [u8; 32], failure: BlockFailure, remember_block: bool) {
         if self.canonical.contains(&id) {
             // Never reached: every caller names a block beside the chain.
@@ -7058,6 +7113,9 @@ impl Engine {
                 self.refused_on_adoption.remember(id, &env.proposer_sig, env.header.slot);
             }
             (BlockFailure::Block, None) => {}
+            // Not a verdict on the block: no memory is written, whoever
+            // the caller is.
+            (BlockFailure::NoVerdict, _) => {}
         }
         self.release_parked_envelopes_of(&id);
     }
@@ -7283,8 +7341,16 @@ impl Engine {
         }
         #[cfg(test)]
         JUDGEMENTS_ABOVE_THE_DUTY_COUNT.with(|runs| runs.set(runs.get().saturating_add(1)));
-        if self.transition_judged(&pre, env).is_err() {
-            self.refused_envelopes.remember(id, &env.proposer_sig, env.header.slot);
+        if let Err((failure, _)) = self.transition_judged(&pre, env) {
+            match failure {
+                // The verdict on this envelope, on its parent's own
+                // post-state: known from here on.
+                BlockFailure::Block | BlockFailure::ProposerSignature => {
+                    self.refused_envelopes.remember(id, &env.proposer_sig, env.header.slot);
+                }
+                // Not a verdict on it: not remembered, and not stored.
+                BlockFailure::NoVerdict => {}
+            }
             return false;
         }
         // A place was open before the run and nothing has taken it since.
@@ -8778,7 +8844,8 @@ impl Engine {
             Ok(t) => t,
             Err(e) => {
                 crate::net::rejection_log::emit(crate::net::rejection_log::Class::Block, || eprintln!("apply refused: {e}"));
-                return Err(BlockFailure::Block);
+                // Never compared with the header: see `transition_judged`.
+                return Err(BlockFailure::NoVerdict);
             }
         };
         match self
@@ -8940,7 +9007,7 @@ impl Engine {
                         env.header.slot
                     ));
                 }
-                Err(BlockFailure::of(&err))
+                Err(BlockFailure::of_run(&self.state, &env.header.parent, &err))
             }
         }
     }
@@ -9498,7 +9565,8 @@ impl Engine {
                     // before. A refused proposer signature is remembered
                     // as that envelope, and what is parked under the id is
                     // judged again: see `side_block_failed`.
-                    self.side_block_failed(*env.block_id().as_bytes(), BlockFailure::of(&err), false);
+                    let failure = BlockFailure::of_run(pre, &env.header.parent, &err);
+                    self.side_block_failed(*env.block_id().as_bytes(), failure, false);
                     // The blocks before the offender each passed the full
                     // transition from the fork point. Their attestations are
                     // verified, so their votes count from now on (FC-1) even
@@ -9661,12 +9729,14 @@ impl Engine {
             header: env.header.clone(),
             proposer_sig: env.proposer_sig.clone(),
         };
-        // The body is fixed by the header's roots: undecodable for one
-        // envelope with this id, undecodable for all.
-        let txs = body_transactions(env).map_err(|e| (BlockFailure::Block, e.to_string()))?;
+        // A body that does not decode was never compared with the header
+        // (the transition checks the roots, after this): the run is no
+        // verdict on the block. The door decodes a body before it stores
+        // the block, so a stored block does not come here.
+        let txs = body_transactions(env).map_err(|e| (BlockFailure::NoVerdict, e.to_string()))?;
         self.tr
             .apply_block(pre, &envelope, &env.body.attestations, &txs)
-            .map_err(|e| (BlockFailure::of(&e), format!("{e:?}")))
+            .map_err(|e| (BlockFailure::of_run(pre, &env.header.parent, &e), format!("{e:?}")))
     }
 
     /// Whether the stored block `id` is remembered as failing the
