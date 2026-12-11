@@ -671,7 +671,7 @@ fn main() {
     let host = std::env::var("HOST").unwrap_or_else(|_| "unknown".into());
     let out_dir = std::env::var_os("OUT_DIR").map(PathBuf::from);
     let target_os = std::env::var("CARGO_CFG_TARGET_OS")
-        .expect("Cargo did not provide CARGO_CFG_TARGET_OS to the build script");
+        .unwrap_or_else(|_| panic!("Cargo did not provide CARGO_CFG_TARGET_OS to the build script"));
     let rustc_binary_digest = build_tool_digest(&rustc);
     let cargo_binary_digest = build_tool_digest(&cargo);
     let (rust_sysroot_digest, rust_sysroot_components) = rust_sysroot_digest(&rustc);
