@@ -52,12 +52,23 @@
 //! ([`Engine::cut_below_finalized_latch`]). And a block with a body vote
 //! whose signature field is longer than [`MAX_BODY_VOTE_SIGNATURE_BYTES`]:
 //! no signing mode produces one, so the transition refuses the body on
-//! every branch.
+//! every branch. And a block from the network whose id is in the memory of
+//! failed side blocks ([`Engine::failed_as_a_side_block`]): no envelope with
+//! that id passes the transition, and stored again it would hold a place
+//! and not be judged again. (An id the head refused is answered by the door
+//! itself, from the memory by block id, before the room is asked.)
 //!
 //! **What leaves with a refused block.** When the transition refuses a
 //! stored block for something its block id fixes, the blocks stored above
 //! it leave with it ([`Engine::drop_stored_descendants_of_refused`]): each
 //! of them names it as an ancestor, and no envelope with that id passes.
+//! Whoever ran the block: the side-branch validation, the head
+//! (`advance`, `do_reorg`) or the door judging a stored parent. A refused
+//! proposer signature ([`BlockFailure::ProposerSignature`]) and a run that
+//! is no verdict on the block ([`BlockFailure::NoVerdict`]) remove nothing
+//! here. None of the blocks that leave is stored again while the refused
+//! block is remembered: the door stores a block only on a parent it holds,
+//! and the refused block is not stored again.
 //!
 //! **Following another branch with the rooms full.** A block that was not
 //! stored is not lost to this node. A block built on it finds no parent, is
@@ -244,6 +255,10 @@ pub(super) struct Unjudged {
     /// Authenticated blocks not stored because a body vote's signature
     /// field is longer than [`MAX_BODY_VOTE_SIGNATURE_BYTES`].
     pub(super) refused_for_vote_signature_length: u64,
+    /// Authenticated blocks from the network not stored because their id
+    /// is in the memory of failed side blocks
+    /// ([`Engine::failed_as_a_side_block`]).
+    pub(super) not_stored_refused_id: u64,
 }
 
 impl Unjudged {
@@ -394,6 +409,35 @@ impl Engine {
         self.height_of(parent).is_some_and(|height| height < floor)
     }
 
+    /// Whether the memory of failed side blocks (`SideValidation::failed`)
+    /// holds the block id `id`: the side-branch validation, or the door
+    /// judging a stored parent, ran a block with that id on the post-state
+    /// of its own parent and the transition refused it for something the id
+    /// fixes ([`BlockFailure::Block`]), so no envelope with the id passes.
+    /// Read here, never written. The memory forgets its oldest entry for a
+    /// new one; a block whose entry is gone is stored and judged once more.
+    pub(super) fn failed_as_a_side_block(&self, id: &[u8; 32]) -> bool {
+        self.reorg_anchors.side.failed_index.contains(id)
+    }
+
+    /// Count and log a block from the network that is not stored because
+    /// its id is in the memory of failed side blocks
+    /// ([`Self::failed_as_a_side_block`]). Returns whether `id` is such a
+    /// block. This node's own block ([`Source::Local`]) is not asked, as
+    /// where the door reads the memory by block id.
+    fn refuses_failed_side_block(&mut self, id: &[u8; 32], src: Source) -> bool {
+        if !src.bounded_by_wall_clock() || !self.failed_as_a_side_block(id) {
+            return false;
+        }
+        let counts = self.blocks.unjudged_mut();
+        counts.not_stored_refused_id = counts.not_stored_refused_id.saturating_add(1);
+        crate::net::rejection_log::emit(crate::net::rejection_log::Class::Block, || eprintln!(
+            "ignore {}: the transition refused a block with this id for something the id fixes",
+            crate::codec::hex8(id),
+        ));
+        true
+    }
+
     /// The room for `env`, which the door authenticated on `judged` under
     /// `authority` and is about to store. `None`: it is not stored (counted
     /// and logged here), and the door answers `Ignore`.
@@ -407,6 +451,9 @@ impl Engine {
         let id = *env.block_id().as_bytes();
         let parent = env.header.parent;
         if self.refuses_body_vote_length(&id, env) {
+            return None;
+        }
+        if self.refuses_failed_side_block(&id, src) {
             return None;
         }
         let bytes = retained_bytes(env);
@@ -514,12 +561,14 @@ impl Engine {
     /// ancestor, and no envelope with that id passes the transition.
     ///
     /// Called BEFORE the block itself is removed (its header and body are
-    /// read here). Nothing is removed unless all of this holds:
+    /// read here), by every caller that hands a refused stored block to
+    /// `side_block_failed`. Nothing is removed unless all of this holds:
     ///
     /// - `failure` is [`BlockFailure::Block`]. A refused proposer signature
     ///   is a fact about one envelope: another envelope with the same id
     ///   may pass, and the blocks above it are then blocks above a valid
-    ///   block;
+    ///   block. A run that is no verdict on the block
+    ///   ([`BlockFailure::NoVerdict`]) says nothing about the id either;
     /// - the run was made on the post-state of the block's own parent:
     ///   `run_on` when the caller holds the state it ran on, otherwise the
     ///   state this node keeps under the parent's id
@@ -595,5 +644,6 @@ impl Engine {
             &NODE.blocks_refused_for_vote_signature_length_total,
             unjudged.refused_for_vote_signature_length,
         );
+        NodeMetrics::set(&NODE.side_blocks_not_stored_refused_id_total, unjudged.not_stored_refused_id);
     }
 }

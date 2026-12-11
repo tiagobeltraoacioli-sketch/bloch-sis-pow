@@ -6932,9 +6932,9 @@ impl Engine {
         // The transition has not judged this block. It is stored if there is
         // room for one more such block (`side_store_budget`), or if its
         // parent is the head, which judges it in this call. Otherwise, or if
-        // it is one of the two kinds that module does not store, it is not
-        // stored: the equivocation watch and the watches of this node's own
-        // key are shown it all the same, and the answer is `Ignore`.
+        // it is of a kind that module does not store, it is not stored: the
+        // equivocation watch and the watches of this node's own key are
+        // shown it all the same, and the answer is `Ignore`.
         let Some(room) = self.room_for_unjudged(&env, src, &judged_state, &authenticated_authority) else {
             self.observe_proposer_equivocation(&env);
             self.note_own_signature(
@@ -8008,6 +8008,12 @@ impl Engine {
                 let mut progressed = false;
                 for env in &branch {
                     if let Err(failure) = self.apply_canonical_judged(env) {
+                        // The blocks stored above a block refused for what
+                        // its id fixes leave with it (`side_store_budget`).
+                        // The run was on the head's state, which a refusal
+                        // leaves as it was.
+                        let run_on = self.state.arc();
+                        self.drop_stored_descendants_of_refused(env.block_id().as_bytes(), failure, Some(&*run_on));
                         // Removed. What is remembered of it, and that
                         // what is parked under the id is judged again:
                         // see `side_block_failed`.
@@ -9749,6 +9755,9 @@ impl Engine {
                     // parked under the id is judged again: see
                     // `side_block_failed`.
                     let failure = BlockFailure::of_run(pre, &env.header.parent, &err);
+                    // The blocks stored above a block refused for what its
+                    // id fixes leave with it (`side_store_budget`).
+                    self.drop_stored_descendants_of_refused(env.block_id().as_bytes(), failure, Some(pre));
                     self.side_block_failed(*env.block_id().as_bytes(), failure, false);
                     // The blocks before the offender each passed the full
                     // transition from the fork point. Their attestations are

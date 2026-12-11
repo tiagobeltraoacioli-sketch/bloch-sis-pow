@@ -3,8 +3,9 @@
 //! The room for stored side blocks the transition has not judged
 //! (`side_store_budget`): what a proposer key, a configured peer and the
 //! whole store hold; what ends a charge; what is not stored at all; what
-//! leaves with a refused block; the bound on a body vote's signature field;
-//! and a node whose shared room is full following a heavier branch.
+//! leaves with a refused block, whoever ran it; the bound on a body vote's
+//! signature field; and a node whose shared room is full following a
+//! heavier branch.
 
 use super::*;
 use side_store_budget::{
@@ -1042,9 +1043,10 @@ fn with_room_to_spare_every_authenticated_block_is_stored_and_accepted() {
             unjudged.not_stored_for_room,
             unjudged.not_stored_below_finality,
             unjudged.removed_with_refused_ancestor,
-            unjudged.refused_for_vote_signature_length
+            unjudged.refused_for_vote_signature_length,
+            unjudged.not_stored_refused_id
         ),
-        (0, 0, 0, 0)
+        (0, 0, 0, 0, 0)
     );
     assert_the_ledger_is_the_store(&engine, &side);
     assert_eq!(*engine.head_id().as_bytes(), tip);
@@ -1152,6 +1154,74 @@ fn a_block_on_a_canonical_parent_below_the_finality_latch_is_not_stored() {
     assert_eq!(*engine.head_id().as_bytes(), tip);
 }
 
+/// A block from the network whose id is in the memory of failed side
+/// blocks is not stored: not the envelope that was run, not another
+/// signature over its header, from no source. The answer is `Ignore`. The
+/// block that was stored above it is not stored either while its parent is
+/// not held. This node's own block is not asked.
+#[test]
+fn a_block_in_the_memory_of_failed_side_blocks_is_not_stored_when_it_is_offered_again() {
+    let _clock = validator_lifecycle::clock_at(64);
+    let (mut engine, _dir, tip, side) = held_head_with_side_branch(1);
+    let like = engine.blocks.get(&side[0]).cloned().expect("stored by the fixture");
+    let (parent, slot) = (like.header.parent, like.header.slot);
+    outside_the_genesis_set(&mut engine);
+    let not_stored = |engine: &Engine| engine.blocks.unjudged().not_stored_refused_id;
+
+    let refused = refused_at(&engine, &like, parent, slot, 1, 0);
+    let above = refused_at(&engine, &like, id_of(&refused), slot + 1, 2, 0);
+    let (refused_id, above_id) = (id_of(&refused), id_of(&above));
+    assert_eq!(gossip(&mut engine, refused.clone(), 0xD1), Verdict::Accept);
+    assert_eq!(gossip(&mut engine, above.clone(), 0xD1), Verdict::Accept);
+    assert_eq!(not_stored(&engine), 0);
+    fold(&mut engine, 64);
+    assert!(engine.failed_as_a_side_block(&refused_id), "fixture: the side-branch validation refused it");
+    assert!(!engine.refused_blocks.contains(&refused_id), "fixture: and the memory by block id does not hold it");
+    assert!(!engine.blocks.contains_key(&refused_id) && !engine.blocks.contains_key(&above_id));
+    let stored = engine.blocks.len();
+
+    // The envelope that was run, from gossip, from a peer that is not
+    // configured and from a configured peer.
+    assert_eq!(gossip(&mut engine, refused.clone(), 0xD2), Verdict::Ignore);
+    assert_eq!(engine.ingest_from_judged(refused.clone(), Source::Requested(Some([0xD3; 32]))), Verdict::Ignore);
+    assert_eq!(directed(&mut engine, refused.clone(), 0xC1), Verdict::Ignore);
+    assert_eq!(not_stored(&engine), 3);
+    // Another signature over the same header.
+    let signed_again = signed(&engine, refused.clone());
+    assert_eq!(id_of(&signed_again), refused_id);
+    assert_ne!(signed_again.proposer_sig, refused.proposer_sig, "fixture: another envelope with the block id");
+    assert_eq!(gossip(&mut engine, signed_again, 0xD4), Verdict::Ignore);
+    assert_eq!(not_stored(&engine), 4);
+    assert_eq!(engine.blocks.len(), stored, "nothing was stored");
+    assert_eq!(engine.blocks.unjudged().in_all(), Held::default());
+
+    // The block that was stored above it, and then the block again.
+    assert_eq!(gossip(&mut engine, above.clone(), 0xD5), Verdict::Ignore);
+    while engine.release_orphan_turn() {}
+    assert_eq!(gossip(&mut engine, refused.clone(), 0xD6), Verdict::Ignore);
+    while engine.release_orphan_turn() {}
+    fold(&mut engine, 64);
+    assert!(!engine.blocks.contains_key(&refused_id) && !engine.blocks.contains_key(&above_id));
+    assert_eq!(engine.blocks.len(), stored, "nothing was stored");
+    assert_eq!(*engine.head_id().as_bytes(), tip);
+
+    // The rule is the room's, asked where a block would be stored: of a
+    // block from the network, not of this node's own.
+    let state = engine.state.arc();
+    let asked = not_stored(&engine);
+    assert!(engine.room_for_unjudged(&refused, Source::Gossip(None), &state, &[0u8; 32]).is_none());
+    assert_eq!(not_stored(&engine), asked + 1);
+    assert!(matches!(
+        engine.room_for_unjudged(&refused, Source::Local, &state, &[0u8; 32]),
+        Some(Room::Placed(_))
+    ));
+    assert_eq!(not_stored(&engine), asked + 1, "this node's own block is not asked");
+    // A block whose id the memory does not hold has room.
+    let other = refused_at(&engine, &like, parent, slot, 3, 0);
+    assert!(engine.room_for_unjudged(&other, Source::Gossip(None), &state, &[0u8; 32]).is_some());
+    assert_the_ledger_is_the_store(&engine, &[]);
+}
+
 // ---------------------------------------------------------------------------
 // What leaves with a refused block.
 // ---------------------------------------------------------------------------
@@ -1220,6 +1290,10 @@ fn the_blocks_above_stay_unless_the_refusal_is_one_the_block_id_fixes() {
     let ids = build(&mut engine, 1);
     engine.drop_stored_descendants_of_refused(&ids[0], BlockFailure::ProposerSignature, Some(&*head_state));
     assert!(stays(&engine, &ids), "refused for its proposer signature");
+
+    // A run that is no verdict on the block.
+    engine.drop_stored_descendants_of_refused(&ids[0], BlockFailure::NoVerdict, Some(&*head_state));
+    assert!(stays(&engine, &ids), "a run that is no verdict on the block");
 
     // A run on a state that is not the parent's.
     engine.drop_stored_descendants_of_refused(&ids[0], BlockFailure::Block, Some(&another_state));
@@ -1327,6 +1401,117 @@ fn the_blocks_stored_above_a_parent_the_door_runs_and_refuses_leave_with_it() {
     assert!(!engine.blocks.contains_key(&child_id));
     assert_eq!(engine.blocks.unjudged().removed_with_refused_ancestor, 2);
     assert_eq!(*engine.head_id().as_bytes(), head);
+}
+
+/// The head does the same. A stored chain that extends the head is run
+/// block by block; when the transition refuses one of them for something
+/// its id fixes, the blocks stored above it leave with it. A refused
+/// proposer signature, and a run that is no verdict on the block, remove
+/// the one block and leave what is stored above it.
+#[test]
+fn the_blocks_stored_above_a_block_the_head_refuses_leave_with_it() {
+    let _clock = validator_lifecycle::clock_at(64);
+    let (mut engine, _dir, next) = engine_and_next_block();
+    let tip = *engine.head_id().as_bytes();
+    let slot = next.header.slot;
+    let removed_with_it = |engine: &Engine| engine.blocks.unjudged().removed_with_refused_ancestor;
+    // Stored without the door, which has the head run a block on the head
+    // in the same call.
+    let store = |engine: &mut Engine, chain: Vec<BlockEnvelope>| -> Vec<[u8; 32]> {
+        chain
+            .into_iter()
+            .map(|env| {
+                let id = id_of(&env);
+                engine.blocks.insert(id, env);
+                id
+            })
+            .collect()
+    };
+
+    // The header the consensus rules accept, under a signature of another
+    // key: the transition refuses the proposer signature.
+    let mut twin = next.clone();
+    twin.proposer_sig = other_key_signature(&twin.header.proposal_signing_root());
+    let above = refused_at(&engine, &next, id_of(&twin), slot + 1, 1, 0);
+    let ids = store(&mut engine, vec![twin.clone(), above]);
+    engine.advance();
+    assert!(!engine.blocks.contains_key(&ids[0]), "the envelope the head refused is removed");
+    assert!(
+        engine.reorg_anchors.side.signature_failed(&ids[0], &twin.proposer_sig),
+        "fixture: refused for its proposer signature"
+    );
+    assert!(engine.blocks.contains_key(&ids[1]), "what is stored above it stays");
+    assert_eq!(removed_with_it(&engine), 0);
+    engine.blocks.remove(&ids[1]).expect("stored");
+
+    // A stored body the header does not name: the run is no verdict on the
+    // block.
+    let mut other_body = refused_at(&engine, &next, tip, slot, 2, 0);
+    let mut vote = forkchoice_tests::attest(0, slot, tip);
+    vote.data.target_epoch = epoch_of(slot);
+    other_body.body.attestations.push(vote);
+    let above = refused_at(&engine, &next, id_of(&other_body), slot + 1, 3, 0);
+    let ids = store(&mut engine, vec![other_body, above]);
+    engine.advance();
+    assert!(!engine.blocks.contains_key(&ids[0]), "the envelope the head ran is removed");
+    assert!(!engine.refused_blocks.contains(&ids[0]), "fixture: no verdict on the block");
+    assert!(engine.blocks.contains_key(&ids[1]), "what is stored above it stays");
+    assert_eq!(removed_with_it(&engine), 0);
+    engine.blocks.remove(&ids[1]).expect("stored");
+
+    // A refusal the block id fixes: the two blocks stored above leave with
+    // the block. They were not run, and nothing is remembered of them.
+    let first = refused_at(&engine, &next, tip, slot, 4, 0);
+    let above = refused_at(&engine, &next, id_of(&first), slot + 1, 5, 0);
+    let higher = refused_at(&engine, &next, id_of(&above), slot + 2, 6, 0);
+    let ids = store(&mut engine, vec![first, above, higher]);
+    engine.advance();
+    assert!(engine.refused_blocks.contains(&ids[0]), "fixture: refused by the head for something its id fixes");
+    assert!(ids.iter().all(|id| !engine.blocks.contains_key(id)), "the block and the two above it are gone");
+    assert_eq!(removed_with_it(&engine), 2);
+    assert!(!engine.refused_blocks.contains(&ids[1]) && !engine.refused_blocks.contains(&ids[2]));
+    assert_eq!(*engine.head_id().as_bytes(), tip);
+    assert_the_ledger_is_the_store(&engine, &[]);
+}
+
+/// And so does a reorganisation. A stored branch beside the chain becomes
+/// the heavier one; the head runs it from its fork point; the transition
+/// refuses its first block for something its id fixes: the blocks stored
+/// above that block leave with it, their places are free, and the head is
+/// where it was.
+#[test]
+fn the_blocks_stored_above_a_block_a_reorganisation_refuses_leave_with_it() {
+    let _clock = validator_lifecycle::clock_at(64);
+    let (mut engine, _dir, signers, parent, like) = held_head_with_keys(4);
+    let tip = *engine.head_id().as_bytes();
+
+    // A branch of three on the canonical block at height 1, through the
+    // door, each block by another key.
+    let mut on = parent;
+    let mut ids = Vec::new();
+    for (n, index) in [1u32, 2, 3].into_iter().enumerate() {
+        let env = unjudged_by(key_of(&signers, index), index, &like, on, 4 + n as u64, 700 + n as u32, 0, 0);
+        on = id_of(&env);
+        ids.push(on);
+        assert_eq!(gossip(&mut engine, env, 0xD1), Verdict::Accept);
+    }
+    assert_eq!(engine.blocks.unjudged().in_all().blocks, 3);
+    assert_eq!(*engine.head_id().as_bytes(), tip, "fixture: stored beside the chain");
+
+    // Three of the four validators vote for its tip.
+    for validator in 1..=3 {
+        let vote = forkchoice_tests::attest(validator, 6, ids[2]);
+        engine.pool.insert((vote.validator, vote.data.signing_root()), vote);
+    }
+    assert_eq!(engine.forkchoice_head(), ids[2], "fixture: the stored branch is the heavier one");
+    engine.advance();
+    assert!(engine.refused_blocks.contains(&ids[0]), "fixture: the head ran the branch and refused its first block");
+    assert!(ids.iter().all(|id| !engine.blocks.contains_key(id)), "the block and the two above it are gone");
+    assert_eq!(engine.blocks.unjudged().removed_with_refused_ancestor, 2);
+    assert!(!engine.refused_blocks.contains(&ids[1]) && !engine.refused_blocks.contains(&ids[2]));
+    assert_eq!(engine.blocks.unjudged().in_all(), Held::default(), "their places are free");
+    assert_eq!(*engine.head_id().as_bytes(), tip);
+    assert_the_ledger_is_the_store(&engine, &[]);
 }
 
 // ---------------------------------------------------------------------------

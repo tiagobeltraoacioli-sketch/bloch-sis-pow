@@ -298,6 +298,10 @@ pub struct NodeMetrics {
     /// Authenticated blocks the door did not store because a body vote's
     /// signature field is longer than any signing mode produces.
     pub blocks_refused_for_vote_signature_length_total: AtomicU64,
+    /// Authenticated blocks the door did not store because their block id
+    /// is in the memory of failed side blocks: no envelope with it passes
+    /// the transition.
+    pub side_blocks_not_stored_refused_id_total: AtomicU64,
     /// Network events reserved in the engine queue budget and not yet handled
     /// (`net::QueueBudget`, external audit 2026-09-07 O06). Bounded by
     /// `net::ENGINE_QUEUE_CAP`; sustained at the cap means the engine is not
@@ -395,6 +399,7 @@ impl NodeMetrics {
             side_blocks_not_stored_below_finality_total: AtomicU64::new(0),
             side_blocks_removed_with_refused_ancestor_total: AtomicU64::new(0),
             blocks_refused_for_vote_signature_length_total: AtomicU64::new(0),
+            side_blocks_not_stored_refused_id_total: AtomicU64::new(0),
             net_queue_inflight: AtomicU64::new(0),
             net_queue_bytes: AtomicU64::new(0),
             net_shed_blocks_total: AtomicU64::new(0),
@@ -688,6 +693,12 @@ impl NodeMetrics {
             "counter",
             "Authenticated blocks not stored: a body vote signature field longer than any signing mode produces",
             self.get(&self.blocks_refused_for_vote_signature_length_total),
+        );
+        series(
+            "bloch_pos_side_blocks_not_stored_refused_id_total",
+            "counter",
+            "Authenticated blocks not stored: the transition refused a block with this id for something the id fixes",
+            self.get(&self.side_blocks_not_stored_refused_id_total),
         );
         series(
             "bloch_pos_net_queue_inflight",
@@ -1306,6 +1317,7 @@ mod tests {
             "bloch_pos_side_blocks_not_stored_below_finality_total",
             "bloch_pos_side_blocks_removed_with_refused_ancestor_total",
             "bloch_pos_blocks_refused_for_vote_signature_length_total",
+            "bloch_pos_side_blocks_not_stored_refused_id_total",
             "bloch_pos_last_applied_unix",
             "bloch_pos_net_queue_inflight",
             "bloch_pos_net_queue_bytes",
