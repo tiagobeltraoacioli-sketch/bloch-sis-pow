@@ -1702,6 +1702,9 @@ struct Loop {
     peers_live: Arc<AtomicUsize>,
     /// Per-source share of inbound connections. See [`InboundSources`].
     inbound_sources: InboundSources,
+    /// The addresses this node dials because the operator configured them.
+    /// See [`ConfiguredAddrs`].
+    configured: ConfiguredAddrs,
 }
 
 /// Connections one peer id may hold, both directions together, enforced by
@@ -1740,6 +1743,44 @@ struct InboundSources {
     configured_peers: HashSet<PeerId>,
     by_connection: HashMap<ConnectionId, IpAddr>,
     held: HashMap<IpAddr, usize>,
+}
+
+/// The operator's `--p2p-peer` entries as this node dials them: each address
+/// without its `/p2p/<id>` part, and the peer id when the entry names one.
+///
+/// A dialled connection is recorded as a configured peer's
+/// ([`Loop::note_dialed`], [`Loop::is_configured_peer`]) only when it is a
+/// dial to one of these. This node's own dials are all to configured
+/// addresses, but the swarm also dials on a behaviour's behalf: a sync
+/// request to a peer whose connection has just closed is dialled at the
+/// addresses that peer advertised through identify. A peer reached that way
+/// chose the address itself; it is not one the operator configured.
+#[derive(Default)]
+struct ConfiguredAddrs(Vec<(Multiaddr, Option<PeerId>)>);
+
+impl ConfiguredAddrs {
+    fn new<'a>(configured: impl Iterator<Item = &'a Multiaddr>) -> Self {
+        Self(configured.map(|addr| (without_peer_id(addr), peer_id_of(addr))).collect())
+    }
+
+    /// Whether a connection this node dialled to `address`, which reached
+    /// `peer`, is a dial to a configured peer: `peer` is one an entry
+    /// names, or `address` is that of an entry that names no peer id (the
+    /// operator then configured whoever answers there). The swarm appends
+    /// `/p2p/<id>` to an address when it knows the id, so addresses are
+    /// compared without that part.
+    fn names(&self, address: &Multiaddr, peer: &PeerId) -> bool {
+        let dialled = without_peer_id(address);
+        self.0.iter().any(|(configured, id)| match id {
+            Some(id) => id == peer,
+            None => *configured == dialled,
+        })
+    }
+}
+
+/// `addr` without its `/p2p/<id>` parts.
+fn without_peer_id(addr: &Multiaddr) -> Multiaddr {
+    addr.iter().filter(|part| !matches!(part, libp2p::multiaddr::Protocol::P2p(_))).collect()
 }
 
 /// The source a remote multiaddr is charged to, if it names an IP address.
@@ -1937,10 +1978,11 @@ impl Loop {
         }
     }
 
-    /// Whether `peer` is one this node dialled. The only addresses this node
-    /// dials are the operator's configured peers, so a dialled connection is
-    /// how a configured peer is recognised; the entry goes when the peer's
-    /// last connection closes ([`Self::forget_peer`]).
+    /// Whether `peer` is one this node reached by dialling an address the
+    /// operator configured. Only such a dial is recorded (see
+    /// [`ConfiguredAddrs`]), so the record is how a configured peer is
+    /// recognised; the entry goes when the peer's last connection closes
+    /// ([`Self::forget_peer`]).
     fn is_configured_peer(&self, peer: &PeerId) -> bool {
         self.dialed.values().any(|dialed| dialed == peer)
     }
@@ -2001,6 +2043,7 @@ async fn run_swarm(
             cfg.max_peers,
             cfg.behind_proxy,
         ),
+        configured: ConfiguredAddrs::new(cfg.peers.iter().filter(|a| !cfg.listen.contains(a))),
     };
 
     // `listen_on` only queues a bind. Keep processing every swarm event while
@@ -2325,7 +2368,13 @@ fn handle_swarm_event(
         SwarmEvent::ConnectionEstablished { peer_id, connection_id, ref endpoint, num_established, .. } => {
             connection_diagnostic(|| println!("p2p: connected {peer_id}"));
             if let libp2p::core::ConnectedPoint::Dialer { address, .. } = endpoint {
-                st.note_dialed(address.clone(), peer_id);
+                // Only a dial to an address the operator configured: the
+                // record is what says a peer is a configured one, and the
+                // swarm also dials addresses a peer advertised itself
+                // ([`ConfiguredAddrs`]).
+                if st.configured.names(address, &peer_id) {
+                    st.note_dialed(address.clone(), peer_id);
+                }
             }
             if let libp2p::core::ConnectedPoint::Listener { send_back_addr, .. } = endpoint {
                 // Every dial this node makes is to a configured address, so a
@@ -3672,6 +3721,7 @@ mod tests {
             },
             peers_live: Arc::new(AtomicUsize::new(0)),
             inbound_sources: InboundSources::new(std::iter::empty(), 8, true),
+            configured: ConfiguredAddrs::default(),
         }
     }
 
@@ -4242,6 +4292,99 @@ mod tests {
         st.forget_peer(&configured);
         let after = origin_of(&st, configured);
         assert!(after.directed_block() && !after.configured_peer());
+    }
+
+    /// A dialled connection makes its peer a configured one only when the
+    /// dial was to an address the operator configured. The swarm also dials
+    /// on a behaviour's behalf, at an address the peer advertised itself;
+    /// such a connection is established like any other and leaves no
+    /// record, so its peer has no configured peer's place, no exemption
+    /// from the inbound share and no redial entry.
+    #[test]
+    fn only_a_dial_to_a_configured_address_makes_a_configured_peer() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _enter = runtime.enter();
+        let key = identity::Keypair::generate_ed25519();
+        let named = PeerId::random();
+        let by_address: Multiaddr = "/ip4/192.0.2.10/tcp/30101".parse().unwrap();
+        let by_id: Multiaddr = format!("/ip4/192.0.2.11/tcp/30101/p2p/{named}").parse().unwrap();
+        let own: Multiaddr = "/ip4/192.0.2.1/tcp/30101".parse().unwrap();
+        let (listen, peers) = (vec![own.clone()], vec![by_address.clone(), by_id.clone(), own.clone()]);
+        let cfg = Config { listen: Vec::new(), peers: Vec::new(), data_dir: PathBuf::new(), max_peers: 8, behind_proxy: true, genesis_time_ms: 0, slot_ms: 1_000 };
+        let (mut swarm, _) = build_swarm(&key, &cfg).unwrap();
+        let mut st = test_loop();
+        // As `run_swarm` builds it: the entries this node dials.
+        st.configured = ConfiguredAddrs::new(peers.iter().filter(|a| !listen.contains(a)));
+        let (resp_tx, _resp_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut connections = 0usize;
+        let mut dialled = |st: &mut Loop, peer: PeerId, address: &Multiaddr| {
+            connections += 1;
+            assert!(handle_swarm_event(
+                &mut swarm,
+                st,
+                &resp_tx,
+                SwarmEvent::ConnectionEstablished {
+                    peer_id: peer,
+                    connection_id: ConnectionId::new_unchecked(connections),
+                    endpoint: libp2p::core::ConnectedPoint::Dialer {
+                        address: address.clone(),
+                        role_override: libp2p::core::Endpoint::Dialer,
+                        port_use: libp2p::core::transport::PortUse::Reuse,
+                    },
+                    // Not the peer's first connection: no sync request is made.
+                    num_established: std::num::NonZeroU32::new(2).unwrap(),
+                    concurrent_dial_errors: None,
+                    established_in: Duration::ZERO,
+                },
+            ));
+        };
+
+        // A peer reached at an address it advertised itself.
+        let stranger = PeerId::random();
+        let advertised: Multiaddr = "/ip4/198.51.100.7/tcp/4001".parse().unwrap();
+        dialled(&mut st, stranger, &advertised);
+        dialled(&mut st, stranger, &format!("{advertised}/p2p/{stranger}").parse().unwrap());
+        assert!(!st.is_configured_peer(&stranger), "a dial to an address nobody configured makes no configured peer");
+        assert!(st.dialed.is_empty() && st.dialed_order.is_empty(), "and leaves no record");
+        // This node's own listen address is not an entry it dials.
+        dialled(&mut st, stranger, &own);
+        assert!(!st.is_configured_peer(&stranger));
+
+        // An entry without a peer id: whoever answers at that address, with
+        // or without the `/p2p/<id>` part the swarm appends once it knows it.
+        let answering = PeerId::random();
+        dialled(&mut st, answering, &by_address);
+        assert!(st.is_configured_peer(&answering));
+        assert_eq!(st.dialed.get(&by_address), Some(&answering), "the redial tick finds it under the configured address");
+        let again = PeerId::random();
+        dialled(&mut st, again, &format!("{by_address}/p2p/{again}").parse().unwrap());
+        assert!(st.is_configured_peer(&again));
+        // Another port of the same host is another address.
+        let neighbour = PeerId::random();
+        dialled(&mut st, neighbour, &"/ip4/192.0.2.10/tcp/30102".parse().unwrap());
+        assert!(!st.is_configured_peer(&neighbour));
+
+        // An entry with a peer id: that peer, at whichever address it was
+        // reached; and nobody else at the entry's address.
+        dialled(&mut st, named, &advertised);
+        assert!(st.is_configured_peer(&named), "the operator named this peer");
+        let other = PeerId::random();
+        dialled(&mut st, other, &without_peer_id(&by_id));
+        assert!(!st.is_configured_peer(&other), "the entry names another peer");
+
+        // The record still goes with the peer's last connection.
+        st.forget_peer(&answering);
+        assert!(!st.is_configured_peer(&answering));
+
+        // One site records a dial, and it asks first.
+        let source = include_str!("p2p.rs");
+        let record = [".note_", "dialed(address.clone(), peer_id)"].concat();
+        assert_eq!(source.matches(record.as_str()).count(), 1, "one site records a dialled connection");
+        let guarded =
+            ["if st.configured.names(address, &peer_id) {\n                    st", record.as_str()].concat();
+        assert_eq!(source.matches(guarded.as_str()).count(), 1, "and only under the check");
+        let built = ["configured: ConfiguredAddrs::new(cfg.peers.iter().filter(|a| !cfg.listen.", "contains(a))),"].concat();
+        assert_eq!(source.matches(built.as_str()).count(), 1, "from the entries this node dials");
     }
 
     /// A gossiped block is directed, and a configured peer's block, only
