@@ -400,3 +400,6 @@ fn two_duties_in_a_row_with_every_place_taken_are_held_only_from_a_directed_sour
     assert_eq!(parked_with_id(&t.engine, &third_id), 0);
     assert_eq!(t.engine.rejected_unsigned, 0);
 }
+
+#[path = "duty_count_followup_review_tests.rs"]
+mod followup;
