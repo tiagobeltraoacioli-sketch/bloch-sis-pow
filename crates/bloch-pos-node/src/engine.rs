@@ -12880,14 +12880,14 @@ pub fn run(cfg: Config) -> io::Result<()> {
                             let delivered_on = origin
                                 .mesh_connection()
                                 .map(|connection| (*env.block_id().as_bytes(), connection));
-                            let verdict = engine.ingest_from_judged(
-                                env,
-                                Source::of_network_block(
-                                    origin.directed_block(),
-                                    origin.configured_peer(),
-                                    source,
-                                ),
-                            );
+                            let verdict = match Source::of_network_block(
+                                origin.directed_block(),
+                                origin.configured_peer(),
+                                source,
+                            ) {
+                                Source::Gossip(source) => engine.ingest_judged_from_source(env, source),
+                                src => engine.ingest_from_judged(env, src),
+                            };
                             if let Some((id, connection)) = delivered_on {
                                 engine.note_orphan_deliverer(&id, Some(connection));
                             }
