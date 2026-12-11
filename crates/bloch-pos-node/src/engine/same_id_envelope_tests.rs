@@ -842,3 +842,10 @@ fn a_twin_does_not_replace_a_held_near_future_block() {
         assert_eq!(stored(&engine, &id, &honest, &twin), "the accepted envelope");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Independent review (2026-12-10): orderings and windows not covered above.
+// ---------------------------------------------------------------------------
+
+#[path = "same_id_envelope_review_tests.rs"]
+mod review;
