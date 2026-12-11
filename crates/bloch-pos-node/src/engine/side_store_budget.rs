@@ -1,0 +1,588 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Room for the stored side blocks the state transition has not judged.
+//!
+//! The block door stores a block beside the canonical chain once its
+//! proposer's signature verifies and its body matches its header. Until the
+//! state transition has run it (when the head adopts its branch, or on a
+//! turn of the side-branch validation) the block is *unjudged*: this node
+//! does not know whether the consensus rules accept it. This module says
+//! how many unjudged blocks the store holds, and for whom.
+//!
+//! **What is counted.** A stored block that is not canonical and not marked
+//! validated. It is charged [`retained_bytes`] and one block to one of two
+//! rooms:
+//!
+//! - the **shared** room, at most [`UNJUDGED_BLOCKS_MAX`] blocks and
+//!   [`UNJUDGED_BYTES_MAX`] bytes, of which the blocks of one proposer key
+//!   hold at most [`UNJUDGED_BLOCKS_PER_PROPOSER`] and
+//!   [`UNJUDGED_BYTES_PER_PROPOSER`];
+//! - the room of **configured peers**, for a block that a peer the operator
+//!   configured delivered ([`Source::Directed`]) and the shared room has no
+//!   place for: at most [`UNJUDGED_BLOCKS_FROM_CONFIGURED_PEERS_MAX`] blocks
+//!   and [`UNJUDGED_BYTES_FROM_CONFIGURED_PEERS_MAX`] bytes, of which the
+//!   deliveries of one peer hold at most
+//!   [`UNJUDGED_BLOCKS_PER_CONFIGURED_PEER`] and
+//!   [`UNJUDGED_BYTES_PER_CONFIGURED_PEER`]. No proposer share applies
+//!   there: what a configured peer delivers is bounded by that peer's share,
+//!   whoever signed it, and is untouched by what any key or any other peer
+//!   has sent.
+//!
+//! First come, first held. Nothing is displaced: a block that holds a place
+//! keeps it until it is judged or removed, so an arrival never pushes out a
+//! stored branch, voted for or not. A block there is no room for is not
+//! stored and the door answers `Ignore`, never `Reject`: its sender may be
+//! relaying it in good faith, and whether it is valid is not known.
+//!
+//! **What is not counted.** The canonical chain. Validated blocks (they
+//! passed the transition; the finalized floor removes them). A block whose
+//! parent is the head: the door stores it and the head judges it in the
+//! same call ([`Engine::advance`]). If it is still stored and unjudged when
+//! that call returns it takes a place like any other block, or is removed
+//! ([`Engine::settle_unjudged`]).
+//!
+//! **When a charge ends.** When the block is removed from the store or
+//! marked validated, in [`super::block_inventory::BlockInventory`] itself,
+//! so the ledger cannot drift from the store whichever path removes a
+//! block.
+//!
+//! **What is not stored at all.** A block whose parent is canonical below
+//! the finality latch: adopting it would cut the chain below this node's
+//! finalized checkpoint, which the head refuses
+//! ([`Engine::cut_below_finalized_latch`]).
+//!
+//! **What leaves with a refused block.** When the transition refuses a
+//! stored block for something its block id fixes, the blocks stored above
+//! it leave with it ([`Engine::drop_stored_descendants_of_refused`]): each
+//! of them names it as an ancestor, and no envelope with that id passes.
+//!
+//! **Following another branch with the rooms full.** A block that was not
+//! stored is not lost to this node. A block built on it finds no parent, is
+//! parked as an orphan and makes the node ask the peers it syncs from for
+//! the gap. What a configured peer answers arrives as [`Source::Directed`]
+//! and has the room of configured peers, which gossip cannot fill. Stored
+//! there, the branch is weighed by fork choice and judged by the head like
+//! any stored branch.
+//!
+//! **The sizes.** A slot is 30 seconds, so 512 blocks are more than four
+//! hours of one block per slot, and 128 blocks more than one hour. One
+//! proposer key holds 16 blocks: an honest key proposes once in the slots
+//! it is drawn for. A proposer's byte share holds one block as large as a
+//! producer builds (`p2p::MAX_PROPOSAL_ENVELOPE_BYTES`) and a configured
+//! peer's share holds one envelope as long as a frame may be
+//! (`codec::MAX_FIELD_LEN`), each with its bookkeeping; both are asserted
+//! below.
+
+use super::{derive, BlockEnvelope, BlockFailure, CommittedState, Engine, KeyLookup, Source};
+use sha3::{Digest, Sha3_256};
+use std::collections::HashMap;
+
+type Root = [u8; 32];
+
+/// Unjudged blocks in the shared room.
+pub(super) const UNJUDGED_BLOCKS_MAX: usize = 512;
+/// Bytes ([`retained_bytes`]) of unjudged blocks in the shared room.
+pub(super) const UNJUDGED_BYTES_MAX: usize = 32 * 1024 * 1024;
+/// Unjudged blocks of one proposer key in the shared room.
+pub(super) const UNJUDGED_BLOCKS_PER_PROPOSER: usize = 16;
+/// Bytes of unjudged blocks of one proposer key in the shared room.
+pub(super) const UNJUDGED_BYTES_PER_PROPOSER: usize = 6 * 1024 * 1024;
+/// Unjudged blocks in the room of configured peers.
+pub(super) const UNJUDGED_BLOCKS_FROM_CONFIGURED_PEERS_MAX: usize = 512;
+/// Bytes of unjudged blocks in the room of configured peers.
+pub(super) const UNJUDGED_BYTES_FROM_CONFIGURED_PEERS_MAX: usize = 32 * 1024 * 1024;
+/// Unjudged blocks one configured peer's deliveries hold in that room.
+pub(super) const UNJUDGED_BLOCKS_PER_CONFIGURED_PEER: usize = 128;
+/// Bytes one configured peer's deliveries hold in that room.
+pub(super) const UNJUDGED_BYTES_PER_CONFIGURED_PEER: usize = 16 * 1024 * 1024;
+
+/// Unjudged blocks charged in all: both rooms.
+pub(super) const UNJUDGED_BLOCKS_IN_ALL: usize =
+    UNJUDGED_BLOCKS_MAX + UNJUDGED_BLOCKS_FROM_CONFIGURED_PEERS_MAX;
+/// Bytes of unjudged blocks charged in all: both rooms.
+pub(super) const UNJUDGED_BYTES_IN_ALL: usize =
+    UNJUDGED_BYTES_MAX + UNJUDGED_BYTES_FROM_CONFIGURED_PEERS_MAX;
+
+/// Charged for every stored block beside its encoded length: its entries in
+/// the store's maps and in this ledger. An estimate, not a measurement.
+pub(super) const STORED_BLOCK_OVERHEAD_BYTES: usize = 1024;
+/// Charged for every vote and every transaction of a stored body beside its
+/// encoded length: the vector header and the allocation each one has in
+/// memory and not on the wire. An estimate, not a measurement.
+pub(super) const STORED_ITEM_OVERHEAD_BYTES: usize = 64;
+
+/// The longest signature field of a body vote the block door reads on.
+///
+/// No signing mode produces, and no verification accepts, a validator
+/// signature this long:
+///
+/// - the static hybrid signature is at most
+///   `bloch_pos_committee::kes::HYBRID_SIGNATURE_MAX` bytes (4,775: the
+///   suite header, a 3,309-byte ML-DSA-65 signature and a Falcon-1024
+///   signature of at most 1,462 bytes; the Falcon verifier takes no longer
+///   one);
+/// - a KES signature is at most `bloch_pos_committee::kes::MAX_SIGNATURE_LEN`
+///   bytes (9,053: the leaf key, the leaf signature and the path of the
+///   deepest tree; its decoder takes no longer one).
+///
+/// So a body with a longer one is a body the transition refuses, on every
+/// branch. The bound is several times the longest of them and leaves room
+/// for a longer consensus signature: a signing mode added to the node must
+/// be added to the test that ties this constant to the modes
+/// (`side_store_budget_tests`), which fails if the margin is gone.
+pub(super) const MAX_BODY_VOTE_SIGNATURE_BYTES: usize = 64 * 1024;
+
+// One proposer's share holds a block as large as a producer builds, and one
+// configured peer's share an envelope as long as a frame may be, each with
+// the bookkeeping of a body full of the smallest items: 4,096 votes
+// (`MAX_ATTESTATIONS_PER_BLOCK`) and, for the producer, its 256
+// transactions; for a frame, the 65,536 transactions the codec reads.
+const _: () = assert!(
+    UNJUDGED_BYTES_PER_PROPOSER
+        >= crate::p2p::MAX_GOSSIP_BYTES
+            + STORED_BLOCK_OVERHEAD_BYTES
+            + STORED_ITEM_OVERHEAD_BYTES * (4_096 + 256)
+);
+const _: () = assert!(
+    UNJUDGED_BYTES_PER_CONFIGURED_PEER
+        >= crate::codec::MAX_FIELD_LEN
+            + STORED_BLOCK_OVERHEAD_BYTES
+            + STORED_ITEM_OVERHEAD_BYTES * (4_096 + 65_536)
+);
+const _: () = assert!(UNJUDGED_BYTES_PER_PROPOSER <= UNJUDGED_BYTES_MAX);
+const _: () = assert!(UNJUDGED_BLOCKS_PER_PROPOSER <= UNJUDGED_BLOCKS_MAX);
+const _: () = assert!(UNJUDGED_BYTES_PER_CONFIGURED_PEER <= UNJUDGED_BYTES_FROM_CONFIGURED_PEERS_MAX);
+const _: () = assert!(UNJUDGED_BLOCKS_PER_CONFIGURED_PEER <= UNJUDGED_BLOCKS_FROM_CONFIGURED_PEERS_MAX);
+
+/// What a stored block is charged: its encoded length and the bookkeeping
+/// of the block and of each item of its body.
+pub(super) fn retained_bytes(env: &BlockEnvelope) -> usize {
+    let items = env.body.attestations.len().saturating_add(env.body.transactions.len());
+    crate::codec::encoded_envelope_len(env)
+        .saturating_add(STORED_BLOCK_OVERHEAD_BYTES)
+        .saturating_add(STORED_ITEM_OVERHEAD_BYTES.saturating_mul(items))
+}
+
+/// Whether every body vote of `env` has a signature field no longer than
+/// [`MAX_BODY_VOTE_SIGNATURE_BYTES`].
+pub(super) fn body_vote_signatures_fit(env: &BlockEnvelope) -> bool {
+    env.body.attestations.iter().all(|vote| vote.signature.len() <= MAX_BODY_VOTE_SIGNATURE_BYTES)
+}
+
+/// The room a charge is held in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Place {
+    /// The shared room, under the share of the block's proposer key.
+    Shared,
+    /// The room of configured peers, under the share of the peer that
+    /// delivered the block. Deliveries without a transport identity share
+    /// one.
+    ConfiguredPeer(Option<[u8; 32]>),
+}
+
+/// What one stored unjudged block holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Charge {
+    pub(super) bytes: usize,
+    /// The proposer key the block is counted under
+    /// ([`Engine::unjudged_share_key`]).
+    pub(super) proposer: [u8; 32],
+    pub(super) place: Place,
+}
+
+/// A count of blocks and the bytes they are charged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Held {
+    pub(super) blocks: usize,
+    pub(super) bytes: usize,
+}
+
+impl Held {
+    fn add(&mut self, bytes: usize) {
+        self.blocks = self.blocks.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
+
+    fn sub(&mut self, bytes: usize) {
+        self.blocks = self.blocks.saturating_sub(1);
+        self.bytes = self.bytes.saturating_sub(bytes);
+    }
+
+    /// Whether one more block of `bytes` stays within `blocks` and `cap`.
+    fn has_room(&self, bytes: usize, blocks: usize, cap: usize) -> bool {
+        self.blocks < blocks && self.bytes.checked_add(bytes).is_some_and(|sum| sum <= cap)
+    }
+}
+
+/// The charges of the stored blocks the transition has not judged, and the
+/// counts of what the door did not store. Owned by the store
+/// ([`super::block_inventory::BlockInventory`]), which ends a charge when it
+/// removes the block or marks it validated.
+#[derive(Default)]
+pub(super) struct Unjudged {
+    charged: HashMap<Root, Charge>,
+    shared: Held,
+    by_proposer: HashMap<[u8; 32], Held>,
+    from_configured_peers: Held,
+    by_peer: HashMap<Option<[u8; 32]>, Held>,
+    /// Authenticated blocks not stored because neither room had a place.
+    pub(super) not_stored_for_room: u64,
+    /// Authenticated blocks not stored because their parent is canonical
+    /// below the finality latch.
+    pub(super) not_stored_below_finality: u64,
+    /// Stored blocks removed with an ancestor the transition refused for
+    /// something its id fixes.
+    pub(super) removed_with_refused_ancestor: u64,
+    /// Blocks the door did not read on because a body vote's signature
+    /// field is longer than [`MAX_BODY_VOTE_SIGNATURE_BYTES`].
+    pub(super) refused_for_vote_signature_length: u64,
+}
+
+impl Unjudged {
+    /// The room that has a place for one more block of `bytes` by
+    /// `proposer`, delivered by the configured peer `configured_peer` if
+    /// one delivered it. The shared room first. `None`: no room.
+    pub(super) fn place_for(
+        &self,
+        bytes: usize,
+        proposer: &[u8; 32],
+        configured_peer: Option<Option<[u8; 32]>>,
+    ) -> Option<Place> {
+        let of_proposer = self.by_proposer.get(proposer).copied().unwrap_or_default();
+        if self.shared.has_room(bytes, UNJUDGED_BLOCKS_MAX, UNJUDGED_BYTES_MAX)
+            && of_proposer.has_room(bytes, UNJUDGED_BLOCKS_PER_PROPOSER, UNJUDGED_BYTES_PER_PROPOSER)
+        {
+            return Some(Place::Shared);
+        }
+        let peer = configured_peer?;
+        let of_peer = self.by_peer.get(&peer).copied().unwrap_or_default();
+        (self.from_configured_peers.has_room(
+            bytes,
+            UNJUDGED_BLOCKS_FROM_CONFIGURED_PEERS_MAX,
+            UNJUDGED_BYTES_FROM_CONFIGURED_PEERS_MAX,
+        ) && of_peer.has_room(bytes, UNJUDGED_BLOCKS_PER_CONFIGURED_PEER, UNJUDGED_BYTES_PER_CONFIGURED_PEER))
+        .then_some(Place::ConfiguredPeer(peer))
+    }
+
+    /// Record `charge` for the stored block `id`. A block is charged once:
+    /// a second charge for an id replaces the first.
+    pub(super) fn charge(&mut self, id: Root, charge: Charge) {
+        self.release(&id);
+        match charge.place {
+            Place::Shared => {
+                self.shared.add(charge.bytes);
+                self.by_proposer.entry(charge.proposer).or_default().add(charge.bytes);
+            }
+            Place::ConfiguredPeer(peer) => {
+                self.from_configured_peers.add(charge.bytes);
+                self.by_peer.entry(peer).or_default().add(charge.bytes);
+            }
+        }
+        self.charged.insert(id, charge);
+    }
+
+    /// End the charge of `id`, if it has one.
+    pub(super) fn release(&mut self, id: &Root) -> Option<Charge> {
+        let charge = self.charged.remove(id)?;
+        match charge.place {
+            Place::Shared => {
+                self.shared.sub(charge.bytes);
+                if let Some(held) = self.by_proposer.get_mut(&charge.proposer) {
+                    held.sub(charge.bytes);
+                    if held.blocks == 0 {
+                        self.by_proposer.remove(&charge.proposer);
+                    }
+                }
+            }
+            Place::ConfiguredPeer(peer) => {
+                self.from_configured_peers.sub(charge.bytes);
+                if let Some(held) = self.by_peer.get_mut(&peer) {
+                    held.sub(charge.bytes);
+                    if held.blocks == 0 {
+                        self.by_peer.remove(&peer);
+                    }
+                }
+            }
+        }
+        Some(charge)
+    }
+
+    /// The charge of `id`, if it has one.
+    pub(super) fn charge_of(&self, id: &Root) -> Option<Charge> {
+        self.charged.get(id).copied()
+    }
+
+    /// What the shared room holds.
+    pub(super) fn shared(&self) -> Held {
+        self.shared
+    }
+
+    /// What the room of configured peers holds.
+    pub(super) fn from_configured_peers(&self) -> Held {
+        self.from_configured_peers
+    }
+
+    /// What the blocks of `proposer` hold in the shared room.
+    pub(super) fn of_proposer(&self, proposer: &[u8; 32]) -> Held {
+        self.by_proposer.get(proposer).copied().unwrap_or_default()
+    }
+
+    /// What the deliveries of the configured peer `peer` hold.
+    pub(super) fn of_configured_peer(&self, peer: &Option<[u8; 32]>) -> Held {
+        self.by_peer.get(peer).copied().unwrap_or_default()
+    }
+
+    /// Both rooms together.
+    pub(super) fn in_all(&self) -> Held {
+        Held {
+            blocks: self.shared.blocks.saturating_add(self.from_configured_peers.blocks),
+            bytes: self.shared.bytes.saturating_add(self.from_configured_peers.bytes),
+        }
+    }
+
+    /// The ids that hold a charge.
+    #[cfg(test)]
+    pub(super) fn charged_ids(&self) -> impl Iterator<Item = (&Root, &Charge)> {
+        self.charged.iter()
+    }
+}
+
+/// What the block door found for a block it is about to store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Room {
+    /// A place in one of the rooms: the block is charged as it is stored.
+    Placed(Charge),
+    /// The block's parent is the head. It is stored without a charge and
+    /// judged by the head in the same call; [`Engine::settle_unjudged`]
+    /// then gives it a place, or removes it, if it is still unjudged.
+    OnTheHead { bytes: usize, proposer: [u8; 32] },
+}
+
+impl Engine {
+    /// The proposer key an unjudged block is counted under: the SHA3-256 of
+    /// the static public key that `judged`, the state the door
+    /// authenticated the block's proposer on, registers for the index. It
+    /// is the same in every KES period, so a key has one share however
+    /// long the blocks stay. `authority` (the door's own fingerprint) if
+    /// the state has no key for the index, which the door's authentication
+    /// rules out.
+    pub(super) fn unjudged_share_key(judged: &CommittedState, proposer: u32, authority: &[u8; 32]) -> [u8; 32] {
+        match KeyLookup::pubkey(judged, proposer) {
+            Some(key) => Sha3_256::digest(key).into(),
+            None => *authority,
+        }
+    }
+
+    /// Whether `parent` is a canonical block below the finality latch, so
+    /// that the head refuses every branch that starts on it
+    /// ([`Self::cut_below_finalized_latch`], which also logs each time the
+    /// operator's override changes its answer; this reads the same three
+    /// things and logs nothing).
+    fn parent_is_canonical_below_the_latch(&self, parent: &[u8; 32]) -> bool {
+        if self.finality_rewind_override {
+            return false;
+        }
+        let Some((floor, _)) = self.finalized_latch else { return false };
+        self.height_of(parent).is_some_and(|height| height < floor)
+    }
+
+    /// The room for `env`, which the door authenticated on `judged` under
+    /// `authority` and is about to store. `None`: it is not stored (counted
+    /// and logged here), and the door answers `Ignore`.
+    pub(super) fn room_for_unjudged(
+        &mut self,
+        env: &BlockEnvelope,
+        src: Source,
+        judged: &CommittedState,
+        authority: &[u8; 32],
+    ) -> Option<Room> {
+        let id = *env.block_id().as_bytes();
+        let parent = env.header.parent;
+        let bytes = retained_bytes(env);
+        let proposer = Self::unjudged_share_key(judged, env.header.proposer_index, authority);
+        if parent == *self.head_id().as_bytes() {
+            return Some(Room::OnTheHead { bytes, proposer });
+        }
+        if self.parent_is_canonical_below_the_latch(&parent) {
+            let counts = self.blocks.unjudged_mut();
+            counts.not_stored_below_finality = counts.not_stored_below_finality.saturating_add(1);
+            crate::net::rejection_log::emit(crate::net::rejection_log::Class::Block, || eprintln!(
+                "ignore {}: its parent {} is canonical below this node's finalized checkpoint",
+                crate::codec::hex8(&id),
+                crate::codec::hex8(&parent),
+            ));
+            return None;
+        }
+        match self.place_for_unjudged(bytes, &proposer, src) {
+            Some(place) => Some(Room::Placed(Charge { bytes, proposer, place })),
+            None => {
+                self.note_no_room(&id, env.header.proposer_index, bytes, &proposer);
+                None
+            }
+        }
+    }
+
+    fn place_for_unjudged(&self, bytes: usize, proposer: &[u8; 32], src: Source) -> Option<Place> {
+        let configured_peer = match src {
+            Source::Directed(peer) => Some(peer),
+            Source::Gossip(_) | Source::Requested(_) | Source::Local => None,
+        };
+        self.blocks.unjudged().place_for(bytes, proposer, configured_peer)
+    }
+
+    fn note_no_room(&mut self, id: &[u8; 32], proposer_index: u32, bytes: usize, proposer: &[u8; 32]) {
+        let counts = self.blocks.unjudged_mut();
+        counts.not_stored_for_room = counts.not_stored_for_room.saturating_add(1);
+        let (shared, of_proposer, peers) =
+            (counts.shared(), counts.of_proposer(proposer), counts.from_configured_peers());
+        crate::net::rejection_log::emit(crate::net::rejection_log::Class::Block, || eprintln!(
+            "ignore {}: no room for a block of {bytes} bytes the transition has not judged \
+             (proposer {proposer_index} holds {}/{UNJUDGED_BLOCKS_PER_PROPOSER} blocks, {}/{UNJUDGED_BYTES_PER_PROPOSER} bytes; \
+             shared room {}/{UNJUDGED_BLOCKS_MAX} blocks, {}/{UNJUDGED_BYTES_MAX} bytes; \
+             configured peers {}/{UNJUDGED_BLOCKS_FROM_CONFIGURED_PEERS_MAX} blocks, {}/{UNJUDGED_BYTES_FROM_CONFIGURED_PEERS_MAX} bytes)",
+            crate::codec::hex8(id),
+            of_proposer.blocks,
+            of_proposer.bytes,
+            shared.blocks,
+            shared.bytes,
+            peers.blocks,
+            peers.bytes,
+        ));
+    }
+
+    /// Charge the block `id`, just stored, the place the door found for it.
+    pub(super) fn charge_unjudged(&mut self, id: [u8; 32], room: Room) {
+        if let Room::Placed(charge) = room {
+            self.blocks.charge_unjudged(id, charge);
+        }
+    }
+
+    /// After the head has had its turn ([`Self::advance`]) with a block the
+    /// door stored on the head ([`Room::OnTheHead`]): if the block is still
+    /// stored and the transition has not judged it, it takes a place like
+    /// any other unjudged block; with no room it is removed. Returns
+    /// whether the door goes on with the block (`false`: it was removed
+    /// here, and the door answers `Ignore`).
+    pub(super) fn settle_unjudged(&mut self, id: [u8; 32], room: Room, src: Source, proposer_index: u32) -> bool {
+        let Room::OnTheHead { bytes, proposer } = room else { return true };
+        if !self.blocks.contains_key(&id) || self.blocks.is_validated(&id) || self.canonical.contains(&id) {
+            return true;
+        }
+        match self.place_for_unjudged(bytes, &proposer, src) {
+            Some(place) => {
+                self.blocks.charge_unjudged(id, Charge { bytes, proposer, place });
+                true
+            }
+            None => {
+                self.blocks.remove(&id);
+                self.note_no_room(&id, proposer_index, bytes, &proposer);
+                false
+            }
+        }
+    }
+
+    /// Count and log a block the door does not read on because a body vote
+    /// has a signature field longer than [`MAX_BODY_VOTE_SIGNATURE_BYTES`].
+    /// Returns whether `env` is such a block.
+    pub(super) fn refuses_body_vote_length(&mut self, id: &[u8; 32], env: &BlockEnvelope) -> bool {
+        if body_vote_signatures_fit(env) {
+            return false;
+        }
+        let counts = self.blocks.unjudged_mut();
+        counts.refused_for_vote_signature_length = counts.refused_for_vote_signature_length.saturating_add(1);
+        crate::net::rejection_log::emit(crate::net::rejection_log::Class::Block, || eprintln!(
+            "ignore {}: a body vote has a signature field longer than {MAX_BODY_VOTE_SIGNATURE_BYTES} bytes",
+            crate::codec::hex8(id),
+        ));
+        true
+    }
+
+    /// The stored block `id` is about to be removed because a run of the
+    /// transition refused it (`failure`). If the refusal is one its block
+    /// id fixes, remove the blocks stored above it: each names `id` as an
+    /// ancestor, and no envelope with that id passes the transition.
+    ///
+    /// Called BEFORE the block itself is removed (its header and body are
+    /// read here). Nothing is removed unless all of this holds:
+    ///
+    /// - `failure` is [`BlockFailure::Block`]. A refused proposer signature
+    ///   is a fact about one envelope: another envelope with the same id
+    ///   may pass, and the blocks above it are then blocks above a valid
+    ///   block;
+    /// - the run was made on the post-state of the block's own parent:
+    ///   `run_on` when the caller holds the state it ran on, otherwise the
+    ///   state this node keeps under the parent's id
+    ///   ([`Self::exact_parent_state`]), which is what the door runs a
+    ///   stored parent on. A run on any other state says nothing about the
+    ///   block;
+    /// - the stored body is the one the header's two roots name. A refusal
+    ///   of another body says nothing about the id.
+    ///
+    /// A canonical or validated block is never removed here, nor anything
+    /// above one.
+    pub(super) fn drop_stored_descendants_of_refused(
+        &mut self,
+        id: &[u8; 32],
+        failure: BlockFailure,
+        run_on: Option<&CommittedState>,
+    ) {
+        if failure != BlockFailure::Block || self.canonical.contains(id) {
+            return;
+        }
+        let Some(env) = self.blocks.get(id) else { return };
+        let parent = env.header.parent;
+        let on_the_parents_state = match run_on {
+            Some(pre) => pre.head().as_bytes() == &parent,
+            None => self.exact_parent_state(&parent).is_some_and(|pre| pre.head().as_bytes() == &parent),
+        };
+        if !on_the_parents_state
+            || env.header.attestation_root != derive::attestation_root(&env.body.attestations)
+            || env.header.body_root != derive::body_root(&env.body.transactions)
+        {
+            return;
+        }
+        let mut above: Vec<Root> = self.blocks.children_of(id).to_vec();
+        let mut removed = 0u64;
+        while let Some(next) = above.pop() {
+            if self.canonical.contains(&next) || self.blocks.is_validated(&next) {
+                continue;
+            }
+            above.extend_from_slice(self.blocks.children_of(&next));
+            if self.blocks.remove(&next).is_some() {
+                removed = removed.saturating_add(1);
+            }
+        }
+        if removed > 0 {
+            let counts = self.blocks.unjudged_mut();
+            counts.removed_with_refused_ancestor = counts.removed_with_refused_ancestor.saturating_add(removed);
+            crate::net::rejection_log::emit(crate::net::rejection_log::Class::Block, || eprintln!(
+                "removed {removed} stored block(s) above the refused block {}",
+                crate::codec::hex8(id),
+            ));
+        }
+    }
+
+    /// Mirror the ledger into the node's metrics. Once per turn of the slot
+    /// loop: a handful of atomic stores.
+    pub(super) fn mirror_unjudged_metrics(&self) {
+        use crate::metrics::{NodeMetrics, NODE};
+        let unjudged = self.blocks.unjudged();
+        let all = unjudged.in_all();
+        NodeMetrics::set(&NODE.unjudged_side_blocks, all.blocks as u64);
+        NodeMetrics::set(&NODE.unjudged_side_block_bytes, all.bytes as u64);
+        NodeMetrics::set(
+            &NODE.unjudged_side_blocks_from_configured_peers,
+            unjudged.from_configured_peers().blocks as u64,
+        );
+        NodeMetrics::set(&NODE.side_blocks_not_stored_no_room_total, unjudged.not_stored_for_room);
+        NodeMetrics::set(&NODE.side_blocks_not_stored_below_finality_total, unjudged.not_stored_below_finality);
+        NodeMetrics::set(
+            &NODE.side_blocks_removed_with_refused_ancestor_total,
+            unjudged.removed_with_refused_ancestor,
+        );
+        NodeMetrics::set(
+            &NODE.blocks_refused_for_vote_signature_length_total,
+            unjudged.refused_for_vote_signature_length,
+        );
+    }
+}

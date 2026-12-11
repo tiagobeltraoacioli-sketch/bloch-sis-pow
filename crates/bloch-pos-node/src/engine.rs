@@ -133,6 +133,7 @@ use sha3::{Digest, Sha3_256};
 
 mod block_inventory;
 use block_inventory::BlockInventory;
+mod side_store_budget;
 
 mod validator_lifecycle;
 mod admission;
@@ -6362,6 +6363,7 @@ impl Engine {
                 DoorKes::DropFailedParent(parent) => {
                     // As the side-branch fold does with a block that fails
                     // the transition (it is never canonical or hollow here).
+                    self.drop_stored_descendants_of_refused(&parent, BlockFailure::Block, None);
                     self.side_block_failed(parent, BlockFailure::Block, true);
                     return (Verdict::Ignore, None);
                 }
@@ -6591,6 +6593,14 @@ impl Engine {
             ));
             return (Verdict::Ignore, None);
         }
+        // A body vote whose signature field is longer than any signing mode
+        // produces and any verification accepts
+        // (`side_store_budget::MAX_BODY_VOTE_SIGNATURE_BYTES`): a body the
+        // transition refuses on every branch. Not stored and not parked.
+        // `Ignore`, as for the vote slots above.
+        if self.refuses_body_vote_length(&id, &env) {
+            return (Verdict::Ignore, None);
+        }
         // A block carrying transactions used to be rejected here, because the
         // node had no tx codec and failing closed was the honest response. The
         // codec exists now (`PosTransaction::from_canonical_bytes`), so bytes
@@ -6734,8 +6744,26 @@ impl Engine {
             self.observe_proposer_equivocation(&env);
             return (Verdict::Ignore, None);
         }
+        // The transition has not judged this block. It is stored if there is
+        // room for one more such block (`side_store_budget`), or if its
+        // parent is the head, which judges it in this call. Otherwise it is
+        // not stored: the equivocation watch and the watches of this node's
+        // own key are shown it all the same, and the answer is `Ignore`.
+        let Some(room) = self.room_for_unjudged(&env, src, &judged_state, &authenticated_authority) else {
+            self.observe_proposer_equivocation(&env);
+            self.note_own_signature(
+                proposer_index,
+                crate::slashprot::Published::Proposal { slot: proposer_slot },
+                src.bounded_by_wall_clock(),
+            );
+            if src.bounded_by_wall_clock() {
+                self.note_possible_doppelganger(proposer_index, proposer_slot);
+            }
+            return (Verdict::Ignore, None);
+        };
         self.observe_proposer_equivocation(&env);
         self.blocks.insert(id, env);
+        self.charge_unjudged(id, room);
         self.note_sync_rewind_yield(proposer_slot);
         self.note_own_signature(
             proposer_index,
@@ -6746,6 +6774,11 @@ impl Engine {
             self.note_possible_doppelganger(proposer_index, proposer_slot);
         }
         self.advance();
+        if !self.settle_unjudged(id, room, src, proposer_index) {
+            // Stored on the head, not adopted, not judged, and no room for
+            // it beside the chain: removed.
+            return (Verdict::Ignore, None);
+        }
         // The block is queryable now, so attestations parked on it can be
         // re-run. `advance()` first: an attestation released here votes on
         // fork choice, and it should see the chain the block already moved.
@@ -10082,6 +10115,9 @@ impl Engine {
                             "side-branch candidate {} invalid: {why}",
                             crate::codec::hex8(&id),
                         ));
+                        // The blocks stored above a block refused for what
+                        // its id fixes leave with it (`side_store_budget`).
+                        self.drop_stored_descendants_of_refused(&id, failure, Some(&*state));
                         // Removed, remembered as exactly what failed (the
                         // id, or this envelope's proposer signature), and
                         // the envelopes parked under its id judged again.
@@ -12776,6 +12812,9 @@ pub fn run(cfg: Config) -> io::Result<()> {
             // counter only ever goes up.
             NodeMetrics::set(&NODE.finality_rewinds_refused_total, engine.finality_rewinds_refused);
             NodeMetrics::set(&NODE.rejected_blocks_total, engine.rejected_roots.refused);
+            // Stored side blocks the transition has not judged, and what the
+            // block door did not store (`side_store_budget`).
+            engine.mirror_unjudged_metrics();
             // R3 M-5: the slot-progress signal `/health` corroborates the
             // heartbeat with. `genesis_unix`/`slot_secs` are effectively
             // constants of this manifest; setting them every turn costs one

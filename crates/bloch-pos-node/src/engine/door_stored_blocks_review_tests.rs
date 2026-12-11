@@ -12,8 +12,8 @@
 //! - that one header is one stored envelope;
 //! - that the door reads the key of an index and not the schedule;
 //! - the order in which stored branches are validated and what a refusal
-//!   leaves stored;
-//! - what the finalized floor removes, and when.
+//!   removes;
+//! - what is stored on a parent below the finality latch.
 //!
 //! The fixtures have one proposer (two in one test), a genesis validator.
 //! An index outside the genesis set is modelled as the other tests of this
@@ -22,6 +22,7 @@
 use super::*;
 use bloch_pos_committee::interfaces::ProposalReject;
 use bloch_pos_committee::transition::root_computations;
+use side_store_budget::{MAX_BODY_VOTE_SIGNATURE_BYTES, UNJUDGED_BLOCKS_PER_PROPOSER};
 
 const GOSSIP_BLOCK: verification::VerificationLane = verification::VerificationLane::GossipBlock;
 const VOTE: verification::VerificationLane = verification::VerificationLane::Vote;
@@ -76,14 +77,15 @@ fn held_bytes(engine: &Engine, ids: &[[u8; 32]]) -> usize {
 // What is stored for one duty.
 // ---------------------------------------------------------------------------
 
-/// Every header of one duty that differs is stored with its body, and the
-/// stored size is the sum of what was delivered: the size of a body is its
-/// sender's. The door verifies the proposer's signature of each and no vote
-/// of a body.
+/// A header whose body carries a vote with a signature field of 256 KiB,
+/// longer than any signing mode produces, is not stored: of 24 such headers
+/// of one duty the store holds none. The door verifies the proposer's
+/// signature of each and no vote of a body.
 #[test]
-fn the_store_holds_every_header_of_one_duty_with_its_body_whatever_its_size() {
+fn the_store_holds_no_header_whose_body_vote_has_a_signature_field_of_256_kib() {
     const HEADERS: u8 = 24;
     const FILL: usize = 256 * 1024;
+    const _: () = assert!(FILL > MAX_BODY_VOTE_SIGNATURE_BYTES);
     let _clock = validator_lifecycle::clock_at(64);
     let (mut engine, _dir, tip, side) = held_head_with_side_branch(1);
     let like = engine.blocks.get(&side[0]).cloned().expect("stored by the fixture");
@@ -110,10 +112,18 @@ fn the_store_holds_every_header_of_one_duty_with_its_body_whatever_its_size() {
         );
         delivered += crate::codec::encoded_envelope_len(&env);
         ids.push(id_of(&env));
-        assert_eq!(gossip(&mut engine, env, 0xD1 + n / 30), Verdict::Accept, "header {n}");
+        let stored_like_any_header = Verdict::Accept;
+        let verdict = gossip(&mut engine, env, 0xD1 + n / 30);
+        assert_ne!(verdict, stored_like_any_header, "header {n}");
+        assert_eq!(verdict, Verdict::Ignore, "header {n}");
     }
-    assert_eq!(engine.blocks.len(), stored + usize::from(HEADERS), "every one is stored");
-    assert_eq!(held_bytes(&engine, &ids), delivered, "with its body");
+    let with_every_header_stored = stored + usize::from(HEADERS);
+    assert_ne!(engine.blocks.len(), with_every_header_stored);
+    assert_eq!(engine.blocks.len(), stored, "none is stored");
+    let the_sum_of_what_was_delivered = delivered;
+    assert_ne!(held_bytes(&engine, &ids), the_sum_of_what_was_delivered);
+    assert_eq!(held_bytes(&engine, &ids), 0, "nor any body");
+    assert_eq!(engine.blocks.unjudged().refused_for_vote_signature_length, u64::from(HEADERS));
     assert!(delivered > usize::from(HEADERS) * (128 + FILL));
     assert!(engine.proposal_admission_counts.is_empty(), "no record is kept for the duty");
     assert_eq!(
@@ -125,11 +135,13 @@ fn the_store_holds_every_header_of_one_duty_with_its_body_whatever_its_size() {
     assert_eq!(*engine.head_id().as_bytes(), tip);
 }
 
-/// An envelope as long as one frame of the mesh may be passes the codec
-/// both ways and is stored like any other. (A frame is its kind, one byte,
-/// and the envelope; its length is at most `MAX_FIELD_LEN`.)
+/// An envelope as long as one frame of the mesh may be, made so by one
+/// body vote with a signature field of nearly the whole frame, passes the
+/// codec both ways and is not stored: the field is longer than any signing
+/// mode produces. (A frame is its kind, one byte, and the envelope; its
+/// length is at most `MAX_FIELD_LEN`.)
 #[test]
-fn an_envelope_as_long_as_one_frame_is_decoded_and_stored() {
+fn an_envelope_made_as_long_as_one_frame_by_one_vote_is_decoded_and_not_stored() {
     let _clock = validator_lifecycle::clock_at(64);
     let (mut engine, _dir, tip, side) = held_head_with_side_branch(1);
     let like = engine.blocks.get(&side[0]).cloned().expect("stored by the fixture");
@@ -167,17 +179,25 @@ fn an_envelope_as_long_as_one_frame_is_decoded_and_stored() {
     assert_eq!(id_of(&read), id);
     assert_eq!(read.body.attestations[0].signature.len(), fill);
 
-    assert_eq!(gossip(&mut engine, read, 0xD1), Verdict::Accept);
-    assert_eq!(held_bytes(&engine, &[id]), frame_room, "stored whole");
+    assert!(fill > MAX_BODY_VOTE_SIGNATURE_BYTES);
+    let stored_like_any_other = Verdict::Accept;
+    let verdict = gossip(&mut engine, read, 0xD1);
+    assert_ne!(verdict, stored_like_any_other);
+    assert_eq!(verdict, Verdict::Ignore);
+    let the_whole_frame = frame_room;
+    assert_ne!(held_bytes(&engine, &[id]), the_whole_frame);
+    assert_eq!(held_bytes(&engine, &[id]), 0, "not stored");
+    assert!(!engine.blocks.contains_key(&id));
     assert_eq!(*engine.head_id().as_bytes(), tip);
 }
 
 /// In one wall slot the gossip lane authenticates a fixed number of blocks
-/// per source and in all. For an index outside the genesis set every block
-/// it authenticates is stored, so that number is also the number of headers
-/// of ONE duty a wall slot stores; the next wall slot has its own.
+/// per source and in all. Of the headers of ONE duty it authenticates, for
+/// an index outside the genesis set, the store holds as many as one
+/// proposer key has room for among the blocks the transition has not
+/// judged, and the next wall slot adds none.
 #[test]
-fn one_wall_slot_stores_as_many_headers_of_one_duty_as_the_gossip_lane_authenticates() {
+fn of_the_headers_of_one_duty_the_gossip_lane_authenticates_the_store_holds_the_share_of_one_key() {
     const SOURCES: usize = BLOCK_VERIFICATIONS_TOTAL_PER_SLOT / BLOCK_VERIFICATIONS_PER_SOURCE_PER_SLOT;
     const _: () = assert!(SOURCES * BLOCK_VERIFICATIONS_PER_SOURCE_PER_SLOT == BLOCK_VERIFICATIONS_TOTAL_PER_SLOT);
     const _: () = assert!(SOURCES < 0x20);
@@ -194,10 +214,19 @@ fn one_wall_slot_stores_as_many_headers_of_one_duty_as_the_gossip_lane_authentic
         refused_at(engine, &like, parent, slot, tag, 0)
     };
     let mut source = 0x40u8;
+    let mut authenticated = 0usize;
     for _ in 0..SOURCES {
         for n in 0..BLOCK_VERIFICATIONS_PER_SOURCE_PER_SLOT {
             let env = next(&engine);
-            assert_eq!(gossip(&mut engine, env, source), Verdict::Accept, "source {source:#x}, header {n}");
+            let every_authenticated_header_is_stored = Verdict::Accept;
+            let verdict = gossip(&mut engine, env, source);
+            if authenticated < UNJUDGED_BLOCKS_PER_PROPOSER {
+                assert_eq!(verdict, Verdict::Accept, "source {source:#x}, header {n}");
+            } else {
+                assert_ne!(verdict, every_authenticated_header_is_stored, "source {source:#x}, header {n}");
+                assert_eq!(verdict, Verdict::Ignore, "source {source:#x}, header {n}");
+            }
+            authenticated += 1;
         }
         // One more from the same source.
         let over = next(&engine);
@@ -206,7 +235,15 @@ fn one_wall_slot_stores_as_many_headers_of_one_duty_as_the_gossip_lane_authentic
         assert!(!engine.blocks.contains_key(&over_id));
         source += 1;
     }
-    assert_eq!(engine.blocks.len(), stored + BLOCK_VERIFICATIONS_TOTAL_PER_SLOT);
+    assert_eq!(authenticated, BLOCK_VERIFICATIONS_TOTAL_PER_SLOT);
+    let as_many_as_the_lane_authenticates = stored + BLOCK_VERIFICATIONS_TOTAL_PER_SLOT;
+    assert_ne!(engine.blocks.len(), as_many_as_the_lane_authenticates);
+    assert_eq!(engine.blocks.len(), stored + UNJUDGED_BLOCKS_PER_PROPOSER, "the share of one key");
+    assert_eq!(
+        engine.blocks.unjudged().not_stored_for_room,
+        (BLOCK_VERIFICATIONS_TOTAL_PER_SLOT - UNJUDGED_BLOCKS_PER_PROPOSER) as u64,
+        "the others were authenticated and found no room"
+    );
     assert!(engine.proposal_admission_counts.is_empty(), "no record is kept for the duty");
 
     // A further source in the same wall slot.
@@ -214,14 +251,18 @@ fn one_wall_slot_stores_as_many_headers_of_one_duty_as_the_gossip_lane_authentic
     let late_id = id_of(&late);
     assert_eq!(gossip(&mut engine, late, source), Verdict::Ignore, "the allowance of the wall slot is spent");
     assert!(!engine.blocks.contains_key(&late_id));
-    assert_eq!(engine.blocks.len(), stored + BLOCK_VERIFICATIONS_TOTAL_PER_SLOT);
+    assert_eq!(engine.blocks.len(), stored + UNJUDGED_BLOCKS_PER_PROPOSER);
 
     // The next wall slot.
     let _next_slot = validator_lifecycle::clock_at(65);
     let again = next(&engine);
     let again_id = id_of(&again);
-    assert_eq!(gossip(&mut engine, again, source + 1), Verdict::Accept);
-    assert!(engine.blocks.contains_key(&again_id));
+    let the_next_wall_slot_has_its_own = Verdict::Accept;
+    let verdict = gossip(&mut engine, again, source + 1);
+    assert_ne!(verdict, the_next_wall_slot_has_its_own);
+    assert_eq!(verdict, Verdict::Ignore);
+    assert!(!engine.blocks.contains_key(&again_id));
+    assert_eq!(engine.blocks.len(), stored + UNJUDGED_BLOCKS_PER_PROPOSER);
     assert_eq!(*engine.head_id().as_bytes(), tip);
 }
 
@@ -348,11 +389,11 @@ fn a_header_for_a_slot_of_another_proposer_is_stored_and_refused_only_when_judge
 
 /// With as many proposers on each, the side-branch validation takes the
 /// longer stored branch first: a branch of one block is validated after
-/// every stored branch of two. When the first block of a branch is refused
-/// it is removed; the block above it stays stored, is no candidate again,
-/// and with no finalized floor nothing removes it.
+/// every stored branch of two. Of 40 branches of two by one key the store
+/// holds the eight the key has room for. When the first block of a branch
+/// is refused it is removed, and the block above it leaves with it.
 #[test]
-fn a_branch_of_one_block_is_validated_after_every_longer_one_and_the_block_above_a_refused_one_stays() {
+fn a_branch_of_one_block_is_validated_after_every_longer_one_and_the_block_above_a_refused_one_leaves_with_it() {
     const BRANCHES: u16 = 40;
     let _clock = validator_lifecycle::clock_at(64);
     let (mut engine, _dir, tip, side) = held_head_with_side_branch(1);
@@ -375,9 +416,17 @@ fn a_branch_of_one_block_is_validated_after_every_longer_one_and_the_block_above
         let second = refused_at(&engine, &like, id_of(&first), slot + 1, n, 0);
         firsts.push(id_of(&first));
         seconds.push(id_of(&second));
-        assert_eq!(gossip(&mut engine, first, source), Verdict::Accept, "branch {n}");
-        assert_eq!(gossip(&mut engine, second, source), Verdict::Accept, "branch {n}");
+        let every_block_of_every_branch_is_stored = Verdict::Accept;
+        let verdicts = [gossip(&mut engine, first, source), gossip(&mut engine, second, source)];
+        if usize::from(n) < UNJUDGED_BLOCKS_PER_PROPOSER / 2 {
+            assert_eq!(verdicts, [Verdict::Accept; 2], "branch {n}");
+        } else {
+            assert!(verdicts.iter().all(|verdict| *verdict != every_block_of_every_branch_is_stored), "branch {n}");
+            assert_eq!(verdicts, [Verdict::Ignore; 2], "branch {n}");
+        }
     }
+    let held = |ids: &[[u8; 32]]| ids.iter().filter(|id| engine.blocks.contains_key(*id)).count();
+    assert_eq!((held(&firsts), held(&seconds)), (UNJUDGED_BLOCKS_PER_PROPOSER / 2, UNJUDGED_BLOCKS_PER_PROPOSER / 2));
     assert_eq!(*engine.head_id().as_bytes(), tip);
 
     // Whole wall slots of validation until the branch of one block is
@@ -403,7 +452,13 @@ fn a_branch_of_one_block_is_validated_after_every_longer_one_and_the_block_above
     assert!(engine.blocks.contains_key(&short), "a validated side block stays stored");
 
     // What the refusals left.
-    assert!(seconds.iter().all(|id| engine.blocks.contains_key(id)), "the blocks above the refused ones");
+    let the_blocks_above_the_refused_ones_stay = seconds.iter().all(|id| engine.blocks.contains_key(id));
+    assert!(!the_blocks_above_the_refused_ones_stay);
+    assert!(seconds.iter().all(|id| !engine.blocks.contains_key(id)), "each left with the block under it");
+    assert_eq!(
+        engine.blocks.unjudged().removed_with_refused_ancestor,
+        (UNJUDGED_BLOCKS_PER_PROPOSER / 2) as u64
+    );
     assert!(engine.side_branch_candidate().is_none(), "nothing is left to validate");
     let runs = root_computations();
     for later in 0..3 {
@@ -411,8 +466,9 @@ fn a_branch_of_one_block_is_validated_after_every_longer_one_and_the_block_above
     }
     let _later = validator_lifecycle::clock_at(64 + 3 * SLOTS_PER_EPOCH);
     engine.prune_below_finalized_if_due();
-    assert!(seconds.iter().all(|id| engine.blocks.contains_key(id)), "they stay stored");
-    assert_eq!(root_computations(), runs, "and are not judged");
+    let they_stay_stored = seconds.iter().any(|id| engine.blocks.contains_key(id));
+    assert!(!they_stay_stored);
+    assert_eq!(root_computations(), runs, "and nothing is judged");
     assert_eq!(*engine.head_id().as_bytes(), tip);
 }
 
@@ -420,13 +476,12 @@ fn a_branch_of_one_block_is_validated_after_every_longer_one_and_the_block_above
 // The finalized floor.
 // ---------------------------------------------------------------------------
 
-/// Blocks stored on a canonical parent below the checkpoint the validation
-/// starts from are no candidates for it. They stay stored while the
-/// finalized floor stays where it is, through later wall epochs and their
-/// sweeps, and so does a header for a later slot delivered then. All of
-/// them are removed once the floor is above their slots.
+/// Blocks on a canonical parent below the finality latch are not stored:
+/// not one header per slot from the floor to the head, and not a header
+/// for a later slot delivered in a later wall epoch. Nothing of them is
+/// left for the validation to run or for a sweep of the floor to remove.
 #[test]
-fn blocks_on_a_parent_below_the_checkpoint_stay_until_the_finalized_floor_passes_their_slots() {
+fn blocks_on_a_canonical_parent_below_the_finality_latch_are_not_stored_in_any_wall_epoch() {
     let (mut engine, _dir) = finality_latch_tests::engine_with_own_finality();
     let floor = engine.finalized_floor_slot().expect("the fixture finalized an epoch");
     let tip = *engine.head_id().as_bytes();
@@ -437,6 +492,7 @@ fn blocks_on_a_parent_below_the_checkpoint_stay_until_the_finalized_floor_passes
     let parent = *engine.chain[1].1.as_bytes();
     let justified = engine.state.finality().justified.root;
     assert!(engine.height_of(&justified).is_some_and(|height| height > 1), "fixture: a checkpoint above height 1");
+    assert!(engine.finalized_latch.is_some_and(|(height, _)| height > 1), "fixture: the latch is above height 1");
     outside_the_genesis_set(&mut engine);
 
     // One header per slot from the floor to the head, all on that parent,
@@ -463,15 +519,23 @@ fn blocks_on_a_parent_below_the_checkpoint_stay_until_the_finalized_floor_passes
         }
         let slot = env.header.slot;
         ids.push(id_of(&env));
-        assert_eq!(gossip(&mut engine, env, source), Verdict::Accept, "slot {slot}");
+        let stored_on_the_doors_word = Verdict::Accept;
+        let verdict = gossip(&mut engine, env, source);
+        assert_ne!(verdict, stored_on_the_doors_word, "slot {slot}");
+        assert_eq!(verdict, Verdict::Ignore, "slot {slot}");
     }
-    println!("review: floor slot {floor}, head slot {head_slot}: {} headers stored, one per slot", ids.len());
-    assert_eq!(engine.blocks.len(), stored + ids.len());
+    println!("review: floor slot {floor}, head slot {head_slot}: {} headers delivered, one per slot", ids.len());
+    let with_one_header_per_slot = stored + ids.len();
+    assert_ne!(engine.blocks.len(), with_one_header_per_slot);
+    assert_eq!(engine.blocks.len(), stored, "none is stored");
+    assert_eq!(engine.blocks.unjudged().not_stored_below_finality, ids.len() as u64);
     assert!(engine.side_branch_candidate().is_none(), "none of them is a candidate");
     let runs = root_computations();
     fold(&mut engine, head_slot + 1);
     assert_eq!(root_computations(), runs, "none of them is judged");
-    assert!(ids.iter().all(|id| engine.blocks.contains_key(id)));
+    let they_are_all_stored = ids.iter().all(|id| engine.blocks.contains_key(id));
+    assert!(!they_are_all_stored);
+    assert!(ids.iter().all(|id| !engine.blocks.contains_key(id)));
     drop(clock);
 
     // Later wall epochs with the floor where it is.
@@ -483,9 +547,13 @@ fn blocks_on_a_parent_below_the_checkpoint_stay_until_the_finalized_floor_passes
         fold(&mut engine, wall);
         // A header for a slot above the head, delivered now.
         ids.push(id_of(&env));
-        assert_eq!(gossip(&mut engine, env, 0x60), Verdict::Accept, "wall epoch +{epochs}");
-        assert!(ids.iter().all(|id| engine.blocks.contains_key(id)), "wall epoch +{epochs}");
+        let stored_in_a_later_wall_epoch = Verdict::Accept;
+        let verdict = gossip(&mut engine, env, 0x60);
+        assert_ne!(verdict, stored_in_a_later_wall_epoch, "wall epoch +{epochs}");
+        assert_eq!(verdict, Verdict::Ignore, "wall epoch +{epochs}");
+        assert!(ids.iter().all(|id| !engine.blocks.contains_key(id)), "wall epoch +{epochs}");
     }
+    assert_eq!(engine.blocks.unjudged().not_stored_below_finality, ids.len() as u64);
     assert_eq!(engine.finalized_floor_slot(), Some(floor), "the floor did not move");
     assert_eq!(engine.blocks_pruned, pruned, "the sweeps removed nothing");
     assert!(engine.finalized_sweeps >= sweeps + 3, "a sweep ran in each wall epoch");
@@ -503,10 +571,14 @@ fn blocks_on_a_parent_below_the_checkpoint_stay_until_the_finalized_floor_passes
         engine.propose(slot);
     }
     println!(
-        "review: floor slot {} at head slot {slot}: {} of the stored headers are left",
+        "review: floor slot {} at head slot {slot}: {} of the delivered headers are stored",
         engine.finalized_floor_slot().unwrap_or(0),
         ids.iter().filter(|id| engine.blocks.contains_key(*id)).count()
     );
-    assert!(ids.iter().all(|id| !engine.blocks.contains_key(id)), "removed once the floor is above their slots");
-    assert!(engine.blocks_pruned >= pruned + u64::try_from(ids.len()).expect("a small count"));
+    assert!(ids.iter().all(|id| !engine.blocks.contains_key(id)), "none was stored at any time");
+    let pruned_once_the_floor_is_above_their_slots = pruned + u64::try_from(ids.len()).expect("a small count");
+    assert!(engine.blocks_pruned < pruned_once_the_floor_is_above_their_slots, "the sweeps had none of them to remove");
 }
+
+#[path = "side_store_budget_tests.rs"]
+mod room;

@@ -17,6 +17,7 @@
 
 use super::*;
 use bloch_pos_committee::transition::root_computations;
+use side_store_budget::UNJUDGED_BLOCKS_PER_PROPOSER;
 
 // ---------------------------------------------------------------------------
 // The memory type.
@@ -382,10 +383,12 @@ fn an_envelope_remembered_at_the_door_is_stored_unjudged_while_its_parent_state_
 /// The count of proposals per duty is kept for genesis indices (see
 /// `Engine::admit_proposal_variant`). For another index no record is kept:
 /// an authenticated header on a stored parent is stored on the door's word
-/// and judged by the side-branch validation, within that validation's own
-/// allowance for the wall slot.
+/// while its proposer key has room among the blocks the transition has not
+/// judged (`side_store_budget`), sixteen of forty here, and judged by the
+/// side-branch validation, within that validation's own allowance for the
+/// wall slot.
 #[test]
-fn the_per_duty_count_is_kept_for_genesis_indices_only() {
+fn the_per_duty_count_is_kept_for_genesis_indices_and_another_index_has_the_share_of_one_key() {
     const HEADERS: u8 = 40;
     let _clock = validator_lifecycle::clock_at(64);
     let (mut engine, _dir, tip, side) = held_head_with_side_branch(2);
@@ -400,10 +403,22 @@ fn the_per_duty_count_is_kept_for_genesis_indices_only() {
     for n in 0..HEADERS {
         let header = refused(&engine, &block, n);
         ids.push(id_of(&header));
-        assert_eq!(gossip(&mut engine, header, 0xC1 + n / 30), Verdict::Accept, "header {n}");
+        let every_authenticated_header_is_stored = Verdict::Accept;
+        let verdict = gossip(&mut engine, header, 0xC1 + n / 30);
+        if usize::from(n) < UNJUDGED_BLOCKS_PER_PROPOSER {
+            assert_eq!(verdict, Verdict::Accept, "header {n}");
+        } else {
+            assert_ne!(verdict, every_authenticated_header_is_stored, "header {n}");
+            assert_eq!(verdict, Verdict::Ignore, "header {n}");
+        }
     }
-    assert!(ids.iter().all(|id| engine.blocks.contains_key(id)), "every one is stored");
-    assert_eq!(engine.blocks.len(), stored + usize::from(HEADERS));
+    let every_one_is_stored = ids.iter().all(|id| engine.blocks.contains_key(id));
+    assert!(!every_one_is_stored);
+    let held = ids.iter().filter(|id| engine.blocks.contains_key(*id)).count();
+    assert_eq!(held, UNJUDGED_BLOCKS_PER_PROPOSER, "the share of one proposer key");
+    let with_every_header_stored = stored + usize::from(HEADERS);
+    assert_ne!(engine.blocks.len(), with_every_header_stored);
+    assert_eq!(engine.blocks.len(), stored + UNJUDGED_BLOCKS_PER_PROPOSER);
     assert!(engine.proposal_admission_counts.is_empty(), "no record is kept");
     assert!(engine.proposal_admission_seen.is_empty());
     assert_eq!(judgements_above_the_duty_count(), runs_before, "nothing is above a count");
@@ -416,9 +431,11 @@ fn the_per_duty_count_is_kept_for_genesis_indices_only() {
     }
     let left = ids.iter().filter(|id| engine.blocks.contains_key(*id)).count();
     assert!(
-        left >= usize::from(HEADERS) - SIDE_BRANCH_BLOCKS_PER_SLOT,
-        "at most the allowance of one wall slot was judged: {left} of {HEADERS} are still stored"
+        held - left <= SIDE_BRANCH_BLOCKS_PER_SLOT,
+        "at most the allowance of one wall slot was judged: {left} of {held} are still stored"
     );
+    let left_of_forty_stored_headers = usize::from(HEADERS) - SIDE_BRANCH_BLOCKS_PER_SLOT;
+    assert!(left < left_of_forty_stored_headers);
     // Further wall slots judge the rest.
     let mut wall = 65;
     while wall < 665 && ids.iter().any(|id| engine.blocks.contains_key(id)) {

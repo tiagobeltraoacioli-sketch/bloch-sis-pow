@@ -34,6 +34,7 @@
 //! block is marked after the same full transition, run on a state folded from
 //! its fork point, so the rule above is unchanged.
 
+use super::side_store_budget::{Charge, Unjudged};
 use super::{Attestation, BlockEnvelope, BlockTree, FcStore, LatestMessage};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Deref;
@@ -69,6 +70,10 @@ pub(super) struct BlockInventory {
     /// parent edge and vote index stay, so fork choice is unchanged; the full
     /// envelope is read back from the block log when something needs it.
     hollow: HashSet<Root>,
+    /// What the stored blocks that have not passed the state transition
+    /// hold of the room there is for them (`side_store_budget`). A charge
+    /// ends here, when its block is removed or marked validated.
+    unjudged: Unjudged,
 }
 
 impl Deref for BlockInventory {
@@ -124,6 +129,7 @@ impl BlockInventory {
         }
         let Some(block) = self.blocks.get(id) else { return false };
         self.validated.insert(*id);
+        self.unjudged.release(id);
         if block.body.attestations.is_empty() {
             return false;
         }
@@ -167,6 +173,29 @@ impl BlockInventory {
     /// A counter that changes whenever a block is stored or removed.
     pub(super) fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// The charges of the stored blocks that have not passed the state
+    /// transition, and the counts kept with them.
+    pub(super) fn unjudged(&self) -> &Unjudged {
+        &self.unjudged
+    }
+
+    /// The same, for the counts. Charges are made by
+    /// [`BlockInventory::charge_unjudged`] and end with the block.
+    pub(super) fn unjudged_mut(&mut self) -> &mut Unjudged {
+        &mut self.unjudged
+    }
+
+    /// Record what the stored block `id` holds of the room for blocks that
+    /// have not passed the state transition. Nothing is recorded for a
+    /// block that is not stored or is validated. Returns whether it was.
+    pub(super) fn charge_unjudged(&mut self, id: Root, charge: Charge) -> bool {
+        if !self.blocks.contains_key(&id) || self.is_validated(&id) {
+            return false;
+        }
+        self.unjudged.charge(id, charge);
+        true
     }
 
     /// Whether `id` currently contributes body votes to fork choice.
@@ -216,6 +245,7 @@ impl BlockInventory {
         let block = self.blocks.remove(id)?;
         self.hollow.remove(id);
         self.validated.remove(id);
+        self.unjudged.release(id);
         self.revision = self.revision.saturating_add(1);
         let parent = block.header.parent;
         if let Some(children) = self.children.get_mut(&parent) {
@@ -242,6 +272,7 @@ impl BlockInventory {
         self.vote_generation = self.vote_generation.saturating_add(1);
         self.hollow.clear();
         self.validated.clear();
+        self.unjudged = Unjudged::default();
         self.revision = self.revision.saturating_add(1);
     }
 

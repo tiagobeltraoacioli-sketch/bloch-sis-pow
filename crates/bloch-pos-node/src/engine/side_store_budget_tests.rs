@@ -1,0 +1,1306 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The room for stored side blocks the transition has not judged
+//! (`side_store_budget`): what a proposer key, a configured peer and the
+//! whole store hold; what ends a charge; what is not stored at all; what
+//! leaves with a refused block; the bound on a body vote's signature field;
+//! and a node whose shared room is full following a heavier branch.
+
+use super::*;
+use side_store_budget::{
+    retained_bytes, Charge, Held, Place, Room, MAX_BODY_VOTE_SIGNATURE_BYTES, STORED_BLOCK_OVERHEAD_BYTES,
+    STORED_ITEM_OVERHEAD_BYTES, UNJUDGED_BLOCKS_FROM_CONFIGURED_PEERS_MAX, UNJUDGED_BLOCKS_IN_ALL,
+    UNJUDGED_BLOCKS_MAX, UNJUDGED_BLOCKS_PER_CONFIGURED_PEER, UNJUDGED_BLOCKS_PER_PROPOSER,
+    UNJUDGED_BYTES_FROM_CONFIGURED_PEERS_MAX, UNJUDGED_BYTES_IN_ALL, UNJUDGED_BYTES_MAX,
+    UNJUDGED_BYTES_PER_CONFIGURED_PEER, UNJUDGED_BYTES_PER_PROPOSER,
+};
+
+// ---------------------------------------------------------------------------
+// Fixtures.
+// ---------------------------------------------------------------------------
+
+type Signers = Vec<(Option<Keystore>, SlashingProtection)>;
+
+/// The keystores of every validator of a `proposing_engine_n` fixture, taken
+/// out of the engine, each with a signing record of its own.
+fn signers(engine: &mut Engine, dir: &perf_support::TestDir, others: Vec<Keystore>) -> Signers {
+    let first = engine.keys.take().expect("validator 0");
+    std::iter::once(first)
+        .chain(others)
+        .enumerate()
+        .map(|(i, keys)| {
+            let sub = dir.0.join(format!("room-sp{i}"));
+            std::fs::create_dir_all(&sub).expect("slashing protection dir");
+            (Some(keys), SlashingProtection::open(&sub).expect("slashing protection"))
+        })
+        .collect()
+}
+
+/// Every validator in turn tries the duty; the one drawn for it does it.
+fn as_each(engine: &mut Engine, signers: &mut Signers, duty: &dyn Fn(&mut Engine)) {
+    for signer in signers.iter_mut() {
+        std::mem::swap(&mut engine.keys, &mut signer.0);
+        std::mem::swap(&mut engine.slashprot, &mut signer.1);
+        duty(engine);
+        std::mem::swap(&mut engine.keys, &mut signer.0);
+        std::mem::swap(&mut engine.slashprot, &mut signer.1);
+    }
+}
+
+fn key_of(signers: &Signers, index: u32) -> &Keystore {
+    signers[index as usize].0.as_ref().expect("the fixture holds every keystore")
+}
+
+/// A header by validator `index` for `slot` on `parent`, signed with its
+/// key, that the transition refuses (its state root is made of `tag`). Its
+/// body is `votes` votes whose signature fields are `fill` bytes each.
+#[allow(clippy::too_many_arguments)]
+fn unjudged_by(
+    keys: &Keystore,
+    index: u32,
+    like: &BlockEnvelope,
+    parent: [u8; 32],
+    slot: u64,
+    tag: u32,
+    votes: usize,
+    fill: usize,
+) -> BlockEnvelope {
+    let mut env = like.clone();
+    env.header.proposer_index = index;
+    env.header.parent = parent;
+    env.header.slot = slot;
+    let mut root = [0x6Bu8; 32];
+    root[..4].copy_from_slice(&tag.to_le_bytes());
+    root[4..8].copy_from_slice(&index.to_le_bytes());
+    env.header.state_root = root;
+    env.body.transactions.clear();
+    env.body.attestations.clear();
+    for n in 0..votes {
+        let mut vote = forkchoice_tests::attest(n as u32, slot, root);
+        vote.data.target_epoch = epoch_of(slot);
+        vote.signature = vec![root[0]; fill];
+        env.body.attestations.push(vote);
+    }
+    env.header.attestation_root = derive::attestation_root(&env.body.attestations);
+    env.header.body_root = derive::body_root(&env.body.transactions);
+    env.proposer_sig = keys.sign_for_epoch(epoch_of(slot), &env.header.proposal_signing_root());
+    env
+}
+
+/// `n` registered validators, none of them in the genesis set, with every
+/// keystore held beside the engine. Genesis and three canonical blocks, the
+/// head held by a pool vote. Returns the canonical block at height 1 (a
+/// parent that is not the head) and a block to copy headers from.
+fn held_head_with_keys(n: u32) -> (Engine, perf_support::TestDir, Signers, [u8; 32], BlockEnvelope) {
+    let (mut engine, dir, others) = perf_support::proposing_engine_n(&[], n);
+    let mut signers = signers(&mut engine, &dir, others);
+    for slot in 1..=3 {
+        as_each(&mut engine, &mut signers, &|e| e.propose(slot));
+    }
+    assert_eq!(engine.chain.len(), 4, "fixture: genesis and a block in each of three slots");
+    let tip = *engine.head_id().as_bytes();
+    let like = engine.blocks.get(&tip).cloned().expect("the head is stored");
+    let vote = forkchoice_tests::attest(0, 3, tip);
+    engine.pool.insert((vote.validator, vote.data.signing_root()), vote);
+    let parent = *engine.chain[1].1.as_bytes();
+    outside_the_genesis_set(&mut engine);
+    assert_eq!(engine.forkchoice_head(), tip, "fixture: the pool vote holds the head");
+    (engine, dir, signers, parent, like)
+}
+
+/// The key the fixture's validator `index` is counted under.
+fn share_key(engine: &Engine, index: u32) -> [u8; 32] {
+    Engine::unjudged_share_key(&engine.state.arc(), index, &[0u8; 32])
+}
+
+fn directed(engine: &mut Engine, env: BlockEnvelope, peer: u8) -> Verdict {
+    engine.ingest_from_judged(env, Source::Directed(Some([peer; 32])))
+}
+
+/// The ledger against the store. Every stored block that is neither
+/// canonical nor validated holds a charge (but for `set_aside`, which a
+/// fixture stored without the door); every charge is such a block's and is
+/// what the block weighs; the sums are the sums of the charges; and every
+/// sum is within its size. Returns both rooms together.
+fn assert_the_ledger_is_the_store(engine: &Engine, set_aside: &[[u8; 32]]) -> Held {
+    let unjudged = engine.blocks.unjudged();
+    let (mut shared, mut peers) = (Held::default(), Held::default());
+    let mut by_proposer: HashMap<[u8; 32], Held> = HashMap::new();
+    let mut by_peer: HashMap<Option<[u8; 32]>, Held> = HashMap::new();
+    let add = |held: &mut Held, bytes: usize| {
+        held.blocks += 1;
+        held.bytes += bytes;
+    };
+    for (id, env) in &engine.blocks {
+        let judged = engine.canonical.contains(id) || engine.blocks.is_validated(id);
+        match unjudged.charge_of(id) {
+            Some(charge) => {
+                assert!(!judged, "a canonical or validated block holds no charge");
+                assert_eq!(charge.bytes, retained_bytes(env), "a block is charged what it weighs");
+                match charge.place {
+                    Place::Shared => {
+                        add(&mut shared, charge.bytes);
+                        add(by_proposer.entry(charge.proposer).or_default(), charge.bytes);
+                    }
+                    Place::ConfiguredPeer(peer) => {
+                        add(&mut peers, charge.bytes);
+                        add(by_peer.entry(peer).or_default(), charge.bytes);
+                    }
+                }
+            }
+            None => assert!(judged || set_aside.contains(id), "a stored unjudged block holds a charge"),
+        }
+    }
+    assert!(unjudged.charged_ids().all(|(id, _)| engine.blocks.contains_key(id)), "every charge is a stored block's");
+    assert_eq!(unjudged.shared(), shared);
+    assert_eq!(unjudged.from_configured_peers(), peers);
+    assert!(shared.blocks <= UNJUDGED_BLOCKS_MAX && shared.bytes <= UNJUDGED_BYTES_MAX);
+    assert!(peers.blocks <= UNJUDGED_BLOCKS_FROM_CONFIGURED_PEERS_MAX);
+    assert!(peers.bytes <= UNJUDGED_BYTES_FROM_CONFIGURED_PEERS_MAX);
+    for (proposer, held) in &by_proposer {
+        assert_eq!(unjudged.of_proposer(proposer), *held);
+        assert!(held.blocks <= UNJUDGED_BLOCKS_PER_PROPOSER && held.bytes <= UNJUDGED_BYTES_PER_PROPOSER);
+    }
+    for (peer, held) in &by_peer {
+        assert_eq!(unjudged.of_configured_peer(peer), *held);
+        assert!(held.blocks <= UNJUDGED_BLOCKS_PER_CONFIGURED_PEER);
+        assert!(held.bytes <= UNJUDGED_BYTES_PER_CONFIGURED_PEER);
+    }
+    let all = unjudged.in_all();
+    assert_eq!((all.blocks, all.bytes), (shared.blocks + peers.blocks, shared.bytes + peers.bytes));
+    assert!(all.blocks <= UNJUDGED_BLOCKS_IN_ALL && all.bytes <= UNJUDGED_BYTES_IN_ALL);
+    all
+}
+
+fn not_stored_for_room(engine: &Engine) -> u64 {
+    engine.blocks.unjudged().not_stored_for_room
+}
+
+// ---------------------------------------------------------------------------
+// The sizes.
+// ---------------------------------------------------------------------------
+
+/// The sizes as numbers, and what a stored block is charged.
+#[test]
+fn the_sizes_of_the_rooms_and_the_weight_of_a_stored_block() {
+    assert_eq!(UNJUDGED_BLOCKS_MAX, 512);
+    assert_eq!(UNJUDGED_BYTES_MAX, 32 * 1024 * 1024);
+    assert_eq!(UNJUDGED_BLOCKS_PER_PROPOSER, 16);
+    assert_eq!(UNJUDGED_BYTES_PER_PROPOSER, 6 * 1024 * 1024);
+    assert_eq!(UNJUDGED_BLOCKS_FROM_CONFIGURED_PEERS_MAX, 512);
+    assert_eq!(UNJUDGED_BYTES_FROM_CONFIGURED_PEERS_MAX, 32 * 1024 * 1024);
+    assert_eq!(UNJUDGED_BLOCKS_PER_CONFIGURED_PEER, 128);
+    assert_eq!(UNJUDGED_BYTES_PER_CONFIGURED_PEER, 16 * 1024 * 1024);
+    assert_eq!(UNJUDGED_BLOCKS_IN_ALL, 1_024);
+    assert_eq!(UNJUDGED_BYTES_IN_ALL, 64 * 1024 * 1024);
+
+    let _clock = validator_lifecycle::clock_at(64);
+    let (engine, _dir, _tip, side) = held_head_with_side_branch(1);
+    let like = engine.blocks.get(&side[0]).cloned().expect("stored by the fixture");
+    let keys = engine.keys.as_ref().expect("the fixture holds a keystore");
+    let empty = unjudged_by(keys, 0, &like, like.header.parent, like.header.slot, 1, 0, 0);
+    assert_eq!(retained_bytes(&empty), crate::codec::encoded_envelope_len(&empty) + STORED_BLOCK_OVERHEAD_BYTES);
+    let with_votes = unjudged_by(keys, 0, &like, like.header.parent, like.header.slot, 2, 5, 100);
+    assert_eq!(
+        retained_bytes(&with_votes),
+        crate::codec::encoded_envelope_len(&with_votes) + STORED_BLOCK_OVERHEAD_BYTES + 5 * STORED_ITEM_OVERHEAD_BYTES
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The share of one proposer key.
+// ---------------------------------------------------------------------------
+
+/// One proposer key holds sixteen unjudged blocks in the shared room. The
+/// next is not stored and the door answers `Ignore`, whichever gossip
+/// source brings it; the count of blocks not stored for room says so.
+#[test]
+fn one_proposer_key_holds_sixteen_unjudged_blocks_in_the_shared_room() {
+    let _clock = validator_lifecycle::clock_at(64);
+    let (mut engine, _dir, tip, side) = held_head_with_side_branch(1);
+    let like = engine.blocks.get(&side[0]).cloned().expect("stored by the fixture");
+    let (parent, slot) = (like.header.parent, like.header.slot);
+    outside_the_genesis_set(&mut engine);
+    let stored = engine.blocks.len();
+    let key = share_key(&engine, 0);
+
+    for n in 0..UNJUDGED_BLOCKS_PER_PROPOSER {
+        let env = refused_at(&engine, &like, parent, slot, n as u16, 0);
+        let (id, bytes) = (id_of(&env), retained_bytes(&env));
+        assert_eq!(gossip(&mut engine, env, 0xD1), Verdict::Accept, "block {n}");
+        assert_eq!(
+            engine.blocks.unjudged().charge_of(&id),
+            Some(Charge { bytes, proposer: key, place: Place::Shared }),
+            "block {n}"
+        );
+    }
+    assert_eq!(engine.blocks.len(), stored + UNJUDGED_BLOCKS_PER_PROPOSER);
+    assert_eq!(engine.blocks.unjudged().of_proposer(&key).blocks, UNJUDGED_BLOCKS_PER_PROPOSER);
+    assert_eq!(not_stored_for_room(&engine), 0);
+
+    for (n, source) in [0xD1u8, 0xD2, 0xD3].into_iter().enumerate() {
+        let over = refused_at(&engine, &like, parent, slot, 900 + n as u16, 0);
+        let over_id = id_of(&over);
+        assert_eq!(gossip(&mut engine, over, source), Verdict::Ignore, "source {source:#x}");
+        assert!(!engine.blocks.contains_key(&over_id));
+        assert_eq!(not_stored_for_room(&engine), 1 + n as u64);
+    }
+    // On a block of its own that is stored, likewise.
+    let first = refused_at(&engine, &like, parent, slot, 0, 0);
+    let above = refused_at(&engine, &like, id_of(&first), slot + 1, 950, 0);
+    assert_eq!(gossip(&mut engine, above, 0xD4), Verdict::Ignore);
+    assert_eq!(engine.blocks.len(), stored + UNJUDGED_BLOCKS_PER_PROPOSER);
+    assert_the_ledger_is_the_store(&engine, &side);
+    assert_eq!(*engine.head_id().as_bytes(), tip);
+}
+
+/// One proposer key holds six mebibytes of unjudged blocks in the shared
+/// room: of blocks of about one mebibyte, as many as fit, which is fewer
+/// than its count of blocks.
+#[test]
+fn one_proposer_key_holds_six_mebibytes_of_unjudged_blocks_in_the_shared_room() {
+    let _clock = validator_lifecycle::clock_at(64);
+    let (mut engine, _dir, tip, side) = held_head_with_side_branch(1);
+    let like = engine.blocks.get(&side[0]).cloned().expect("stored by the fixture");
+    let (parent, slot) = (like.header.parent, like.header.slot);
+    outside_the_genesis_set(&mut engine);
+    let key = share_key(&engine, 0);
+
+    let (mut held, mut stored, mut refused) = (0usize, 0usize, 0usize);
+    for n in 0..10u32 {
+        let env = unjudged_by(engine.keys.as_ref().expect("keystore"), 0, &like, parent, slot, n, 17, 62 * 1024);
+        let (id, bytes) = (id_of(&env), retained_bytes(&env));
+        assert!(bytes > 1024 * 1024 && bytes < 1100 * 1024, "fixture: about one mebibyte, {bytes}");
+        let fits = held + bytes <= UNJUDGED_BYTES_PER_PROPOSER;
+        let verdict = gossip(&mut engine, env, 0xD1);
+        assert_eq!(verdict, if fits { Verdict::Accept } else { Verdict::Ignore }, "block {n}");
+        assert_eq!(engine.blocks.contains_key(&id), fits, "block {n}");
+        if fits {
+            held += bytes;
+            stored += 1;
+        } else {
+            refused += 1;
+        }
+    }
+    assert_eq!(stored, 5, "five blocks of this size are within six mebibytes");
+    assert_eq!(refused, 5);
+    assert!(stored < UNJUDGED_BLOCKS_PER_PROPOSER, "the bytes are what bound it");
+    assert_eq!(engine.blocks.unjudged().of_proposer(&key), Held { blocks: stored, bytes: held });
+    assert_eq!(not_stored_for_room(&engine), refused as u64);
+    // A small block of the same key still has a place.
+    let small = refused_at(&engine, &like, parent, slot, 77, 0);
+    assert_eq!(gossip(&mut engine, small, 0xD1), Verdict::Accept);
+    assert_the_ledger_is_the_store(&engine, &side);
+    assert_eq!(*engine.head_id().as_bytes(), tip);
+}
+
+// ---------------------------------------------------------------------------
+// The shared room, whatever the keys.
+// ---------------------------------------------------------------------------
+
+/// A key that has used its share leaves the shares of the others as they
+/// were, and the shared room holds 512 blocks whatever the keys: with 32
+/// keys at their share the block of a 33rd key is not stored.
+#[test]
+fn the_shared_room_holds_512_blocks_and_one_key_does_not_spend_the_share_of_another() {
+    const KEYS: u32 = (UNJUDGED_BLOCKS_MAX / UNJUDGED_BLOCKS_PER_PROPOSER) as u32;
+    const _: () = assert!(KEYS as usize * UNJUDGED_BLOCKS_PER_PROPOSER == UNJUDGED_BLOCKS_MAX);
+    let (mut engine, _dir, signers, parent, like) = held_head_with_keys(KEYS + 2);
+    let tip = *engine.head_id().as_bytes();
+    let stored = engine.blocks.len();
+    let mut wall = 64u64;
+    let mut clock = validator_lifecycle::clock_at(wall);
+    let mut delivered_in_slot = 0usize;
+    let mut tag = 0u32;
+
+    for index in 1..=KEYS {
+        // Twice its share: the second half finds no room.
+        for n in 0..2 * UNJUDGED_BLOCKS_PER_PROPOSER {
+            if delivered_in_slot == BLOCK_VERIFICATIONS_TOTAL_PER_SLOT {
+                drop(clock);
+                wall += 1;
+                clock = validator_lifecycle::clock_at(wall);
+                delivered_in_slot = 0;
+            }
+            tag += 1;
+            let env = unjudged_by(key_of(&signers, index), index, &like, parent, 2, tag, 0, 0);
+            let id = id_of(&env);
+            let source = 0x40 + (delivered_in_slot / BLOCK_VERIFICATIONS_PER_SOURCE_PER_SLOT) as u8;
+            delivered_in_slot += 1;
+            let within = n < UNJUDGED_BLOCKS_PER_PROPOSER;
+            let before = not_stored_for_room(&engine);
+            let verdict = gossip(&mut engine, env, source);
+            assert_eq!(verdict, if within { Verdict::Accept } else { Verdict::Ignore }, "key {index}, block {n}");
+            assert_eq!(engine.blocks.contains_key(&id), within, "key {index}, block {n}");
+            assert_eq!(not_stored_for_room(&engine) - before, u64::from(!within), "key {index}, block {n}");
+        }
+        assert_eq!(
+            engine.blocks.unjudged().of_proposer(&share_key(&engine, index)).blocks,
+            UNJUDGED_BLOCKS_PER_PROPOSER,
+            "key {index} holds its share whatever the keys before it sent"
+        );
+    }
+    assert_eq!(engine.blocks.len(), stored + UNJUDGED_BLOCKS_MAX);
+    assert_eq!(engine.blocks.unjudged().shared().blocks, UNJUDGED_BLOCKS_MAX);
+
+    // A key that holds nothing: the shared room has no place left.
+    drop(clock);
+    let _clock = validator_lifecycle::clock_at(wall + 1);
+    let late = unjudged_by(key_of(&signers, KEYS + 1), KEYS + 1, &like, parent, 2, 1, 0, 0);
+    let late_id = id_of(&late);
+    let before = not_stored_for_room(&engine);
+    assert_eq!(gossip(&mut engine, late, 0x70), Verdict::Ignore);
+    assert!(!engine.blocks.contains_key(&late_id));
+    assert_eq!(not_stored_for_room(&engine), before + 1);
+    assert_eq!(engine.blocks.unjudged().of_proposer(&share_key(&engine, KEYS + 1)), Held::default());
+    assert_the_ledger_is_the_store(&engine, &[]);
+    assert_eq!(*engine.head_id().as_bytes(), tip);
+}
+
+/// The shared room holds 32 mebibytes whatever the keys: with blocks of
+/// about one mebibyte, a block of a key that holds nothing is not stored
+/// once the room has less than its weight left.
+#[test]
+fn the_shared_room_holds_32_mebibytes_whatever_the_keys() {
+    const KEYS: u32 = 7;
+    let (mut engine, _dir, signers, parent, like) = held_head_with_keys(KEYS + 1);
+    let tip = *engine.head_id().as_bytes();
+    let _clock = validator_lifecycle::clock_at(64);
+
+    let mut shared = 0usize;
+    let mut refused_by_the_room_alone = 0usize;
+    let mut tag = 0u32;
+    for index in 1..=KEYS {
+        let mut of_key = 0usize;
+        for n in 0..6 {
+            tag += 1;
+            let env = unjudged_by(key_of(&signers, index), index, &like, parent, 2, tag, 17, 62 * 1024);
+            let (id, bytes) = (id_of(&env), retained_bytes(&env));
+            let key_has_room = of_key + bytes <= UNJUDGED_BYTES_PER_PROPOSER;
+            let room_has = shared + bytes <= UNJUDGED_BYTES_MAX;
+            let fits = key_has_room && room_has;
+            assert_eq!(
+                gossip(&mut engine, env, 0x40 + index as u8),
+                if fits { Verdict::Accept } else { Verdict::Ignore },
+                "key {index}, block {n}"
+            );
+            assert_eq!(engine.blocks.contains_key(&id), fits, "key {index}, block {n}");
+            if fits {
+                of_key += bytes;
+                shared += bytes;
+            } else if key_has_room {
+                refused_by_the_room_alone += 1;
+            }
+        }
+    }
+    assert!(refused_by_the_room_alone >= 1, "a key within its share found the room full");
+    assert_eq!(engine.blocks.unjudged().shared().bytes, shared);
+    assert!(shared <= UNJUDGED_BYTES_MAX && shared > UNJUDGED_BYTES_MAX - 1100 * 1024);
+    assert!(engine.blocks.unjudged().shared().blocks < UNJUDGED_BLOCKS_MAX, "the bytes are what bound it");
+    assert_the_ledger_is_the_store(&engine, &[]);
+    assert_eq!(*engine.head_id().as_bytes(), tip);
+}
+
+// ---------------------------------------------------------------------------
+// The room of configured peers.
+// ---------------------------------------------------------------------------
+
+/// A block the shared room has no place for is stored when a configured
+/// peer delivers it, in a room gossip and the answers of other peers have
+/// no part of. One configured peer's deliveries hold 128 blocks there, and
+/// the room 512 in all.
+#[test]
+fn a_configured_peer_has_room_for_128_blocks_that_gossip_and_other_peers_cannot_use() {
+    let clock = validator_lifecycle::clock_at(64);
+    let (mut engine, _dir, tip, side) = held_head_with_side_branch(1);
+    let like = engine.blocks.get(&side[0]).cloned().expect("stored by the fixture");
+    let (parent, slot) = (like.header.parent, like.header.slot);
+    outside_the_genesis_set(&mut engine);
+    let mut tag = 0u16;
+    let mut next = |engine: &Engine| {
+        tag += 1;
+        refused_at(engine, &like, parent, slot, tag, 0)
+    };
+
+    // The key's share of the shared room.
+    for _ in 0..UNJUDGED_BLOCKS_PER_PROPOSER {
+        let env = next(&engine);
+        assert_eq!(gossip(&mut engine, env, 0xD1), Verdict::Accept);
+    }
+    // One more: by gossip, in answer to a request from a peer that is not
+    // configured, and from a configured peer.
+    let env = next(&engine);
+    let id = id_of(&env);
+    assert_eq!(gossip(&mut engine, env.clone(), 0xD2), Verdict::Ignore);
+    assert_eq!(engine.ingest_from_judged(env.clone(), Source::Requested(Some([0xA0; 32]))), Verdict::Ignore);
+    assert!(!engine.blocks.contains_key(&id));
+    assert_eq!(not_stored_for_room(&engine), 2);
+    let bytes = retained_bytes(&env);
+    assert_eq!(directed(&mut engine, env, 0xC1), Verdict::Accept);
+    assert_eq!(
+        engine.blocks.unjudged().charge_of(&id),
+        Some(Charge { bytes, proposer: share_key(&engine, 0), place: Place::ConfiguredPeer(Some([0xC1; 32])) })
+    );
+    assert_eq!(engine.blocks.unjudged().shared().blocks, UNJUDGED_BLOCKS_PER_PROPOSER, "the shared room is as it was");
+
+    // That peer's share.
+    for n in 1..UNJUDGED_BLOCKS_PER_CONFIGURED_PEER {
+        let env = next(&engine);
+        assert_eq!(directed(&mut engine, env, 0xC1), Verdict::Accept, "delivery {n}");
+    }
+    drop(clock);
+    let clock = validator_lifecycle::clock_at(65);
+    let over = next(&engine);
+    let over_id = id_of(&over);
+    assert_eq!(directed(&mut engine, over, 0xC1), Verdict::Ignore, "above the share of the peer");
+    assert!(!engine.blocks.contains_key(&over_id));
+    assert_eq!(not_stored_for_room(&engine), 3);
+    assert_eq!(
+        engine.blocks.unjudged().of_configured_peer(&Some([0xC1; 32])).blocks,
+        UNJUDGED_BLOCKS_PER_CONFIGURED_PEER
+    );
+
+    // Other configured peers have their own, up to the size of the room;
+    // deliveries without a transport identity share one.
+    let unnamed = next(&engine);
+    assert_eq!(engine.ingest_from_judged(unnamed, Source::Directed(None)), Verdict::Accept);
+    for (peer, count) in [
+        (0xC2u8, UNJUDGED_BLOCKS_PER_CONFIGURED_PEER),
+        (0xC3, UNJUDGED_BLOCKS_PER_CONFIGURED_PEER),
+        (0xC4, UNJUDGED_BLOCKS_PER_CONFIGURED_PEER - 1),
+    ] {
+        for n in 0..count {
+            let env = next(&engine);
+            assert_eq!(directed(&mut engine, env, peer), Verdict::Accept, "peer {peer:#x}, delivery {n}");
+        }
+    }
+    assert_eq!(
+        engine.blocks.unjudged().from_configured_peers().blocks,
+        UNJUDGED_BLOCKS_FROM_CONFIGURED_PEERS_MAX
+    );
+    drop(clock);
+    let _clock = validator_lifecycle::clock_at(66);
+    for peer in [0xC4u8, 0xC5] {
+        let late = next(&engine);
+        let late_id = id_of(&late);
+        let before = not_stored_for_room(&engine);
+        assert_eq!(directed(&mut engine, late, peer), Verdict::Ignore, "peer {peer:#x}: the room is full");
+        assert!(!engine.blocks.contains_key(&late_id));
+        assert_eq!(not_stored_for_room(&engine), before + 1);
+    }
+    let all = assert_the_ledger_is_the_store(&engine, &side);
+    assert_eq!(all.blocks, UNJUDGED_BLOCKS_PER_PROPOSER + UNJUDGED_BLOCKS_FROM_CONFIGURED_PEERS_MAX);
+    assert_eq!(*engine.head_id().as_bytes(), tip);
+}
+
+/// One configured peer's deliveries hold 16 mebibytes in the room of
+/// configured peers and the room 32 in all.
+#[test]
+fn a_configured_peer_has_room_for_16_mebibytes_and_the_room_of_configured_peers_32() {
+    let _clock = validator_lifecycle::clock_at(64);
+    let (mut engine, _dir, tip, side) = held_head_with_side_branch(1);
+    let like = engine.blocks.get(&side[0]).cloned().expect("stored by the fixture");
+    let (parent, slot) = (like.header.parent, like.header.slot);
+    outside_the_genesis_set(&mut engine);
+    let mut tag = 0u32;
+    let mut next = |engine: &Engine| {
+        tag += 1;
+        unjudged_by(engine.keys.as_ref().expect("keystore"), 0, &like, parent, slot, tag, 17, 62 * 1024)
+    };
+
+    // The key's byte share of the shared room, by gossip.
+    let mut shared = 0usize;
+    loop {
+        let env = next(&engine);
+        let bytes = retained_bytes(&env);
+        if shared + bytes > UNJUDGED_BYTES_PER_PROPOSER {
+            assert_eq!(gossip(&mut engine, env, 0xD1), Verdict::Ignore);
+            break;
+        }
+        shared += bytes;
+        assert_eq!(gossip(&mut engine, env, 0xD1), Verdict::Accept);
+    }
+
+    let mut room = 0usize;
+    let mut refused_by_the_room_alone = 0usize;
+    for peer in [0xC1u8, 0xC2, 0xC3] {
+        let mut of_peer = 0usize;
+        for n in 0..18 {
+            let env = next(&engine);
+            let (id, bytes) = (id_of(&env), retained_bytes(&env));
+            let peer_has_room = of_peer + bytes <= UNJUDGED_BYTES_PER_CONFIGURED_PEER;
+            let fits = peer_has_room && room + bytes <= UNJUDGED_BYTES_FROM_CONFIGURED_PEERS_MAX;
+            assert_eq!(
+                directed(&mut engine, env, peer),
+                if fits { Verdict::Accept } else { Verdict::Ignore },
+                "peer {peer:#x}, delivery {n}"
+            );
+            assert_eq!(engine.blocks.contains_key(&id), fits, "peer {peer:#x}, delivery {n}");
+            if fits {
+                of_peer += bytes;
+                room += bytes;
+            } else if peer_has_room {
+                refused_by_the_room_alone += 1;
+            }
+        }
+        assert_eq!(engine.blocks.unjudged().of_configured_peer(&Some([peer; 32])).bytes, of_peer);
+        assert!(of_peer <= UNJUDGED_BYTES_PER_CONFIGURED_PEER);
+    }
+    assert!(refused_by_the_room_alone >= 1, "a peer within its share found the room full");
+    assert_eq!(engine.blocks.unjudged().from_configured_peers().bytes, room);
+    assert!(room > UNJUDGED_BYTES_FROM_CONFIGURED_PEERS_MAX - 1100 * 1024);
+    assert!(
+        engine.blocks.unjudged().from_configured_peers().blocks < UNJUDGED_BLOCKS_PER_CONFIGURED_PEER,
+        "the bytes are what bound it"
+    );
+    let all = assert_the_ledger_is_the_store(&engine, &side);
+    assert_eq!(all.bytes, shared + room);
+    assert_eq!(*engine.head_id().as_bytes(), tip);
+}
+
+// ---------------------------------------------------------------------------
+// When a charge ends, and what holds none.
+// ---------------------------------------------------------------------------
+
+/// A charge ends when the transition has judged the block: a block it
+/// accepts stays stored, validated, and holds nothing; a block it refuses
+/// is removed. The places are free for other blocks at once.
+#[test]
+fn a_charge_ends_when_the_block_is_validated_or_removed() {
+    let _clock = validator_lifecycle::clock_at(64);
+    let (mut engine, _dir, tip, side) = held_head_with_side_branch(1);
+    let valid = engine.blocks.remove(&side[0]).expect("stored by the fixture");
+    let (parent, slot) = (valid.header.parent, valid.header.slot);
+    outside_the_genesis_set(&mut engine);
+    let key = share_key(&engine, 0);
+
+    // The fixture's valid side block and fifteen the transition refuses:
+    // the key's whole share.
+    assert_eq!(gossip(&mut engine, valid.clone(), 0xD1), Verdict::Accept);
+    let mut refused = Vec::new();
+    for n in 1..UNJUDGED_BLOCKS_PER_PROPOSER {
+        let env = refused_at(&engine, &valid, parent, slot, n as u16, 0);
+        refused.push(id_of(&env));
+        assert_eq!(gossip(&mut engine, env, 0xD1), Verdict::Accept);
+    }
+    assert_eq!(engine.blocks.unjudged().of_proposer(&key).blocks, UNJUDGED_BLOCKS_PER_PROPOSER);
+    let over = refused_at(&engine, &valid, parent, slot, 800, 0);
+    assert_eq!(gossip(&mut engine, over, 0xD1), Verdict::Ignore);
+
+    // Whole wall slots of side-branch validation.
+    let mut wall = 64u64;
+    while engine.blocks.unjudged().in_all().blocks > 0 {
+        assert!(wall < 64 + 40, "every stored block is judged");
+        fold(&mut engine, wall);
+        wall += 6;
+        assert_the_ledger_is_the_store(&engine, &[]);
+    }
+    assert!(engine.blocks.is_validated(&side[0]), "the valid one is validated and stays stored");
+    assert!(engine.blocks.unjudged().charge_of(&side[0]).is_none());
+    assert!(refused.iter().all(|id| !engine.blocks.contains_key(id)), "the refused ones are removed");
+    assert_eq!(engine.blocks.unjudged().of_proposer(&key), Held::default());
+
+    // The share is the key's again.
+    let _later = validator_lifecycle::clock_at(wall);
+    let again = refused_at(&engine, &valid, parent, slot, 801, 0);
+    let again_id = id_of(&again);
+    assert_eq!(gossip(&mut engine, again, 0xD1), Verdict::Accept);
+    assert!(engine.blocks.unjudged().charge_of(&again_id).is_some());
+    // Removed by any other path, the charge ends with the block.
+    engine.blocks.remove(&again_id).expect("stored");
+    assert_eq!(engine.blocks.unjudged().in_all(), Held::default());
+    assert_eq!(*engine.head_id().as_bytes(), tip);
+}
+
+/// A block whose parent is the head needs no room: with its proposer's
+/// share used up it is stored, judged by the head in the same call and
+/// adopted, and holds no charge. One the transition refuses is removed in
+/// the same call.
+#[test]
+fn a_block_on_the_head_is_judged_at_once_and_needs_no_room() {
+    let _clock = validator_lifecycle::clock_at(64);
+    // The head is block 1; `next` is the block the consensus rules accept
+    // on it, which this node has not seen. A pool vote holds the head.
+    let (mut engine, _dir, next) = engine_and_next_block();
+    let tip = *engine.head_id().as_bytes();
+    let next_id = id_of(&next);
+    let vote = forkchoice_tests::attest(0, 1, tip);
+    engine.pool.insert((vote.validator, vote.data.signing_root()), vote);
+    let genesis = *engine.chain[0].1.as_bytes();
+    outside_the_genesis_set(&mut engine);
+
+    // The key's share, in blocks on genesis beside the head.
+    for n in 0..UNJUDGED_BLOCKS_PER_PROPOSER {
+        let env = refused_at(&engine, &next, genesis, 1, n as u16, 0);
+        assert_eq!(gossip(&mut engine, env, 0xD1), Verdict::Accept);
+    }
+    let over = refused_at(&engine, &next, genesis, 1, 900, 0);
+    assert_eq!(gossip(&mut engine, over, 0xD1), Verdict::Ignore, "fixture: the key's share is used up");
+    assert_eq!(not_stored_for_room(&engine), 1);
+    assert_eq!(*engine.head_id().as_bytes(), tip, "fixture: the pool vote holds the head");
+    let held = engine.blocks.unjudged().in_all();
+    assert_eq!(held.blocks, UNJUDGED_BLOCKS_PER_PROPOSER);
+
+    // On the head, a block the transition refuses.
+    let bad = refused_at(&engine, &next, tip, next.header.slot, 901, 0);
+    let bad_id = id_of(&bad);
+    assert_ne!(gossip(&mut engine, bad, 0xD1), Verdict::Reject);
+    assert!(!engine.blocks.contains_key(&bad_id), "judged in the same call and removed");
+    assert_eq!(not_stored_for_room(&engine), 1, "not for want of room");
+    assert_eq!(*engine.head_id().as_bytes(), tip);
+
+    // On the head, the block the transition accepts.
+    assert_eq!(gossip(&mut engine, next, 0xD1), Verdict::Accept);
+    assert_eq!(*engine.head_id().as_bytes(), next_id, "adopted");
+    assert!(engine.blocks.unjudged().charge_of(&next_id).is_none());
+    assert_eq!(not_stored_for_room(&engine), 1);
+    assert_eq!(engine.blocks.unjudged().in_all(), held, "the rooms are as they were");
+    assert_the_ledger_is_the_store(&engine, &[]);
+}
+
+/// A block stored on the head that the head did not adopt and the
+/// transition has not judged takes a place like any other block when the
+/// head's turn is over; with no room it is removed.
+#[test]
+fn a_block_on_the_head_that_stays_unjudged_takes_a_place_or_is_removed() {
+    let _clock = validator_lifecycle::clock_at(64);
+    let (mut engine, _dir, tip, side) = held_head_with_side_branch(1);
+    let like = engine.blocks.get(&side[0]).cloned().expect("stored by the fixture");
+    let (parent, slot) = (like.header.parent, like.header.slot);
+    outside_the_genesis_set(&mut engine);
+    let key = share_key(&engine, 0);
+    let head_slot = engine.blocks.get(&tip).expect("the head is stored").header.slot;
+
+    // Stored as the door stores a block on the head, and left unjudged.
+    let first = refused_at(&engine, &like, tip, head_slot + 1, 1, 0);
+    let (first_id, first_bytes) = (id_of(&first), retained_bytes(&first));
+    engine.blocks.insert(first_id, first);
+    let room = Room::OnTheHead { bytes: first_bytes, proposer: key };
+    assert!(engine.settle_unjudged(first_id, room, Source::Gossip(None), 0));
+    assert_eq!(
+        engine.blocks.unjudged().charge_of(&first_id),
+        Some(Charge { bytes: first_bytes, proposer: key, place: Place::Shared })
+    );
+    engine.blocks.remove(&first_id).expect("stored");
+
+    // With the key's share used up.
+    for n in 0..UNJUDGED_BLOCKS_PER_PROPOSER {
+        let env = refused_at(&engine, &like, parent, slot, 100 + n as u16, 0);
+        assert_eq!(gossip(&mut engine, env, 0xD1), Verdict::Accept);
+    }
+    let second = refused_at(&engine, &like, tip, head_slot + 1, 2, 0);
+    let (second_id, second_bytes) = (id_of(&second), retained_bytes(&second));
+    engine.blocks.insert(second_id, second.clone());
+    let room = Room::OnTheHead { bytes: second_bytes, proposer: key };
+    assert!(!engine.settle_unjudged(second_id, room, Source::Gossip(None), 0));
+    assert!(!engine.blocks.contains_key(&second_id), "removed");
+    assert_eq!(not_stored_for_room(&engine), 1);
+    // From a configured peer it has that peer's room.
+    engine.blocks.insert(second_id, second);
+    assert!(engine.settle_unjudged(second_id, room, Source::Directed(Some([0xC1; 32])), 0));
+    assert_eq!(
+        engine.blocks.unjudged().charge_of(&second_id).map(|charge| charge.place),
+        Some(Place::ConfiguredPeer(Some([0xC1; 32])))
+    );
+    // A block that was judged in the meantime, or is gone, is left alone.
+    let placed = Room::Placed(Charge { bytes: 1, proposer: key, place: Place::Shared });
+    assert!(engine.settle_unjudged(first_id, placed, Source::Gossip(None), 0));
+    assert!(engine.settle_unjudged([0xEE; 32], room, Source::Gossip(None), 0));
+    assert!(engine.settle_unjudged(tip, room, Source::Gossip(None), 0));
+    assert!(engine.blocks.contains_key(&tip));
+    assert_the_ledger_is_the_store(&engine, &side);
+}
+
+/// With room to spare the door stores what it is offered and answers as it
+/// does for any stored block: single blocks, blocks on stored blocks, from
+/// several sources, small and large.
+#[test]
+fn with_room_to_spare_every_authenticated_block_is_stored_and_accepted() {
+    let _clock = validator_lifecycle::clock_at(64);
+    let (mut engine, _dir, tip, side) = held_head_with_side_branch(1);
+    let like = engine.blocks.get(&side[0]).cloned().expect("stored by the fixture");
+    let (parent, slot) = (like.header.parent, like.header.slot);
+    outside_the_genesis_set(&mut engine);
+    let stored = engine.blocks.len();
+
+    let mut delivered = 0usize;
+    let mut bytes = 0usize;
+    let mut on = parent;
+    for n in 0..12u16 {
+        let fill = if n % 3 == 0 { 48 * 1024 } else { 0 };
+        let env = refused_at(&engine, &like, on, slot + u64::from(n), n, fill);
+        let id = id_of(&env);
+        bytes += retained_bytes(&env);
+        let verdict = match n % 3 {
+            0 => gossip(&mut engine, env, 0xD1),
+            1 => engine.ingest_from_judged(env, Source::Requested(Some([0xA0; 32]))),
+            _ => directed(&mut engine, env, 0xC1),
+        };
+        assert_eq!(verdict, Verdict::Accept, "block {n}");
+        assert!(engine.blocks.contains_key(&id), "block {n}");
+        assert_eq!(engine.blocks.unjudged().charge_of(&id).map(|charge| charge.place), Some(Place::Shared));
+        delivered += 1;
+        // Every other block is built on the one before it.
+        if n % 2 == 0 {
+            on = id;
+        } else {
+            on = parent;
+        }
+    }
+    assert_eq!(engine.blocks.len(), stored + delivered);
+    let unjudged = engine.blocks.unjudged();
+    assert_eq!(unjudged.in_all(), Held { blocks: delivered, bytes });
+    assert_eq!(
+        (
+            unjudged.not_stored_for_room,
+            unjudged.not_stored_below_finality,
+            unjudged.removed_with_refused_ancestor,
+            unjudged.refused_for_vote_signature_length
+        ),
+        (0, 0, 0, 0)
+    );
+    assert_the_ledger_is_the_store(&engine, &side);
+    assert_eq!(*engine.head_id().as_bytes(), tip);
+}
+
+/// A block of this node's own key that finds no room is still shown to the
+/// watch of the node's own signatures: one for a slot above the node's
+/// signing record stops its duties, as it does when it is stored.
+#[test]
+fn a_block_of_this_nodes_own_key_that_finds_no_room_is_still_shown_to_its_signature_watch() {
+    let _clock = validator_lifecycle::clock_at(64);
+    let (mut engine, _dir, tip, side) = held_head_with_side_branch(1);
+    let like = engine.blocks.get(&side[0]).cloned().expect("stored by the fixture");
+    let (parent, slot) = (like.header.parent, like.header.slot);
+    outside_the_genesis_set(&mut engine);
+    for n in 0..UNJUDGED_BLOCKS_PER_PROPOSER {
+        let env = refused_at(&engine, &like, parent, slot, n as u16, 0);
+        assert_eq!(gossip(&mut engine, env, 0xD1), Verdict::Accept);
+    }
+    assert!(!engine.doppelganger_halted, "fixture: slots the signing record covers");
+    let head_slot = engine.blocks.get(&tip).expect("the head is stored").header.slot;
+    let above_the_record = refused_at(&engine, &like, parent, head_slot + 5, 500, 0);
+    let id = id_of(&above_the_record);
+    assert_eq!(gossip(&mut engine, above_the_record, 0xD1), Verdict::Ignore);
+    assert!(!engine.blocks.contains_key(&id));
+    assert_eq!(not_stored_for_room(&engine), 1);
+    assert!(engine.doppelganger_halted, "seen all the same");
+}
+
+// ---------------------------------------------------------------------------
+// What is not stored at all.
+// ---------------------------------------------------------------------------
+
+/// A block whose parent is canonical below the finality latch is not
+/// stored. On the finalized block itself, and on a canonical block above it
+/// that is below the justified checkpoint, a block is stored and takes a
+/// place like any other. With the operator's override set, a block below
+/// the latch is stored too.
+#[test]
+fn a_block_on_a_canonical_parent_below_the_finality_latch_is_not_stored() {
+    let (mut engine, _dir) = finality_latch_tests::engine_with_own_finality();
+    let (floor, finalized) = engine.finalized_latch.expect("fixture: the latch is armed");
+    assert!(floor >= 2, "fixture: canonical blocks below the latch, got height {floor}");
+    let tip = *engine.head_id().as_bytes();
+    let like = engine.blocks.get(&tip).cloned().expect("the head is stored");
+    let head_slot = like.header.slot;
+    let justified = engine.state.finality().justified.root;
+    let justified_height = engine.height_of(&justified).expect("the justified checkpoint is canonical");
+    assert!(justified_height > floor, "fixture: a justified checkpoint above the latch");
+    let below = *engine.chain[(floor - 1) as usize].1.as_bytes();
+    let at = *engine.chain[floor as usize].1.as_bytes();
+    assert_eq!(at, finalized);
+    outside_the_genesis_set(&mut engine);
+
+    let on_below = refused_at(&engine, &like, below, head_slot, 1, 0);
+    let on_the_latch = refused_at(&engine, &like, at, head_slot, 2, 0);
+    let again_below = refused_at(&engine, &like, below, head_slot, 3, 0);
+    let _key = engine.keys.take();
+    let _clock = validator_lifecycle::clock_at(head_slot);
+    let stored = engine.blocks.len();
+
+    let below_id = id_of(&on_below);
+    assert_eq!(gossip(&mut engine, on_below, 0xD1), Verdict::Ignore);
+    assert!(!engine.blocks.contains_key(&below_id));
+    assert_eq!(engine.blocks.unjudged().not_stored_below_finality, 1);
+    assert_eq!(not_stored_for_room(&engine), 0);
+
+    let latch_id = id_of(&on_the_latch);
+    assert_eq!(gossip(&mut engine, on_the_latch, 0xD1), Verdict::Accept);
+    assert_eq!(engine.blocks.unjudged().charge_of(&latch_id).map(|charge| charge.place), Some(Place::Shared));
+    assert_eq!(engine.blocks.len(), stored + 1);
+    assert_eq!(engine.blocks.unjudged().not_stored_below_finality, 1);
+
+    engine.finality_rewind_override = true;
+    let again_id = id_of(&again_below);
+    assert_eq!(gossip(&mut engine, again_below, 0xD1), Verdict::Accept);
+    assert!(engine.blocks.contains_key(&again_id), "with the operator's override it is stored");
+    assert_eq!(engine.blocks.unjudged().not_stored_below_finality, 1);
+    assert_the_ledger_is_the_store(&engine, &[]);
+    assert_eq!(*engine.head_id().as_bytes(), tip);
+}
+
+// ---------------------------------------------------------------------------
+// What leaves with a refused block.
+// ---------------------------------------------------------------------------
+
+/// When the side-branch validation refuses a stored block for something
+/// its id fixes, the blocks stored above it leave with it, and their
+/// places are free.
+#[test]
+fn the_blocks_stored_above_a_block_the_transition_refuses_leave_with_it() {
+    let _clock = validator_lifecycle::clock_at(64);
+    let (mut engine, _dir, tip, side) = held_head_with_side_branch(1);
+    let like = engine.blocks.get(&side[0]).cloned().expect("stored by the fixture");
+    let (parent, slot) = (like.header.parent, like.header.slot);
+    outside_the_genesis_set(&mut engine);
+
+    // A branch of four and a branch of two, both on the same parent.
+    let mut ids = Vec::new();
+    for (branch, length) in [(1u16, 4u64), (2, 2)] {
+        let mut on = parent;
+        for n in 0..length {
+            let env = refused_at(&engine, &like, on, slot + n, branch * 100 + n as u16, 0);
+            on = id_of(&env);
+            ids.push(on);
+            assert_eq!(gossip(&mut engine, env, 0xD1), Verdict::Accept);
+        }
+    }
+    assert_eq!(engine.blocks.unjudged().in_all().blocks, 6);
+    fold(&mut engine, 64);
+    assert!(ids.iter().all(|id| !engine.blocks.contains_key(id)), "every block of both branches is gone");
+    assert_eq!(engine.blocks.unjudged().removed_with_refused_ancestor, 4, "three above one, one above the other");
+    assert_eq!(engine.blocks.unjudged().in_all(), Held::default());
+    assert!(engine.blocks.is_validated(&side[0]), "the valid side block was validated");
+    assert_the_ledger_is_the_store(&engine, &[]);
+    assert_eq!(*engine.head_id().as_bytes(), tip);
+}
+
+/// What the removal asks for, one condition at a time: a refusal the id
+/// fixes, a run on the post-state of the block's own parent, and the body
+/// the header names. Validated blocks and what is above them stay.
+#[test]
+fn the_blocks_above_stay_unless_the_refusal_is_one_the_block_id_fixes() {
+    let _clock = validator_lifecycle::clock_at(64);
+    let (mut engine, _dir, tip, _side) = held_head_with_side_branch(1);
+    let like = engine.blocks.get(&tip).cloned().expect("the head is stored");
+    let head_slot = like.header.slot;
+    outside_the_genesis_set(&mut engine);
+    let head_state = engine.state.arc();
+    let another_state = engine.manifest.genesis_state();
+    assert_eq!(head_state.head().as_bytes(), &tip);
+    assert_ne!(another_state.head().as_bytes(), &tip);
+
+    // A block on the head and two above it, stored without the door.
+    let build = |engine: &mut Engine, tag: u16| -> [[u8; 32]; 3] {
+        let first = refused_at(engine, &like, tip, head_slot + 1, tag, 0);
+        let second = refused_at(engine, &like, id_of(&first), head_slot + 2, tag, 0);
+        let third = refused_at(engine, &like, id_of(&second), head_slot + 3, tag, 0);
+        let ids = [id_of(&first), id_of(&second), id_of(&third)];
+        for (id, env) in ids.iter().zip([first, second, third]) {
+            engine.blocks.insert(*id, env);
+        }
+        ids
+    };
+    let stays = |engine: &Engine, ids: &[[u8; 32]; 3]| ids.iter().all(|id| engine.blocks.contains_key(id));
+
+    // A refused proposer signature: a fact about one envelope.
+    let ids = build(&mut engine, 1);
+    engine.drop_stored_descendants_of_refused(&ids[0], BlockFailure::ProposerSignature, Some(&*head_state));
+    assert!(stays(&engine, &ids), "refused for its proposer signature");
+
+    // A run on a state that is not the parent's.
+    engine.drop_stored_descendants_of_refused(&ids[0], BlockFailure::Block, Some(&another_state));
+    assert!(stays(&engine, &ids), "run on another state");
+
+    // A stored body the header does not name.
+    let mut other_body = engine.blocks.get(&ids[0]).cloned().expect("stored");
+    let mut vote = forkchoice_tests::attest(0, head_slot + 1, tip);
+    vote.data.target_epoch = epoch_of(head_slot + 1);
+    other_body.body.attestations.push(vote);
+    assert_eq!(id_of(&other_body), ids[0]);
+    let named = engine.blocks.insert(ids[0], other_body).expect("stored");
+    engine.drop_stored_descendants_of_refused(&ids[0], BlockFailure::Block, Some(&*head_state));
+    assert!(stays(&engine, &ids), "a body the header does not name");
+    engine.blocks.insert(ids[0], named);
+
+    // A validated block above, and the block above that one.
+    engine.blocks.mark_validated(&ids[1]);
+    engine.drop_stored_descendants_of_refused(&ids[0], BlockFailure::Block, Some(&*head_state));
+    assert!(stays(&engine, &ids), "a validated block and what is above it");
+    assert_eq!(engine.blocks.unjudged().removed_with_refused_ancestor, 0);
+
+    // All three conditions met: the two above leave, the block itself is
+    // the caller's to remove.
+    let ids = build(&mut engine, 2);
+    engine.drop_stored_descendants_of_refused(&ids[0], BlockFailure::Block, Some(&*head_state));
+    assert!(engine.blocks.contains_key(&ids[0]));
+    assert!(!engine.blocks.contains_key(&ids[1]) && !engine.blocks.contains_key(&ids[2]));
+    assert_eq!(engine.blocks.unjudged().removed_with_refused_ancestor, 2);
+
+    // Without the state it ran on, the state this node keeps under the
+    // parent's id is what counts: at hand for the head, not for a parent
+    // whose state is not kept.
+    let ids = build(&mut engine, 3);
+    assert!(engine.exact_parent_state(&tip).is_some());
+    engine.drop_stored_descendants_of_refused(&ids[0], BlockFailure::Block, None);
+    assert!(!engine.blocks.contains_key(&ids[1]) && !engine.blocks.contains_key(&ids[2]));
+    let genesis = *engine.chain[0].1.as_bytes();
+    assert!(engine.exact_parent_state(&genesis).is_none(), "fixture: the genesis state is not kept at hand");
+    let deep = refused_at(&engine, &like, genesis, head_slot + 1, 4, 0);
+    let above = refused_at(&engine, &like, id_of(&deep), head_slot + 2, 4, 0);
+    let (deep_id, above_id) = (id_of(&deep), id_of(&above));
+    engine.blocks.insert(deep_id, deep);
+    engine.blocks.insert(above_id, above);
+    engine.drop_stored_descendants_of_refused(&deep_id, BlockFailure::Block, None);
+    assert!(engine.blocks.contains_key(&above_id), "the parent's state is not at hand");
+    // A canonical block is never the refused one.
+    engine.drop_stored_descendants_of_refused(&genesis, BlockFailure::Block, None);
+    assert_eq!(engine.chain.len(), 4);
+    assert!(engine.chain[1..].iter().all(|(_, id)| engine.blocks.contains_key(id.as_bytes())));
+    assert!(engine.blocks.contains_key(&deep_id) && engine.blocks.contains_key(&above_id));
+}
+
+// ---------------------------------------------------------------------------
+// The signature field of a body vote.
+// ---------------------------------------------------------------------------
+
+/// The bound is at least four times the longest signature of every signing
+/// mode: the static hybrid signature, the KES signature with the path of
+/// the deepest tree, and the 11,599 bytes of the longest consensus
+/// signature form in preparation. A mode added to the node is added here.
+#[test]
+fn the_bound_on_a_body_vote_signature_is_four_times_the_longest_of_every_signing_mode() {
+    use bloch_pos_committee::kes;
+    const LONGEST_FORM_IN_PREPARATION: usize = 11_599;
+    assert_eq!(MAX_BODY_VOTE_SIGNATURE_BYTES, 65_536);
+    assert_eq!(kes::HYBRID_SIGNATURE_MAX, 4_775);
+    assert_eq!(kes::HYBRID_SIGNATURE_MAX, bloch_crypto::crypto::max_signature_len());
+    assert_eq!(kes::MAX_SIGNATURE_LEN, 9_053);
+    assert_eq!(
+        kes::MAX_SIGNATURE_LEN,
+        4 + 4 + 4 + kes::MAX_LEAF_PK_LEN + 4 + kes::MAX_LEAF_SIG_LEN + 1 + 32 * usize::from(kes::MAX_DEPTH)
+    );
+    for longest in [kes::HYBRID_SIGNATURE_MAX, kes::MAX_SIGNATURE_LEN, LONGEST_FORM_IN_PREPARATION] {
+        assert!(MAX_BODY_VOTE_SIGNATURE_BYTES >= 4 * longest, "a mode of {longest} bytes");
+    }
+    // And it is far below what one field of the codec may be.
+    assert!(MAX_BODY_VOTE_SIGNATURE_BYTES * 100 < crate::codec::MAX_FIELD_LEN);
+}
+
+/// The static mode: a validator's signature is no longer than the mode's
+/// longest and verifies; the same signature made longer does not, at one
+/// byte above the mode's longest and at one byte above the door's bound.
+#[test]
+fn the_static_mode_signs_and_accepts_nothing_longer_than_its_longest_signature() {
+    use bloch_pos_committee::kes;
+    let (engine, _dir) = perf_support::proposing_engine();
+    let keys = engine.keys.as_ref().expect("the fixture holds a keystore");
+    let state = engine.state.arc();
+    let verifier = bloch_pos_committee::PolicyVerifier::consensus(&engine.gossip_verifier, 0);
+    let root = [0x3Cu8; 32];
+    let verifies =
+        |signature: &[u8]| kes::verify_validator(&*state, &verifier, 0, 0, &root, signature) == Some(true);
+
+    let mut longest = 0usize;
+    for _ in 0..8 {
+        let signature = keys.sign_for_epoch(0, &root);
+        assert!(signature.len() <= kes::HYBRID_SIGNATURE_MAX);
+        assert!(verifies(&signature), "fixture: the validator's own signature verifies");
+        longest = longest.max(signature.len());
+        for total in [kes::HYBRID_SIGNATURE_MAX + 1, MAX_BODY_VOTE_SIGNATURE_BYTES, MAX_BODY_VOTE_SIGNATURE_BYTES + 1] {
+            let mut longer = signature.clone();
+            longer.resize(total, 0);
+            assert!(!verifies(&longer), "{total} bytes");
+        }
+    }
+    println!("static mode: the longest of 8 signatures is {longest} bytes");
+    assert!(4 * longest <= MAX_BODY_VOTE_SIGNATURE_BYTES);
+}
+
+/// The KES mode: a signature with the longest key, the longest leaf
+/// signature and the path of the deepest tree is exactly the mode's longest
+/// and its decoder reads it; it reads nothing longer.
+#[test]
+fn the_kes_mode_reads_nothing_longer_than_its_longest_signature() {
+    use bloch_pos_committee::kes;
+    let at_max = kes::KesSignature {
+        index: 0,
+        leaf_pk: vec![1; kes::MAX_LEAF_PK_LEN],
+        sig: vec![2; kes::MAX_LEAF_SIG_LEN],
+        path: vec![[3; 32]; usize::from(kes::MAX_DEPTH)],
+    };
+    let encoded = at_max.encode();
+    assert_eq!(encoded.len(), kes::MAX_SIGNATURE_LEN);
+    assert_eq!(kes::KesSignature::decode(&encoded), Some(at_max));
+    for total in [kes::MAX_SIGNATURE_LEN + 1, MAX_BODY_VOTE_SIGNATURE_BYTES, MAX_BODY_VOTE_SIGNATURE_BYTES + 1] {
+        let mut longer = encoded.clone();
+        longer.resize(total, 0);
+        assert_eq!(kes::KesSignature::decode(&longer), None, "{total} bytes");
+    }
+    assert!(4 * kes::MAX_SIGNATURE_LEN <= MAX_BODY_VOTE_SIGNATURE_BYTES);
+}
+
+/// A block with a body vote whose signature field is longer than the bound
+/// is not read on: not stored and not parked, and the door answers
+/// `Ignore`. At the bound it is stored like any other.
+#[test]
+fn a_block_with_a_body_vote_signature_longer_than_the_bound_is_neither_stored_nor_parked() {
+    let _clock = validator_lifecycle::clock_at(64);
+    let (mut engine, _dir, tip, side) = held_head_with_side_branch(1);
+    let like = engine.blocks.get(&side[0]).cloned().expect("stored by the fixture");
+    let (parent, slot) = (like.header.parent, like.header.slot);
+    outside_the_genesis_set(&mut engine);
+    let stored = engine.blocks.len();
+    let waiting = |engine: &Engine| engine.orphans.len() + engine.deferred_orphans.len() + engine.future_blocks.len();
+    let parked = waiting(&engine);
+
+    let at_the_bound = refused_at(&engine, &like, parent, slot, 1, MAX_BODY_VOTE_SIGNATURE_BYTES);
+    let at_id = id_of(&at_the_bound);
+    assert_eq!(gossip(&mut engine, at_the_bound, 0xD1), Verdict::Accept);
+    assert!(engine.blocks.contains_key(&at_id));
+    assert_eq!(engine.blocks.unjudged().refused_for_vote_signature_length, 0);
+
+    // One byte more: on a known parent, on a parent this node does not
+    // hold, and for a slot ahead of the clock.
+    let unknown = [0x9Au8; 32];
+    for (n, (on, at)) in [(parent, slot), (unknown, slot), (parent, 65)].into_iter().enumerate() {
+        let over = refused_at(&engine, &like, on, at, 10 + n as u16, MAX_BODY_VOTE_SIGNATURE_BYTES + 1);
+        let over_id = id_of(&over);
+        assert_eq!(gossip(&mut engine, over, 0xD1), Verdict::Ignore, "case {n}");
+        assert!(!engine.blocks.contains_key(&over_id), "case {n}");
+        assert_eq!(waiting(&engine), parked, "case {n}: parked nowhere");
+        assert_eq!(engine.blocks.unjudged().refused_for_vote_signature_length, 1 + n as u64);
+    }
+    assert_eq!(engine.blocks.len(), stored + 1);
+    assert_eq!(not_stored_for_room(&engine), 0);
+    assert_eq!(*engine.head_id().as_bytes(), tip);
+}
+
+// ---------------------------------------------------------------------------
+// Following a heavier branch with the shared room full.
+// ---------------------------------------------------------------------------
+
+/// A node whose shared room is full of blocks the transition has not
+/// judged follows a competing branch that turns out heavier.
+///
+/// The first block of that branch is not stored when gossip, or a peer
+/// that is not configured, brings it: there is no room. The block above it
+/// is then a block on a parent this node does not hold: it is parked and
+/// the node asks for the gap, from before the missing block. What a
+/// configured peer answers is stored in the room of configured peers, the
+/// branch is weighed by fork choice like any stored branch, and when the
+/// votes of the majority are for it the head adopts it. The blocks that
+/// filled the shared room are still there.
+#[test]
+fn with_the_shared_room_full_a_heavier_branch_is_fetched_from_a_configured_peer_and_adopted() {
+    const KEYS: u32 = (UNJUDGED_BLOCKS_MAX / UNJUDGED_BLOCKS_PER_PROPOSER) as u32;
+    const BRANCH_SLOTS: u64 = 12;
+    let (mut engine, dir, others) = perf_support::proposing_engine_n(&[], KEYS + 2);
+    let mut signers = signers(&mut engine, &dir, others);
+    let genesis = *engine.chain[0].1.as_bytes();
+
+    // Branch B: a block in every slot of the first twelve, by whoever is
+    // drawn. Built here, handed back and taken out of the store.
+    for slot in 1..=BRANCH_SLOTS {
+        as_each(&mut engine, &mut signers, &|e| e.propose(slot));
+    }
+    let branch_b: Vec<BlockEnvelope> =
+        engine.chain[1..].iter().map(|(_, id)| engine.blocks[id.as_bytes()].clone()).collect();
+    assert_eq!(branch_b.len() as u64, BRANCH_SLOTS, "fixture: a block in every slot");
+    let b_tip = *engine.head_id().as_bytes();
+    let b_state_root = engine.state.state_root();
+    assert!(engine.do_reorg(genesis, Vec::new()), "fixture: B is handed back");
+    for block in &branch_b {
+        engine.blocks.remove(block.block_id().as_bytes()).expect("B was stored");
+    }
+    engine.pool.clear();
+
+    // Branch A, this node's chain: one block on genesis in the next slot,
+    // held as the head by one vote.
+    as_each(&mut engine, &mut signers, &|e| e.propose(BRANCH_SLOTS + 1));
+    assert_eq!(engine.chain.len(), 2, "fixture: this node's chain is one block on genesis");
+    let a_tip = *engine.head_id().as_bytes();
+    let like = engine.blocks.get(&a_tip).cloned().expect("the head is stored");
+    let own = forkchoice_tests::attest(0, BRANCH_SLOTS + 1, a_tip);
+    engine.pool.insert((own.validator, own.data.signing_root()), own);
+    outside_the_genesis_set(&mut engine);
+
+    // The shared room, filled: 32 keys at their share, blocks on genesis
+    // that the transition refuses.
+    let mut wall = 64u64;
+    let mut clock = validator_lifecycle::clock_at(wall);
+    let mut delivered_in_slot = 0usize;
+    let mut tag = 0u32;
+    for index in 1..=KEYS {
+        for _ in 0..UNJUDGED_BLOCKS_PER_PROPOSER {
+            if delivered_in_slot == BLOCK_VERIFICATIONS_TOTAL_PER_SLOT {
+                drop(clock);
+                wall += 1;
+                clock = validator_lifecycle::clock_at(wall);
+                delivered_in_slot = 0;
+            }
+            tag += 1;
+            let env = unjudged_by(key_of(&signers, index), index, &like, genesis, BRANCH_SLOTS + 2, tag, 0, 0);
+            let source = 0x40 + (delivered_in_slot / BLOCK_VERIFICATIONS_PER_SOURCE_PER_SLOT) as u8;
+            delivered_in_slot += 1;
+            assert_eq!(gossip(&mut engine, env, source), Verdict::Accept, "key {index}");
+        }
+    }
+    assert_eq!(engine.blocks.unjudged().shared().blocks, UNJUDGED_BLOCKS_MAX, "the shared room is full");
+    assert_eq!(*engine.head_id().as_bytes(), a_tip);
+    drop(clock);
+    let _clock = validator_lifecycle::clock_at(wall + 1);
+
+    // B's first block: no room, by gossip or from a peer that is not
+    // configured. B's second block: its parent is not held.
+    let refused_for_room = not_stored_for_room(&engine);
+    let first_id = id_of(&branch_b[0]);
+    assert_eq!(gossip(&mut engine, branch_b[0].clone(), 0x70), Verdict::Ignore);
+    assert_eq!(
+        engine.ingest_from_judged(branch_b[0].clone(), Source::Requested(Some([0xA0; 32]))),
+        Verdict::Ignore
+    );
+    assert!(!engine.blocks.contains_key(&first_id));
+    assert_eq!(not_stored_for_room(&engine), refused_for_room + 2);
+    let orphans = engine.orphans.len();
+    assert_eq!(gossip(&mut engine, branch_b[1].clone(), 0x70), Verdict::Ignore);
+    assert_eq!(engine.orphans.len(), orphans + 1, "parked: its parent is not held");
+    assert!(
+        engine.sync_after_slot() < branch_b[0].header.slot,
+        "the node asks for blocks from before the one it did not store"
+    );
+
+    // A configured peer answers with a page of its chain: all of B but its
+    // last block, one event after another, and then the parked blocks have
+    // their turn. The first block is stored. The second is answered from
+    // its parked copy, which gossip brought: promoted, that copy has no
+    // room. The blocks above it wait for it.
+    let last = branch_b.len() - 1;
+    let page = |engine: &mut Engine| {
+        for block in &branch_b[..last] {
+            assert_ne!(directed(engine, block.clone(), 0xC1), Verdict::Reject);
+        }
+        while engine.release_orphan_turn() {}
+    };
+    let held_of_b = |engine: &Engine| {
+        branch_b[..last].iter().filter(|block| engine.blocks.contains_key(block.block_id().as_bytes())).count()
+    };
+    page(&mut engine);
+    assert!(engine.blocks.contains_key(&first_id), "B's first block is stored");
+    assert_eq!(held_of_b(&engine), 1, "one page: the block gossip had parked is not stored yet");
+    assert!(engine.sync_after_slot() < branch_b[0].header.slot, "the node still asks");
+    // The next page: every block of it is stored, in the room of
+    // configured peers. The head has not moved.
+    page(&mut engine);
+    for (n, block) in branch_b[..last].iter().enumerate() {
+        assert_eq!(
+            engine.blocks.unjudged().charge_of(block.block_id().as_bytes()).map(|charge| charge.place),
+            Some(Place::ConfiguredPeer(Some([0xC1; 32]))),
+            "B's block {n}"
+        );
+    }
+    assert_eq!(*engine.head_id().as_bytes(), a_tip, "stored and not yet the heavier branch");
+    assert_eq!(engine.blocks.unjudged().shared().blocks, UNJUDGED_BLOCKS_MAX);
+
+    // The votes of the majority are for B.
+    let voted = *branch_b[last - 1].block_id().as_bytes();
+    for validator in 1..=KEYS / 2 + 2 {
+        let vote = forkchoice_tests::attest(validator, BRANCH_SLOTS + 2, voted);
+        engine.pool.insert((vote.validator, vote.data.signing_root()), vote);
+    }
+    // B's last block arrives; the head weighs the stored branches.
+    assert_eq!(directed(&mut engine, branch_b[last].clone(), 0xC1), Verdict::Accept);
+    assert_eq!(*engine.head_id().as_bytes(), b_tip, "the heavier branch is adopted");
+    assert_eq!(engine.state.state_root(), b_state_root, "the adopted state is B's own");
+    assert!(!engine.canonical.contains(&a_tip));
+    for block in &branch_b {
+        assert!(engine.canonical.contains(block.block_id().as_bytes()));
+    }
+    assert_eq!(engine.blocks.unjudged().from_configured_peers(), Held::default(), "judged: their places are free");
+    assert_eq!(engine.blocks.unjudged().shared().blocks, UNJUDGED_BLOCKS_MAX, "the shared room is as it was");
+    assert_the_ledger_is_the_store(&engine, &[]);
+}
+
+// ---------------------------------------------------------------------------
+// The bound, whatever is delivered.
+// ---------------------------------------------------------------------------
+
+/// Four wall epochs (64 minutes of 30-second slots) with no finalized epoch
+/// and deliveries in every wall slot: several keys, gossip sources, peers
+/// that are and are not configured, blocks on canonical parents and on
+/// stored blocks, small and large, and side-branch validation running in
+/// between. After every delivery the ledger is the store and every room is
+/// within its size.
+#[test]
+fn the_rooms_stay_within_their_sizes_through_an_hour_of_deliveries_without_finality() {
+    const KEYS: u32 = 6;
+    const WALL_SLOTS: u64 = 4 * SLOTS_PER_EPOCH;
+    let (mut engine, _dir, signers, _parent, like) = held_head_with_keys(KEYS);
+    let tip = *engine.head_id().as_bytes();
+    let canonical: Vec<[u8; 32]> = engine.chain[..3].iter().map(|(_, id)| *id.as_bytes()).collect();
+    assert!(engine.finalized_floor_slot().is_none(), "fixture: no epoch is final");
+
+    let mut tag = 0u32;
+    let mut last_stored: Vec<Option<([u8; 32], u64)>> = vec![None; KEYS as usize];
+    let (mut accepted, mut ignored) = (0usize, 0usize);
+    let (mut peak, mut peak_blocks) = (0usize, 0usize);
+    for wall in 64..64 + WALL_SLOTS {
+        let _clock = validator_lifecycle::clock_at(wall);
+        for index in 0..KEYS {
+            for form in 0..2u32 {
+                tag += 1;
+                // On a canonical block, or on this key's last stored block
+                // while it is stored.
+                let on_stored = last_stored[index as usize].filter(|(id, _)| form == 1 && engine.blocks.contains_key(id));
+                let (parent, slot) = match on_stored {
+                    Some((id, slot)) if slot < wall => (id, slot + 1),
+                    _ => (canonical[(tag % 3) as usize], 4 + u64::from(tag % 8)),
+                };
+                let (votes, fill) = match (tag % 24, tag % 5) {
+                    (0, _) => (17, 62 * 1024),
+                    (_, 1) => (3, 20 * 1024),
+                    _ => (0, 0),
+                };
+                let env = unjudged_by(key_of(&signers, index), index, &like, parent, slot, tag, votes, fill);
+                let id = id_of(&env);
+                let peer = [0xC0 + (index % 3) as u8; 32];
+                let verdict = match (tag + index) % 4 {
+                    0 => engine.ingest_from_judged(env, Source::Directed(Some(peer))),
+                    1 => engine.ingest_from_judged(env, Source::Requested(Some(peer))),
+                    _ => gossip(&mut engine, env, 0x40 + (index % 4) as u8),
+                };
+                assert_ne!(verdict, Verdict::Reject, "wall slot {wall}, key {index}");
+                let stored = engine.blocks.contains_key(&id);
+                assert_eq!(stored, engine.blocks.unjudged().charge_of(&id).is_some(), "stored is charged");
+                if stored {
+                    assert_eq!(verdict, Verdict::Accept);
+                    accepted += 1;
+                    last_stored[index as usize] = Some((id, slot));
+                } else {
+                    ignored += 1;
+                }
+                let all = assert_the_ledger_is_the_store(&engine, &[]);
+                peak = peak.max(all.bytes);
+                peak_blocks = peak_blocks.max(all.blocks);
+            }
+        }
+        // Side-branch validation, as the slot loop runs it.
+        for _ in 0..2 {
+            engine.validate_side_branch_turn(wall);
+            while engine.release_orphan_turn() {}
+        }
+        assert_the_ledger_is_the_store(&engine, &[]);
+        assert_eq!(*engine.head_id().as_bytes(), tip, "wall slot {wall}");
+    }
+    println!(
+        "{WALL_SLOTS} wall slots, {KEYS} keys: {accepted} stored, {ignored} not stored; \
+         at most {peak_blocks} blocks and {peak} bytes held; {} not stored for room, {} removed with a refused ancestor",
+        not_stored_for_room(&engine),
+        engine.blocks.unjudged().removed_with_refused_ancestor,
+    );
+    assert!(accepted > 0 && ignored > 0, "both happened");
+    assert!(not_stored_for_room(&engine) > 0);
+    assert!(peak <= UNJUDGED_BYTES_IN_ALL && peak_blocks <= UNJUDGED_BLOCKS_IN_ALL);
+    assert!(engine.finalized_floor_slot().is_none(), "no epoch became final");
+}

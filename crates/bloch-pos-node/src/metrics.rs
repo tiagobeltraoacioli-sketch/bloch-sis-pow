@@ -276,6 +276,28 @@ pub struct NodeMetrics {
     /// caught-up node; sustained growth is the same "sync trouble" the
     /// orphan pool's own counters diagnose, made visible without a log grep.
     pub blocks_parked: AtomicU64,
+    /// Stored side blocks the state transition has not judged, as the block
+    /// door charges them (`engine::side_store_budget`): both rooms. Zero on
+    /// a node with one chain in sight; bounded at 1,024.
+    pub unjudged_side_blocks: AtomicU64,
+    /// What those blocks are charged, in bytes: encoded length and
+    /// bookkeeping. Bounded at 64 MiB.
+    pub unjudged_side_block_bytes: AtomicU64,
+    /// Of those blocks, the ones held in the room of configured peers:
+    /// delivered by a configured peer when the shared room had no place.
+    pub unjudged_side_blocks_from_configured_peers: AtomicU64,
+    /// Authenticated blocks the door did not store because there was no
+    /// room for another block the transition has not judged.
+    pub side_blocks_not_stored_no_room_total: AtomicU64,
+    /// Authenticated blocks the door did not store because their parent is
+    /// canonical below this node's finalized checkpoint.
+    pub side_blocks_not_stored_below_finality_total: AtomicU64,
+    /// Stored blocks removed together with an ancestor the transition
+    /// refused for something its block id fixes.
+    pub side_blocks_removed_with_refused_ancestor_total: AtomicU64,
+    /// Blocks the door did not read on because a body vote's signature
+    /// field is longer than any signing mode produces.
+    pub blocks_refused_for_vote_signature_length_total: AtomicU64,
     /// Network events reserved in the engine queue budget and not yet handled
     /// (`net::QueueBudget`, external audit 2026-09-07 O06). Bounded by
     /// `net::ENGINE_QUEUE_CAP`; sustained at the cap means the engine is not
@@ -366,6 +388,13 @@ impl NodeMetrics {
             slot_secs: AtomicU64::new(0),
             keystore_sealed: AtomicU64::new(0),
             blocks_parked: AtomicU64::new(0),
+            unjudged_side_blocks: AtomicU64::new(0),
+            unjudged_side_block_bytes: AtomicU64::new(0),
+            unjudged_side_blocks_from_configured_peers: AtomicU64::new(0),
+            side_blocks_not_stored_no_room_total: AtomicU64::new(0),
+            side_blocks_not_stored_below_finality_total: AtomicU64::new(0),
+            side_blocks_removed_with_refused_ancestor_total: AtomicU64::new(0),
+            blocks_refused_for_vote_signature_length_total: AtomicU64::new(0),
             net_queue_inflight: AtomicU64::new(0),
             net_queue_bytes: AtomicU64::new(0),
             net_shed_blocks_total: AtomicU64::new(0),
@@ -617,6 +646,48 @@ impl NodeMetrics {
             "gauge",
             "Blocks parked rather than admitted: orphans plus finality-latch-refused branches (R3 M-1)",
             self.get(&self.blocks_parked),
+        );
+        series(
+            "bloch_pos_unjudged_side_blocks",
+            "gauge",
+            "Stored side blocks the state transition has not judged (bounded at 1024)",
+            self.get(&self.unjudged_side_blocks),
+        );
+        series(
+            "bloch_pos_unjudged_side_block_bytes",
+            "gauge",
+            "Bytes charged to stored side blocks the state transition has not judged (bounded at 64 MiB)",
+            self.get(&self.unjudged_side_block_bytes),
+        );
+        series(
+            "bloch_pos_unjudged_side_blocks_from_configured_peers",
+            "gauge",
+            "Unjudged stored side blocks held in the room of configured peers (bounded at 512)",
+            self.get(&self.unjudged_side_blocks_from_configured_peers),
+        );
+        series(
+            "bloch_pos_side_blocks_not_stored_no_room_total",
+            "counter",
+            "Authenticated blocks not stored: no room for another block the transition has not judged",
+            self.get(&self.side_blocks_not_stored_no_room_total),
+        );
+        series(
+            "bloch_pos_side_blocks_not_stored_below_finality_total",
+            "counter",
+            "Authenticated blocks not stored: parent is canonical below this node's finalized checkpoint",
+            self.get(&self.side_blocks_not_stored_below_finality_total),
+        );
+        series(
+            "bloch_pos_side_blocks_removed_with_refused_ancestor_total",
+            "counter",
+            "Stored blocks removed together with an ancestor the transition refused",
+            self.get(&self.side_blocks_removed_with_refused_ancestor_total),
+        );
+        series(
+            "bloch_pos_blocks_refused_for_vote_signature_length_total",
+            "counter",
+            "Blocks not read on: a body vote signature field longer than any signing mode produces",
+            self.get(&self.blocks_refused_for_vote_signature_length_total),
         );
         series(
             "bloch_pos_net_queue_inflight",
@@ -1228,6 +1299,13 @@ mod tests {
             "bloch_pos_peer_count_p2p",
             "bloch_pos_keystore_sealed",
             "bloch_pos_blocks_parked",
+            "bloch_pos_unjudged_side_blocks",
+            "bloch_pos_unjudged_side_block_bytes",
+            "bloch_pos_unjudged_side_blocks_from_configured_peers",
+            "bloch_pos_side_blocks_not_stored_no_room_total",
+            "bloch_pos_side_blocks_not_stored_below_finality_total",
+            "bloch_pos_side_blocks_removed_with_refused_ancestor_total",
+            "bloch_pos_blocks_refused_for_vote_signature_length_total",
             "bloch_pos_last_applied_unix",
             "bloch_pos_net_queue_inflight",
             "bloch_pos_net_queue_bytes",
