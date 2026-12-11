@@ -1750,11 +1750,9 @@ struct InboundSources {
 ///
 /// A dialled connection is recorded as a configured peer's
 /// ([`Loop::note_dialed`], [`Loop::is_configured_peer`]) only when it is a
-/// dial to one of these. This node's own dials are all to configured
-/// addresses, but the swarm also dials on a behaviour's behalf: a sync
-/// request to a peer whose connection has just closed is dialled at the
-/// addresses that peer advertised through identify. A peer reached that way
-/// chose the address itself; it is not one the operator configured.
+/// dial to one of these. The swarm dials for its behaviours as well as on
+/// this node's request, so "this node dialled it" is checked against the
+/// entries here and not taken from the direction of the connection alone.
 #[derive(Default)]
 struct ConfiguredAddrs(Vec<(Multiaddr, Option<PeerId>)>);
 
@@ -2368,9 +2366,8 @@ fn handle_swarm_event(
         SwarmEvent::ConnectionEstablished { peer_id, connection_id, ref endpoint, num_established, .. } => {
             connection_diagnostic(|| println!("p2p: connected {peer_id}"));
             if let libp2p::core::ConnectedPoint::Dialer { address, .. } = endpoint {
-                // Only a dial to an address the operator configured: the
-                // record is what says a peer is a configured one, and the
-                // swarm also dials addresses a peer advertised itself
+                // Only a dial to an entry the operator configured: the
+                // record is what says a peer is a configured one
                 // ([`ConfiguredAddrs`]).
                 if st.configured.names(address, &peer_id) {
                     st.note_dialed(address.clone(), peer_id);
@@ -4295,11 +4292,10 @@ mod tests {
     }
 
     /// A dialled connection makes its peer a configured one only when the
-    /// dial was to an address the operator configured. The swarm also dials
-    /// on a behaviour's behalf, at an address the peer advertised itself;
-    /// such a connection is established like any other and leaves no
-    /// record, so its peer has no configured peer's place, no exemption
-    /// from the inbound share and no redial entry.
+    /// dial was to an entry the operator configured. A dialled connection
+    /// to any other address is established like any other and leaves no
+    /// record: its peer has no configured peer's place, no exemption from
+    /// the inbound share and no redial entry.
     #[test]
     fn only_a_dial_to_a_configured_address_makes_a_configured_peer() {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -4339,11 +4335,11 @@ mod tests {
             ));
         };
 
-        // A peer reached at an address it advertised itself.
+        // A dialled connection to an address that is no entry.
         let stranger = PeerId::random();
-        let advertised: Multiaddr = "/ip4/198.51.100.7/tcp/4001".parse().unwrap();
-        dialled(&mut st, stranger, &advertised);
-        dialled(&mut st, stranger, &format!("{advertised}/p2p/{stranger}").parse().unwrap());
+        let elsewhere: Multiaddr = "/ip4/198.51.100.7/tcp/4001".parse().unwrap();
+        dialled(&mut st, stranger, &elsewhere);
+        dialled(&mut st, stranger, &format!("{elsewhere}/p2p/{stranger}").parse().unwrap());
         assert!(!st.is_configured_peer(&stranger), "a dial to an address nobody configured makes no configured peer");
         assert!(st.dialed.is_empty() && st.dialed_order.is_empty(), "and leaves no record");
         // This node's own listen address is not an entry it dials.
@@ -4366,7 +4362,7 @@ mod tests {
 
         // An entry with a peer id: that peer, at whichever address it was
         // reached; and nobody else at the entry's address.
-        dialled(&mut st, named, &advertised);
+        dialled(&mut st, named, &elsewhere);
         assert!(st.is_configured_peer(&named), "the operator named this peer");
         let other = PeerId::random();
         dialled(&mut st, other, &without_peer_id(&by_id));
