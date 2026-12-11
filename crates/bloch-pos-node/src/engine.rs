@@ -1927,11 +1927,78 @@ struct SyncRewindBackoff {
     deliverers: VecDeque<u64>,
 }
 
-/// Distinct authenticated proposals retained per genesis validator duty.
-/// One is the protocol intent; two preserve the complete equivocation pair.
-/// A third proposal signed by the same key for the same slot proves nothing
-/// new and is ignored as node-local retention pressure, never peer fault.
+/// Distinct authenticated proposals admitted on the door's word per genesis
+/// validator duty and authority. One is the protocol intent; two preserve
+/// the complete equivocation pair. A third proposal signed under the same
+/// authority for the same slot proves nothing new, and is not admitted on
+/// the door's word: it is stored only on the stronger standard of
+/// [`Engine::admit_above_the_duty_count`], and otherwise ignored as
+/// node-local retention pressure, never peer fault.
+///
+/// "Per authority": the count is kept per authority fingerprint the door
+/// authenticated the envelope under
+/// (`bloch_pos_committee::kes::authority_fingerprint`). The door reads a
+/// proposer's authority from a state it holds, which need not be the
+/// parent's own post-state (see `SideValidation::failed`), so the key at a
+/// genesis index is no longer the same on every state this node may judge
+/// by. A count taken under one authority says nothing about envelopes
+/// authenticated under another, and does not bind them.
 const MAX_PROPOSALS_PER_GENESIS_DUTY: usize = 2;
+
+/// Proposals of one genesis validator duty and authority stored ABOVE
+/// [`MAX_PROPOSALS_PER_GENESIS_DUTY`] because they passed the transition on
+/// their parent's own post-state before they were stored
+/// ([`Engine::admit_above_the_duty_count`]). A further one that passes is
+/// stored only when a parked authenticated block builds on it, or on the
+/// one place of the configured peer that delivered it. Every such block is
+/// one the consensus rules accept, so only the scheduled proposer can make
+/// one, and each beyond the first is an equivocation.
+const MAX_JUDGED_PROPOSALS_PER_GENESIS_DUTY: usize = 2;
+
+/// How far, in epochs, a block above the duty count may sit past its
+/// parent's post-state for the door to run it through the transition
+/// ([`Engine::admit_above_the_duty_count`]). A block follows its parent in
+/// the same epoch or the next one except after a whole epoch without
+/// blocks; a longer gap is a longer roll inside the transition, which the
+/// door does not pay for a block that may be anything.
+const JUDGED_PROPOSAL_MAX_EPOCH_GAP: u64 = 1;
+
+/// What is on record for one genesis validator duty under one authority
+/// ([`Engine::proposal_admission_counts`]). Nothing in it is ever given
+/// back; the record goes when finality passes the duty's slot.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct DutyProposals {
+    /// Distinct block ids admitted on the door's word. From the network at
+    /// most [`MAX_PROPOSALS_PER_GENESIS_DUTY`].
+    admitted: usize,
+    /// Blocks stored above that count after passing the transition, on no
+    /// other ground. At most [`MAX_JUDGED_PROPOSALS_PER_GENESIS_DUTY`].
+    judged: usize,
+    /// The configured peers (`Source::Directed`, by transport identity)
+    /// whose one block above that count was stored on their own place:
+    /// at most one entry per configured peer.
+    directed: Vec<Option<[u8; 32]>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Transition runs [`Engine::admit_above_the_duty_count`] made on this
+    /// thread: what its tests read to pin the work a block above the count
+    /// can cost.
+    static JUDGEMENTS_ABOVE_THE_DUTY_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The answer of [`Engine::admit_proposal_variant`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProposalAdmission {
+    /// Admitted on the door's word, as any authenticated block is: not a
+    /// genesis index, an id already on record, this node's own block, or a
+    /// place within [`MAX_PROPOSALS_PER_GENESIS_DUTY`].
+    WithinCount,
+    /// The duty already has [`MAX_PROPOSALS_PER_GENESIS_DUTY`] ids on
+    /// record under this authority. Nothing was recorded.
+    AboveCount,
+}
 
 /// Cap on [`Engine::parked_refused_finality`] (R3 M-1). Same order as
 /// [`ORPHAN_MAX`] and the same FIFO-eviction shape, for the same reason:
@@ -3314,12 +3381,14 @@ struct Engine {
     finalized_sweep: Option<(u64, u64)>,
     /// Sweeps of the block inventory by [`Self::prune_below_finalized`].
     finalized_sweeps: u64,
-    /// Authenticated genesis-key proposal ids observed above the finalized
-    /// floor, and their per-duty counts. This prevents deferred promotion
-    /// from charging the same proposal twice while bounding equivocation
-    /// variants before they enter fork-choice retention.
+    /// Authenticated genesis-key proposal ids admitted on the door's word
+    /// above the finalized floor, and what is on record per duty and
+    /// authority ([`DutyProposals`]; the key is proposer, slot, authority
+    /// fingerprint). This prevents deferred promotion from charging the
+    /// same proposal twice while bounding equivocation variants before they
+    /// enter fork-choice retention.
     proposal_admission_seen: BTreeMap<[u8; 32], (u32, u64)>,
-    proposal_admission_counts: BTreeMap<(u32, u64), usize>,
+    proposal_admission_counts: BTreeMap<(u32, u64, [u8; 32]), DutyProposals>,
     /// Envelopes turned away at the door, by reason.
     rejected_unsigned: u64,
     rejected_future: u64,
@@ -5281,6 +5350,20 @@ impl Engine {
         {
             return false;
         }
+        // The authority the block door reads for a block on this head (the
+        // head is the parent here): the one the duty count is kept under.
+        // Only genesis indices are counted, so only they are looked up.
+        let authority = self
+            .genesis_validator_indices
+            .contains(&env.header.proposer_index)
+            .then(|| {
+                bloch_pos_committee::kes::authority_fingerprint(
+                    &*self.state.arc(),
+                    env.header.proposer_index,
+                    epoch_of(env.header.slot),
+                )
+            })
+            .flatten();
         if !self.apply_canonical(&env) {
             return false;
         }
@@ -5291,12 +5374,15 @@ impl Engine {
         // the growing canonical map to prove that after every frame was the
         // other quadratic replay cost this path removes.
         self.observe_proposer_equivocation(&env);
-        let _ = self.admit_proposal_variant(
-            id,
-            env.header.proposer_index,
-            env.header.slot,
-            Source::Local,
-        );
+        if let Some(authority) = authority {
+            let _ = self.admit_proposal_variant(
+                id,
+                env.header.proposer_index,
+                env.header.slot,
+                authority,
+                Source::Local,
+            );
+        }
         self.blocks.insert(id, env);
         // `apply_canonical` ran the full transition above, before the block
         // was stored, so its own `mark_validated` found nothing to index.
@@ -6298,17 +6384,21 @@ impl Engine {
         }
         let authenticated = AuthenticatedBlockAdmission::new(&env, &authenticated_authority);
 
-        if !self.admit_proposal_variant(
+        // The signature proves the key equivocated, not that the relay is
+        // malicious. Two variants retain the complete evidence pair. A
+        // third is not admitted on this door's word: it is held nowhere,
+        // and stored only if it passes the stronger test below
+        // (`admit_above_the_duty_count`), because it may be the one block
+        // the consensus rules accept for the duty. Whatever becomes of it,
+        // its relay is never charged: every refusal from here on is
+        // `Ignore` for such a block.
+        let above_count = self.admit_proposal_variant(
             id,
             env.header.proposer_index,
             env.header.slot,
+            authenticated_authority,
             src,
-        ) {
-            // The signature proves the key equivocated, not that the relay is
-            // malicious. Two variants retain the complete evidence pair; a
-            // third is local retention pressure and is silently ignored.
-            return (Verdict::Ignore, None);
-        }
+        ) == ProposalAdmission::AboveCount;
 
         // TX-16: authenticate the fixed-size header BEFORE hashing or decoding
         // the attacker-sized body. The proposal signature commits to
@@ -6319,6 +6409,9 @@ impl Engine {
         if env.header.attestation_root != derive::attestation_root(&env.body.attestations)
             || env.header.body_root != derive::body_root(&env.body.transactions)
         {
+            if above_count {
+                return (Verdict::Ignore, None);
+            }
             crate::net::rejection_log::emit(crate::net::rejection_log::Class::Block, || eprintln!(
                 "reject {}: body/attestation commitment mismatch",
                 crate::codec::hex8(&id)
@@ -6371,6 +6464,7 @@ impl Engine {
         // same untrusted bytes twice.
         let decoded_transactions = match body_transactions(&env) {
             Ok(txs) => txs,
+            Err(_) if above_count => return (Verdict::Ignore, None),
             Err(e) => {
                 crate::net::rejection_log::emit(crate::net::rejection_log::Class::Block, || eprintln!("reject {}: {e}", crate::codec::hex8(&id)));
                 return (Verdict::Reject, None);
@@ -6379,6 +6473,12 @@ impl Engine {
         // Authenticated near-future blocks must not enter fork choice until
         // their signed slot. Bound both count and payload memory (EN-05).
         if src.bounded_by_wall_clock() && self.live && env.header.slot > self.wall_slot() {
+            if above_count {
+                // Nothing above the duty count is held for later: the pool
+                // of near-future blocks keeps the room it has for blocks
+                // within the count.
+                return (Verdict::Ignore, None);
+            }
             if let Some((_, _, held_proof, _)) = self.future_blocks.get(&id) {
                 // Another envelope with this id already waits for the slot
                 // (an exact repeat was answered above). The map holds one
@@ -6424,6 +6524,14 @@ impl Engine {
         if !self.canonical.contains(&env.header.parent)
             && !self.blocks.contains_key(&env.header.parent)
         {
+            if above_count {
+                // Nor parked: every authenticated genesis-index block in
+                // the orphan pool holds a place within the count of its own
+                // duty, which is what bounds the blocks it can make wanted
+                // (`admit_above_the_duty_count`). It comes back from the
+                // peers this node syncs from once its parent is held.
+                return (Verdict::Ignore, None);
+            }
             self.park_orphan_authenticated(id, env, src, Some(authenticated));
             return (Verdict::Ignore, None);
         }
@@ -6438,6 +6546,15 @@ impl Engine {
         // catch, symmetric with the attestation hook in `apply_decision`.
         let proposer_index = env.header.proposer_index;
         let proposer_slot = env.header.slot;
+        if above_count
+            && (self.blocks.contains_key(&id)
+                || !self.admit_above_the_duty_count(id, &env, src, &authenticated_authority))
+        {
+            // Above the duty count and not stored on the stronger standard
+            // (or another envelope with its id is stored: nothing above the
+            // count waits in the orphan pool for that one's verdict).
+            return (Verdict::Ignore, None);
+        }
         if let Some(held) = self.blocks.get(&id) {
             // Another envelope with this id is stored and the transition
             // has not judged it (see the top of this function): the one
@@ -6809,35 +6926,167 @@ impl Engine {
         verifies.then_some(authority)
     }
 
-    /// Record one authenticated proposal, returning false only when gossip
-    /// would add a third distinct variant for one genesis-key duty.
+    /// Record one authenticated proposal, unless a network source would add
+    /// a third distinct variant for one genesis-key duty under one
+    /// authority ([`ProposalAdmission::AboveCount`], nothing recorded).
     ///
-    /// Genesis membership matters: those keys are immutable on every branch,
-    /// so authentication at the head is branch-independent. Deposit-added
-    /// indices may name different keys on competing branches and remain
-    /// outside this local cap until parent-derived admission exists.
+    /// Genesis membership matters: deposit-added indices may name different
+    /// keys on competing branches and remain outside this local cap until
+    /// parent-derived admission exists. A genesis index names one static
+    /// key on every branch, but since the KES gate the AUTHORITY the door
+    /// reads for it (the static key, or the KES key of a period) depends on
+    /// the state the door judges by, which need not be the state the
+    /// transition judges by. So the count is kept per `authority`, the
+    /// fingerprint the envelope was authenticated under: envelopes that
+    /// verify under one authority pass or fail the transition's proposer
+    /// check together (`SideValidation::authority_failed`), and a count of
+    /// them says nothing about an envelope that verifies under another.
     fn admit_proposal_variant(
         &mut self,
         id: [u8; 32],
         proposer: u32,
         slot: u64,
+        authority: [u8; 32],
         src: Source,
-    ) -> bool {
+    ) -> ProposalAdmission {
         if !self.genesis_validator_indices.contains(&proposer) {
-            return true;
+            return ProposalAdmission::WithinCount;
         }
         if self.proposal_admission_seen.contains_key(&id) {
-            return true;
+            return ProposalAdmission::WithinCount;
         }
-        let duty = (proposer, slot);
-        let count = self.proposal_admission_counts.get(&duty).copied().unwrap_or(0);
-        if src.bounded_by_wall_clock() && count >= MAX_PROPOSALS_PER_GENESIS_DUTY {
+        let duty = (proposer, slot, authority);
+        let admitted = self.proposal_admission_counts.get(&duty).map_or(0, |on_record| on_record.admitted);
+        if src.bounded_by_wall_clock() && admitted >= MAX_PROPOSALS_PER_GENESIS_DUTY {
+            return ProposalAdmission::AboveCount;
+        }
+        self.proposal_admission_seen.insert(id, (proposer, slot));
+        self.proposal_admission_counts.entry(duty).or_default().admitted = admitted.saturating_add(1);
+        ProposalAdmission::WithinCount
+    }
+
+    /// Take the one place above the count that the configured peer behind
+    /// `src` has for this duty and authority, if `src` is one
+    /// (`Source::Directed`) and has not used it. Deliveries without a
+    /// transport identity share one place.
+    fn take_directed_place(&mut self, duty: (u32, u64, [u8; 32]), src: Source) -> bool {
+        let Source::Directed(peer) = src else { return false };
+        let on_record = self.proposal_admission_counts.entry(duty).or_default();
+        if on_record.directed.contains(&peer) {
             return false;
         }
-        self.proposal_admission_seen.insert(id, duty);
-        self.proposal_admission_counts
-            .insert(duty, count.saturating_add(1));
+        on_record.directed.push(peer);
         true
+    }
+
+    /// Take one of the [`MAX_JUDGED_PROPOSALS_PER_GENESIS_DUTY`] places a
+    /// duty and authority has for blocks above the count that passed the
+    /// transition, if one is left.
+    fn take_judged_place(&mut self, duty: (u32, u64, [u8; 32])) -> bool {
+        let on_record = self.proposal_admission_counts.entry(duty).or_default();
+        if on_record.judged >= MAX_JUDGED_PROPOSALS_PER_GENESIS_DUTY {
+            return false;
+        }
+        on_record.judged = on_record.judged.saturating_add(1);
+        true
+    }
+
+    /// Whether an authenticated envelope in the orphan pool, waiting or
+    /// queued for the door, names `id` as its parent: something this node
+    /// holds, and could check the proposer of, builds on that block.
+    fn wanted_by_a_parked_block(&self, id: &[u8; 32]) -> bool {
+        self.orphans
+            .iter()
+            .chain(self.deferred_orphans.iter())
+            .any(|(_, held, _, proof, _)| proof.is_some() && held.header.parent == *id)
+    }
+
+    /// Whether `env`, an authenticated block of a genesis index ABOVE the
+    /// count of its duty ([`ProposalAdmission::AboveCount`]) whose parent
+    /// this node holds, is stored all the same.
+    ///
+    /// The count bounds what is admitted on the door's word alone: blocks
+    /// that may be anything, kept and run through the transition later. It
+    /// used to refuse everything above it, from gossip and from sync alike,
+    /// and what took the two places needed only a signature this door
+    /// accepts. So the record of a duty could keep out the one block the
+    /// consensus rules accept for it, for as long as the record lasted. A
+    /// block above the count is still not admitted on the door's word.
+    ///
+    /// **Judged first.** When the parent's own post-state is at hand (the
+    /// head, the reorg ring, a state of the side-branch fold) and at most
+    /// [`JUDGED_PROPOSAL_MAX_EPOCH_GAP`] epochs behind the block, the block
+    /// is run through the transition on it, now. Refused: never stored, on
+    /// any ground below.
+    ///
+    /// Otherwise it is stored on the first of these grounds that holds,
+    /// none of which anything admitted earlier for the duty can use up
+    /// before the block the consensus rules accept arrives:
+    ///
+    /// 1. **Wanted** ([`Self::wanted_by_a_parked_block`]): an authenticated
+    ///    parked block names it as parent, so something this node holds
+    ///    builds on it. Takes no place. A block above the count is never
+    ///    parked (the callers refuse it before either pool), so every
+    ///    genesis-index block that can make another wanted holds a place
+    ///    within the count of its own duty, and a wanted block, being
+    ///    stored, cannot make its own parent wanted in turn.
+    /// 2. **A configured peer's own place** ([`Self::take_directed_place`]):
+    ///    `Source::Directed` is a block read from a connection this node
+    ///    dialled to an address its operator configured, the connections
+    ///    sync is asked on. Each such peer has ONE place per duty and
+    ///    authority, which no other source can take. So what a node is
+    ///    given by the peers it syncs from does not depend on what anyone
+    ///    else sent it for the duty before.
+    /// 3. **Judged** ([`Self::take_judged_place`]): it passed the
+    ///    transition just now, so it is a block the consensus rules accept,
+    ///    and one of [`MAX_JUDGED_PROPOSALS_PER_GENESIS_DUTY`] places for
+    ///    such blocks is left.
+    ///
+    /// Bounds. Nothing is displaced and nothing is given back. A refused
+    /// block leaves nothing behind (not even an entry in the memory of
+    /// failed side blocks, which it could otherwise be used to flush).
+    /// Work: at most one transition per block that gets here, after a
+    /// signature verification its source paid for from its lane, so no
+    /// more per source and wall slot than the lane allows, which is what
+    /// already bounds the runs of a refused block offered again. Retention
+    /// above the count, per duty and authority: transition-valid blocks
+    /// (two, plus wanted ones, plus one per configured peer) and unjudged
+    /// ones (one per authenticated parked block naming it, one per
+    /// configured peer).
+    ///
+    /// Nothing here is a verdict on the sender: the caller answers `Ignore`
+    /// for whatever is not stored.
+    fn admit_above_the_duty_count(
+        &mut self,
+        id: [u8; 32],
+        env: &BlockEnvelope,
+        src: Source,
+        authority: &[u8; 32],
+    ) -> bool {
+        if self.reorg_anchors.side.failed_index.contains(&id) {
+            // No envelope with this id passes the transition: it failed
+            // here before for something the id fixes.
+            return false;
+        }
+        let duty = (env.header.proposer_index, env.header.slot, *authority);
+        let epoch = epoch_of(env.header.slot);
+        let pre = self
+            .exact_parent_state(&env.header.parent)
+            .filter(|pre| epoch <= epoch_of(pre.slot()).saturating_add(JUDGED_PROPOSAL_MAX_EPOCH_GAP));
+        let judged = match pre {
+            Some(pre) => {
+                #[cfg(test)]
+                JUDGEMENTS_ABOVE_THE_DUTY_COUNT.with(|runs| runs.set(runs.get().saturating_add(1)));
+                if self.transition_judged(&pre, env).is_err() {
+                    return false;
+                }
+                true
+            }
+            None => false,
+        };
+        self.wanted_by_a_parked_block(&id)
+            || self.take_directed_place(duty, src)
+            || (judged && self.take_judged_place(duty))
     }
 
     /// The first slot of this node's finalized epoch: the floor below which
@@ -6890,7 +7139,7 @@ impl Engine {
             return;
         }
         self.proposal_admission_seen.retain(|_, (_, slot)| *slot >= floor);
-        self.proposal_admission_counts.retain(|(_, slot), _| *slot >= floor);
+        self.proposal_admission_counts.retain(|(_, slot, _), _| *slot >= floor);
     }
 
     /// Drop non-canonical blocks — stored and parked — that sit below the
@@ -6914,7 +7163,7 @@ impl Engine {
         self.finalized_sweep = Some((floor, epoch_of(self.wall_slot())));
         self.finalized_sweeps = self.finalized_sweeps.saturating_add(1);
         self.proposal_admission_seen.retain(|_, (_, slot)| *slot >= floor);
-        self.proposal_admission_counts.retain(|(_, slot), _| *slot >= floor);
+        self.proposal_admission_counts.retain(|(_, slot, _), _| *slot >= floor);
         let mut pending: VecDeque<[u8; 32]> = self.blocks.iter()
             .filter(|(id, env)| env.header.slot < floor && !self.canonical.contains(*id))
             .map(|(id, _)| *id).collect();

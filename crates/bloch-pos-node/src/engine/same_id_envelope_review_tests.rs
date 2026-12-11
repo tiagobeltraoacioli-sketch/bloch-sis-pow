@@ -3,7 +3,7 @@
 //! Independent review of `eb52b12c..fd9110eb` (2026-12-10): the orderings
 //! and windows the tests of the parent module leave out.
 //!
-//! Two kinds of test, told apart by name:
+//! Three kinds of test, told apart by name:
 //!
 //! - `holds_*`: a property the change claims, exercised in an ordering the
 //!   parent module does not cover (after the memory forgot an entry, with
@@ -15,6 +15,12 @@
 //!   behaviour at `a643ae53`: it passes today, and the assertions marked
 //!   `RESIDUAL` state the loss. When the behaviour is changed these are
 //!   the assertions to invert; until then they keep the cost on record.
+//! - `fixed_*`: a `residual_*` test whose behaviour has since been changed
+//!   (the per-duty proposal count: per authority, and no longer a refusal
+//!   of everything above it). The assertions that pinned the loss are
+//!   inverted and marked `FIXED`; the fixture and the steps before them
+//!   are the ones the review wrote. The bounds of that change have their
+//!   own tests in the child module `duty_count`.
 //!
 //! The divergence between the door and the transition is produced as in
 //! the parent module (the state the door reads for a parent names another
@@ -398,52 +404,71 @@ fn residual_an_envelope_waiting_on_a_stored_one_rewinds_the_sync_cursor_and_outl
 
 // ---------------------------------------------------------------------------
 // The per-duty proposal count (outside the four commits; same actor, same
-// window, same kind of loss).
+// window, same kind of loss). Changed since the review: see `fixed_*` in the
+// module documentation.
 // ---------------------------------------------------------------------------
 
-/// `admit_proposal_variant` holds, per genesis validator duty
+/// The authority fingerprint the door reads for `proposer` in `epoch` on
+/// the state `state`: what the duty count is kept under.
+fn authority_on(state: &CommittedState, proposer: u32, epoch: u64) -> [u8; 32] {
+    bloch_pos_committee::kes::authority_fingerprint(state, proposer, epoch).expect("the state knows the proposer")
+}
+
+/// `admit_proposal_variant` records, per genesis validator duty
 /// `(proposer, slot)`, at most `MAX_PROPOSALS_PER_GENESIS_DUTY` block ids
-/// whose proposer signature the DOOR accepted, and refuses any further id
-/// from every network source (gossip and directed sync alike). The count is
-/// taken right after authentication, on the door's word alone, and is
-/// released only when finality passes the slot.
+/// whose proposer signature the DOOR accepted. The count is taken right
+/// after authentication, on the door's word alone, and is released only
+/// when finality passes the slot.
 ///
-/// Its premise ("genesis keys are immutable on every branch, so
-/// authentication at the head is branch-independent") is the one the four
-/// reviewed commits were written to stop relying on: where the door reads
-/// another authority for the proposer than the transition does, the holder
-/// of the key the door accepts signs two throwaway headers for a duty, and
-/// the block the consensus rules accept for that duty (another id, so the
-/// envelope memory of the change does not apply) is refused from then on.
+/// As reviewed, the count was kept for the duty whatever authority the
+/// door had read, and every further id was refused from every network
+/// source. Two headers the transition refuses were then enough to keep out
+/// the block the consensus rules accept for the duty, by gossip and by
+/// sync, until the record went.
 ///
-/// Here on the head, where the loss is plain: the two headers are stored,
-/// run through the transition, refused and removed; the valid block for
-/// the same slot is then refused by the count and the head does not
-/// advance, by gossip or by sync.
+/// Here on the head: the two headers are stored, run through the
+/// transition, refused and removed, and both stay on record. The valid
+/// block for the same slot, delivered from `delivered_by`, is stored and
+/// becomes the head.
 ///
 /// `other_authority`: the two headers are signed by the key the door reads
-/// while the transition reads another (the window of this review), and are
-/// refused for their proposer signature. Otherwise they are signed by the
-/// proposer's own key over a wrong state root (the count as it was before
-/// the series, with no divergence at all), and are refused for that.
-fn two_refused_headers_use_up_the_duty_on_the_head(other_authority: bool) {
+/// while the transition reads another (the window of the review), and are
+/// refused for their proposer signature. The count they took is the count
+/// of THAT authority; the valid block, authenticated under the registered
+/// one, is admitted within its own. Otherwise they are signed by the
+/// proposer's own key over a wrong state root (no divergence at all), and
+/// are refused for that. The valid block is then above the count of its
+/// duty and authority, and is stored because it passes the transition on
+/// the head's own state before it is stored (from a configured peer: on
+/// that peer's own place).
+fn two_refused_headers_for_a_duty_on_the_head(other_authority: bool, delivered_by: Source) {
     let _clock = validator_lifecycle::clock_at(8);
     let (mut engine, _dir, next) = engine_and_next_block();
     let id = *next.block_id().as_bytes();
     let parent = next.header.parent;
-    let duty = (next.header.proposer_index, next.header.slot);
-    assert!(engine.genesis_validator_indices.contains(&duty.0), "fixture: a genesis index, so the duty is counted");
+    let (proposer, slot) = (next.header.proposer_index, next.header.slot);
+    let epoch = epoch_of(slot);
+    let registered = authority_on(&engine.state.arc(), proposer, epoch);
+    let duty = (proposer, slot, registered);
+    assert!(engine.genesis_validator_indices.contains(&proposer), "fixture: a genesis index, so the duty is counted");
     assert_eq!(*engine.head_id().as_bytes(), parent, "fixture: the block is the next one on the head");
     // The fixture PRODUCED `next` on this engine before it rewound, so the
     // block's id is on record for the duty (a proposal of this node's own
     // counts like any other). The node under test is one that has not seen
     // the block yet: nothing is on record for the duty.
-    assert_eq!(engine.proposal_admission_counts.get(&duty).copied(), Some(1), "fixture: the engine's own proposal");
+    assert_eq!(
+        engine.proposal_admission_counts.get(&duty).map(|on_record| on_record.admitted),
+        Some(1),
+        "fixture: the engine's own proposal"
+    );
     assert!(engine.proposal_admission_seen.contains_key(&id), "fixture: the engine's own proposal");
     engine.proposal_admission_counts.clear();
     engine.proposal_admission_seen.clear();
     engine.observed_proposals.clear();
 
+    let signed_under =
+        if other_authority { authority_on(&state_with_another_key(&engine), proposer, epoch) } else { registered };
+    assert_eq!(signed_under != registered, other_authority, "fixture: another key is another authority");
     let named = other_authority.then(|| name_the_other_key(&mut engine, parent));
     for (tag, source) in [(0xA1u8, 0xE1u8), (0xA2, 0xE2)] {
         let mut header = next.clone();
@@ -452,7 +477,7 @@ fn two_refused_headers_use_up_the_duty_on_the_head(other_authority: bool) {
         header.proposer_sig = if other_authority {
             other_key_signature(&root)
         } else {
-            engine.keys.as_ref().unwrap().sign_for_epoch(epoch_of(duty.1), &root)
+            engine.keys.as_ref().unwrap().sign_for_epoch(epoch, &root)
         };
         let header_id = *header.block_id().as_bytes();
         assert_ne!(header_id, id, "fixture: another block id for the same duty");
@@ -468,42 +493,76 @@ fn two_refused_headers_use_up_the_duty_on_the_head(other_authority: bool) {
         assert_eq!(*engine.head_id().as_bytes(), parent);
     }
     assert_eq!(
-        engine.proposal_admission_counts.get(&duty).copied(),
+        engine.proposal_admission_counts.get(&(proposer, slot, signed_under)).map(|on_record| on_record.admitted),
         Some(MAX_PROPOSALS_PER_GENESIS_DUTY),
-        "both count against the duty although the transition refused both"
+        "both are on record for the duty, under the authority the door read, although the transition refused both"
     );
 
     // The valid block for the duty (the door reads the registered key).
     if let Some(named) = named {
         name_the_registered_key(&mut engine, parent, named);
     }
-    assert_eq!(gossip(&mut engine, next.clone(), 0xE3), Verdict::Ignore);
-    assert_eq!(engine.ingest_from_judged(next.clone(), Source::Directed(Some([0xE4; 32]))), Verdict::Ignore);
-    engine.prune_below_finalized_if_due();
-    assert_eq!(gossip(&mut engine, next.clone(), 0xE5), Verdict::Ignore);
-    assert!(!engine.blocks.contains_key(&id), "RESIDUAL: the valid block is not stored, by gossip or by sync");
-    assert_eq!(parked_with_id(&engine, &id), 0, "RESIDUAL: nor held anywhere");
-    assert!(!engine.future_blocks.contains_key(&id));
-    assert_eq!(*engine.head_id().as_bytes(), parent, "RESIDUAL: the head does not advance to it");
-    assert_eq!(engine.rejected_unsigned, 0, "its signature was never the reason");
+    let judged_at_the_door = judgements_above_the_duty_count();
+    assert_eq!(
+        engine.ingest_from_judged(next.clone(), delivered_by),
+        Verdict::Accept,
+        "FIXED: the valid block is not refused for what is on record for its duty"
+    );
+    assert!(engine.blocks.contains_key(&id), "FIXED: it is stored");
+    assert_eq!(parked_with_id(&engine, &id), 0);
+    assert!(*engine.head_id().as_bytes() == id, "FIXED: and the head advances to it");
+    assert_eq!(engine.rejected_unsigned, 0);
 
-    // Control: the count, and nothing else, keeps it out.
-    engine.proposal_admission_counts.clear();
-    engine.proposal_admission_seen.clear();
-    assert_eq!(gossip(&mut engine, next.clone(), 0xE6), Verdict::Accept);
-    assert!(*engine.head_id().as_bytes() == id, "without the count the block is applied");
+    let on_record = engine.proposal_admission_counts.get(&duty).cloned().unwrap_or_default();
+    let judged_at_the_door = judgements_above_the_duty_count() - judged_at_the_door;
+    if other_authority {
+        // A count taken under one authority does not bind an envelope
+        // authenticated under another: this one took a place of its own,
+        // on the door's word, like any first block of a duty.
+        assert_eq!(on_record, DutyProposals { admitted: 1, judged: 0, directed: Vec::new() });
+        assert!(engine.proposal_admission_seen.contains_key(&id));
+        assert_eq!(judged_at_the_door, 0, "nothing was judged at the door");
+    } else {
+        // Above the count of its duty and authority: nothing was given
+        // back, and it was stored because it passed the transition first.
+        assert_eq!(on_record.admitted, MAX_PROPOSALS_PER_GENESIS_DUTY, "the count is as the two headers left it");
+        assert!(!engine.proposal_admission_seen.contains_key(&id));
+        assert_eq!(judged_at_the_door, 1, "one transition run at the door");
+        match delivered_by {
+            Source::Directed(peer) => {
+                assert_eq!((on_record.judged, on_record.directed), (0, vec![peer]), "on the configured peer's own place")
+            }
+            _ => assert_eq!((on_record.judged, on_record.directed), (1, Vec::new()), "on a place for judged blocks"),
+        }
+    }
+    // Offered again it is known, whatever the source.
+    assert_eq!(gossip(&mut engine, next.clone(), 0xE6), Verdict::Ignore);
+    assert_eq!(engine.ingest_from_judged(next, Source::Directed(Some([0xE7; 32]))), Verdict::Ignore);
+    assert!(*engine.head_id().as_bytes() == id);
+}
+
+/// Was `residual_two_headers_under_another_authority_use_up_the_duty_and_the_valid_block_is_refused`.
+#[test]
+fn fixed_two_headers_under_another_authority_do_not_keep_out_the_valid_block() {
+    two_refused_headers_for_a_duty_on_the_head(true, Source::Gossip(Some([0xE3; 32])));
 }
 
 #[test]
-fn residual_two_headers_under_another_authority_use_up_the_duty_and_the_valid_block_is_refused() {
-    two_refused_headers_use_up_the_duty_on_the_head(true);
+fn fixed_two_headers_under_another_authority_do_not_keep_out_the_valid_block_by_sync() {
+    two_refused_headers_for_a_duty_on_the_head(true, Source::Directed(Some([0xE4; 32])));
 }
 
 /// The count itself, with no divergence between the door and the
-/// transition: two junk headers signed by the proposer's own key.
+/// transition: two junk headers signed by the proposer's own key. Was
+/// `residual_two_junk_headers_by_the_proposers_own_key_use_up_the_duty_and_the_valid_block_is_refused`.
 #[test]
-fn residual_two_junk_headers_by_the_proposers_own_key_use_up_the_duty_and_the_valid_block_is_refused() {
-    two_refused_headers_use_up_the_duty_on_the_head(false);
+fn fixed_two_junk_headers_by_the_proposers_own_key_do_not_keep_out_the_valid_block() {
+    two_refused_headers_for_a_duty_on_the_head(false, Source::Gossip(Some([0xE3; 32])));
+}
+
+#[test]
+fn fixed_two_junk_headers_by_the_proposers_own_key_do_not_keep_out_the_valid_block_by_sync() {
+    two_refused_headers_for_a_duty_on_the_head(false, Source::Directed(Some([0xE4; 32])));
 }
 
 /// The same past the KES gate with no bind known to this head, which is
@@ -511,15 +570,25 @@ fn residual_two_junk_headers_by_the_proposers_own_key_use_up_the_duty_and_the_va
 /// and where a real network meets the divergence: a head that predates the
 /// bind (or a rotation) still authenticates the key the transition no
 /// longer accepts. The block's own envelope, parked for its proposer's
-/// authority, is DROPPED from the pool when the door finally can judge it,
-/// because the duty is used up; and every later delivery is refused.
+/// authority, used to be DROPPED from the pool when the door finally could
+/// judge it, because the duty was used up, and every later delivery was
+/// refused. It is now held: the two headers are on record under the
+/// authority they were authenticated under, not under the block's. Was
+/// `residual_past_the_gate_the_parked_block_is_dropped_when_its_duty_was_used_up_under_the_earlier_authority`.
 #[test]
-fn residual_past_the_gate_the_parked_block_is_dropped_when_its_duty_was_used_up_under_the_earlier_authority() {
+fn fixed_past_the_gate_the_parked_block_is_kept_although_its_duty_was_used_up_under_the_earlier_authority() {
     let (mut engine, _dir, _clock, id, signed, _unsigned) = orphan_twins();
     let parent = signed.header.parent;
     let (proposer, slot) = (signed.header.proposer_index, signed.header.slot);
     let epoch = epoch_of(slot);
     assert!(engine.genesis_validator_indices.contains(&proposer), "fixture: a genesis index, so the duty is counted");
+    let earlier = authority_on(&state_with_another_key(&engine), proposer, epoch);
+    // Records of this duty, one per authority (the fixture's own block 1 has
+    // a record of its own duty, which is not this one).
+    let records_of_the_duty = |engine: &Engine| {
+        engine.proposal_admission_counts.keys().filter(|(p, s, _)| (*p, *s) == (proposer, slot)).count()
+    };
+    assert_eq!(records_of_the_duty(&engine), 0, "fixture: nothing on record for the duty");
 
     // This head authenticates the other key for the proposer.
     let named = name_the_other_key(&mut engine, parent);
@@ -535,7 +604,12 @@ fn residual_past_the_gate_the_parked_block_is_dropped_when_its_duty_was_used_up_
             "fixture: the door authenticated it under the key it reads"
         );
     }
-    assert_eq!(engine.proposal_admission_counts.get(&(proposer, slot)).copied(), Some(MAX_PROPOSALS_PER_GENESIS_DUTY));
+    assert_eq!(
+        engine.proposal_admission_counts.get(&(proposer, slot, earlier)).map(|on_record| on_record.admitted),
+        Some(MAX_PROPOSALS_PER_GENESIS_DUTY),
+        "on record under the authority the door read for them"
+    );
+    assert_eq!(records_of_the_duty(&engine), 1);
     // The block's own envelope fails that door's check and is parked for
     // its proposer's authority (FC-4), as the change intends.
     assert_eq!(gossip(&mut engine, signed.clone(), 0xE3), Verdict::Ignore);
@@ -544,22 +618,33 @@ fn residual_past_the_gate_the_parked_block_is_dropped_when_its_duty_was_used_up_
     // The head now reads the registered key: the block is judged again.
     name_the_registered_key(&mut engine, parent, named);
     while engine.release_orphan_turn() {}
-    assert_eq!(
-        parked_with_id(&engine, &id),
-        0,
-        "RESIDUAL: judged again, authenticated, and dropped by the count of its duty"
+    assert!(
+        parked_authenticated(&engine, &id, &signed.proposer_sig),
+        "FIXED: judged again, authenticated, and held: the count under the earlier authority does not bind it"
     );
-    assert!(!engine.blocks.contains_key(&id));
+    assert_eq!(parked_with_id(&engine, &id), 1);
+    let own: Vec<_> = engine
+        .proposal_admission_counts
+        .iter()
+        .filter(|((p, s, authority), _)| (*p, *s) == (proposer, slot) && *authority != earlier)
+        .map(|(_, on_record)| on_record.clone())
+        .collect();
+    assert_eq!(
+        own,
+        vec![DutyProposals { admitted: 1, judged: 0, directed: Vec::new() }],
+        "FIXED: it took the first place of its duty under its own authority"
+    );
     for source in [Source::Gossip(Some([0xE4; 32])), Source::Directed(Some([0xE5; 32]))] {
         assert_eq!(engine.ingest_from_judged(signed.clone(), source), Verdict::Ignore);
-        assert_eq!(parked_with_id(&engine, &id), 0, "RESIDUAL: and refused from {source:?} from then on");
+        assert_eq!(parked_with_id(&engine, &id), 1, "FIXED: a repeat from {source:?} neither adds nor removes it");
     }
-    // Not even once the two headers have left the pool.
+    // Once the pool has lost it, it is held again: its place is on record.
     engine.orphans.clear();
     engine.deferred_orphans.clear();
     engine.prune_below_finalized_if_due();
     assert_eq!(gossip(&mut engine, signed.clone(), 0xE6), Verdict::Ignore);
-    assert_eq!(parked_with_id(&engine, &id), 0, "RESIDUAL: the count outlives the headers that took it");
+    assert!(parked_authenticated(&engine, &id, &signed.proposer_sig), "FIXED: the record does not keep it out");
+    assert_eq!(records_of_the_duty(&engine), 2, "and nothing was added to it: one record per authority");
 
     // Control: the same proposer's block for the next slot is held.
     let mut next_duty = signed.clone();
@@ -573,3 +658,12 @@ fn residual_past_the_gate_the_parked_block_is_dropped_when_its_duty_was_used_up_
     assert_eq!(gossip(&mut engine, next_duty.clone(), 0xE7), Verdict::Ignore);
     assert!(parked_authenticated(&engine, &next_duty_id, &next_duty.proposer_sig), "another duty is not affected");
 }
+
+/// Transition runs the door has made on this thread for blocks above the
+/// count of their duty.
+fn judgements_above_the_duty_count() -> usize {
+    JUDGEMENTS_ABOVE_THE_DUTY_COUNT.with(|runs| runs.get())
+}
+
+#[path = "duty_count_tests.rs"]
+mod duty_count;
