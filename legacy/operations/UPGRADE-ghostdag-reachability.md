@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: MIT -->
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 # Node Upgrade — GHOSTDAG Reachability Fix (durable index + coordinated activation)
 
 **Status: candidate, UNAUDITED — review + test before deploying.**

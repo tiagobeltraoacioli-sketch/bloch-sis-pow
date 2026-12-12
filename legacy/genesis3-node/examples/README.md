@@ -1,6 +1,6 @@
 # Bloch reference apps
 
-Small, self-contained, permissively-licensed apps that talk to a Bloch node's
+Small, self-contained apps (AGPL-3.0-or-later) that talk to a Bloch node's
 JSON-RPC. Companions to the [developer portal](../legacy/portal/index.md).
 
 > **⚠️ Honesty rails (binding).** Building on Bloch today is **EXPERIMENTAL**.
@@ -57,6 +57,7 @@ behaviour as **reference only**.
 
 ## License
 
-Every file here is offered under **MIT OR Apache-2.0** (permissive). Adopt
-freely, including commercially. Each file also carries its own honesty + license
-header.
+Every file here is licensed under **AGPL-3.0-or-later** (Copyright (C) 2026
+Bloch Inc.; see `LICENSE` and `NOTICE` at the repository root). Copies published
+before 2026-12-11 under MIT OR Apache-2.0 remain available under those terms.
+Each file also carries its own honesty + license header.

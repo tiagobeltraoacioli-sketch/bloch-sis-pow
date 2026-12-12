@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //
 // Stratum V2 runtime configuration. Mirrors the shape of
 // crate::stratum::StratumConfig for symmetry.

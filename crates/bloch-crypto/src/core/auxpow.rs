@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Merged-mining (AuxPoW) verification — dual-mine Bloch with Bitcoin.
 //!
 //! Bloch is SHA-256d, exactly like Bitcoin, so the SAME work can secure both:

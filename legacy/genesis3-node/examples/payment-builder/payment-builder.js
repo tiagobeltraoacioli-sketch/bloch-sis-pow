@@ -28,7 +28,7 @@
  *     because "the token will appreciate" — no one promises it will.
  *   - Integer satoshis are the truth (1 BLOCH = 1e8 sat); "bloch" is display only.
  *
- * LICENSE: MIT OR Apache-2.0 (permissive). Adopt freely, including commercially.
+ * LICENSE: AGPL-3.0-or-later (see LICENSE and NOTICE at the repository root).
  *
  * USAGE:
  *   node payment-builder.js --from <addr> --to <addr> --amount <BLOCH> \

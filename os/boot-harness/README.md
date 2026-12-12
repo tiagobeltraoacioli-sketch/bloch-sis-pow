@@ -1,5 +1,5 @@
 <!--
-SPDX-License-Identifier: MIT OR Apache-2.0
+SPDX-License-Identifier: AGPL-3.0-or-later
 Postern OS Mobile — aarch64 build + QEMU-boot harness.
 UNAUDITED reference-prototype. built ≠ booted; QEMU ≠ hardware;
 reproducible-by-design ≠ reproduced. Never built/booted on the dev host (no Nix).

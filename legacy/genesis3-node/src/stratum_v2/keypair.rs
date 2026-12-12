@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //
 // Stratum V2 Pool role static keypair (secp256k1 for NOISE_NX handshake).
 

@@ -209,4 +209,4 @@ settlement for anything of value.
 ---
 
 *Ownerless base · plans not promises · unaudited mainnet-beta · BLCH not a
-security. This cookbook is offered under MIT OR Apache-2.0.*
+security. This cookbook is licensed under AGPL-3.0-or-later.*

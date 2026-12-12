@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT OR Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Exact call counting: how many times execution enters a given symbol.
 # Used to count Keccak-f1600 permutations inside an ML-DSA verification,
 # so the "how much of the cost is hashing" split is measured, not estimated.

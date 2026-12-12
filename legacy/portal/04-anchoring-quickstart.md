@@ -118,7 +118,7 @@ registries, attestation of off-chain claims, settlement rails). But:
   inclusion-proof helpers.
 - **Data-availability guidance** for where your DA lives and how it references
   the Bloch anchor.
-- An open, permissively-licensed **reference anchored-notary example** any
+- An open (AGPL-3.0-or-later) **reference anchored-notary example** any
   L2/FFG/RWA builder can fork.
 
 Until those land, anchoring works but is **do-it-yourself**. Plan accordingly —
@@ -128,4 +128,4 @@ plans, not promises.
 
 *Ownerless base · plans not promises · unaudited mainnet-beta · BLCH not a
 security. Each builder owns their own legal responsibilities, especially for
-RWA. This page is offered under MIT OR Apache-2.0.*
+RWA. This page is licensed under AGPL-3.0-or-later.*

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //
 // Bare-metal RV32IM harness: verify ONE ML-DSA-65 signature and halt.
 // Executed by the instruction-counting interpreter in ../emu/rv32.py.

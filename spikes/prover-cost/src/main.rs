@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //
 // PoS proving-cost spike — Gate 1: can the chain's EXISTING signatures be
 // verified by a PURE-RUST verifier?

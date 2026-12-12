@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# SPDX-License-Identifier: MIT OR Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 #
 # build-aarch64-graviton.sh — Rung 0 of the mobile boot ladder: BUILD the
 # Postern OS Mobile image natively on an aarch64 host (an AWS Graviton, an
