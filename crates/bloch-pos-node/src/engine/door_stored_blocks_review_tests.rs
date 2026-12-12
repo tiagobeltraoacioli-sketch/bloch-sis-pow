@@ -588,3 +588,6 @@ fn the_block_log_holds_the_canonical_chain_and_no_other_stored_block() {
         logged_ids(&dir.0, 0).len()
     );
 }
+
+#[path = "duty_count_third_review_tests.rs"]
+mod third;
