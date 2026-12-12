@@ -518,3 +518,6 @@ fn a_header_the_side_branch_validation_refused_is_neither_stored_nor_run_when_of
     assert_eq!(engine.orphans.len() + engine.deferred_orphans.len(), parked, "and so does the orphan pool");
     assert_eq!(*engine.head_id().as_bytes(), tip);
 }
+
+#[path = "stored_blocks_fourth_review_tests.rs"]
+mod fourth;
