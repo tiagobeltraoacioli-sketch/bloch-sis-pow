@@ -3719,9 +3719,10 @@ impl CommittedState {
     /// Is **staking-transaction metering** (R7 M1 / TX-10) active in `epoch`?
     /// One reader for both the charge every staking variant reads and the
     /// transaction-count ceiling. `epoch` is the judged block's committed
-    /// epoch, never a clock. Ships inert — the parameter is `u64::MAX` — and
-    /// the rehearsal switch keeps both candidate rules testable before a
-    /// coordinated protocol decision arms them.
+    /// epoch, never a clock. Armed: the parameter is
+    /// [`crate::params::STAKING_TX_METERING_ACTIVATION_EPOCH`] (10,400 in a
+    /// shipped build), and both rules are in force from that epoch on. The
+    /// rehearsal switch opens the gate in tests whatever the epoch.
     fn staking_tx_metering_active(epoch: u64) -> bool {
         #[cfg(test)]
         let forced = crate::params::rehearsal::staking_tx_metering_gate_forced_open();
@@ -6681,11 +6682,12 @@ impl<V: SignatureVerifier> Transition<V> {
             return Err(TransitionError::Proposal(ProposalReject::WrongVersion));
         }
 
-        // TX-10 candidate: cap dispatch/state work by transaction COUNT as
-        // well as by gas and bytes. This intentionally runs before canonical
+        // TX-10: cap dispatch/state work by transaction COUNT as well as by
+        // gas and bytes. This intentionally runs before canonical
         // serialization and body-root hashing, the first work proportional
-        // to transaction count. The gate is inert in production, preserving
-        // every historical verdict until a coordinated activation is chosen.
+        // to transaction count. In force from
+        // `STAKING_TX_METERING_ACTIVATION_EPOCH` on (10,400 in a shipped
+        // build); a block of an earlier epoch is judged as it always was.
         if CommittedState::staking_tx_metering_active(block_epoch)
             && transactions.len() > crate::params::MAX_TRANSACTIONS_PER_BLOCK
         {
@@ -10005,10 +10007,11 @@ mod tests {
         assert_eq!(at.priority_fee_sat, 0);
     }
 
-    /// TX-10: the count ceiling is a rehearsable consensus candidate, not a
-    /// silently-live tightening. Below the gate an oversized body reaches the
-    /// pre-existing body-root verdict; with the gate forced open it is refused
-    /// before body serialization. Exactly the ceiling is not over it.
+    /// TX-10: the count ceiling is in force from the metering gate's epoch
+    /// on (10,400 in a shipped build) and rehearsable below it. Below the
+    /// gate an oversized body reaches the pre-existing body-root verdict;
+    /// with the gate forced open it is refused before body serialization.
+    /// Exactly the ceiling is not over it.
     #[test]
     fn transaction_count_cap_is_inert_until_the_metering_gate_opens() {
         let tx = PosTransaction::Delegate {
