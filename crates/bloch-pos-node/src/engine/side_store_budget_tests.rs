@@ -2303,7 +2303,9 @@ fn a_block_with_a_body_vote_signature_longer_than_the_bound_is_not_stored_at_onc
 /// judged follows a competing branch that turns out heavier.
 ///
 /// The first block of that branch is not stored when gossip, or a peer
-/// that is not configured, brings it: there is no room. The block above it
+/// that is not configured, brings it: there is no room, although no key
+/// that signed a block of the branch holds anything in the shared room. The
+/// block above it
 /// is then a block on a parent this node does not hold: it is parked and
 /// the node asks for the gap, from before the missing block. What a
 /// configured peer answers is stored in the room of configured peers, the
@@ -2314,7 +2316,10 @@ fn a_block_with_a_body_vote_signature_longer_than_the_bound_is_not_stored_at_onc
 fn with_the_shared_room_full_a_heavier_branch_is_fetched_from_a_configured_peer_and_adopted() {
     const KEYS: u32 = (UNJUDGED_BLOCKS_MAX / UNJUDGED_BLOCKS_PER_PROPOSER) as u32;
     const BRANCH_SLOTS: u64 = 12;
-    let (mut engine, dir, others) = perf_support::proposing_engine_n(&[], KEYS + 2);
+    // Enough validators for the shared room to be filled by keys that sign
+    // no block of the competing branch, whoever is drawn for its slots.
+    const VALIDATORS: u32 = KEYS + BRANCH_SLOTS as u32 + 2;
+    let (mut engine, dir, others) = perf_support::proposing_engine_n(&[], VALIDATORS);
     let mut signers = signers(&mut engine, &dir, others);
     let genesis = *engine.chain[0].1.as_bytes();
 
@@ -2328,6 +2333,8 @@ fn with_the_shared_room_full_a_heavier_branch_is_fetched_from_a_configured_peer_
     assert_eq!(branch_b.len() as u64, BRANCH_SLOTS, "fixture: a block in every slot");
     let b_tip = *engine.head_id().as_bytes();
     let b_state_root = engine.state.state_root();
+    let proposers_of_b: BTreeSet<u32> = branch_b.iter().map(|block| block.header.proposer_index).collect();
+    println!("fixture: the blocks of B are signed by the validators {proposers_of_b:?}");
     assert!(engine.do_reorg(genesis, Vec::new()), "fixture: B is handed back");
     for block in &branch_b {
         engine.blocks.remove(block.block_id().as_bytes()).expect("B was stored");
@@ -2345,12 +2352,16 @@ fn with_the_shared_room_full_a_heavier_branch_is_fetched_from_a_configured_peer_
     outside_the_genesis_set(&mut engine);
 
     // The shared room, filled: eight keys at their share, blocks on genesis
-    // that the transition refuses.
+    // that the transition refuses. None of the eight signs a block of B.
+    let filling: Vec<u32> =
+        (1..VALIDATORS).filter(|index| !proposers_of_b.contains(index)).take(KEYS as usize).collect();
+    assert_eq!(filling.len(), KEYS as usize, "fixture: eight keys that sign no block of B");
+    println!("fixture: the shared room is filled by the validators {filling:?}");
     let mut wall = 64u64;
     let mut clock = validator_lifecycle::clock_at(wall);
     let mut delivered_in_slot = 0usize;
     let mut tag = 0u32;
-    for index in 1..=KEYS {
+    for index in filling {
         for _ in 0..UNJUDGED_BLOCKS_PER_PROPOSER {
             if delivered_in_slot == BLOCK_VERIFICATIONS_TOTAL_PER_SLOT {
                 drop(clock);
@@ -2367,11 +2378,19 @@ fn with_the_shared_room_full_a_heavier_branch_is_fetched_from_a_configured_peer_
     }
     assert_eq!(engine.blocks.unjudged().shared().blocks, UNJUDGED_BLOCKS_MAX, "the shared room is full");
     assert_eq!(*engine.head_id().as_bytes(), a_tip);
+    for proposer in &proposers_of_b {
+        assert_eq!(
+            engine.blocks.unjudged().of_proposer(&share_key(&engine, *proposer)),
+            Held::default(),
+            "fixture: validator {proposer}, which signs a block of B, holds nothing in the shared room"
+        );
+    }
     drop(clock);
     let _clock = validator_lifecycle::clock_at(wall + 1);
 
     // B's first block: no room, by gossip or from a peer that is not
-    // configured. B's second block: its parent is not held.
+    // configured, because the shared room is full: the share of its
+    // proposer's key is unused. B's second block: its parent is not held.
     let refused_for_room = not_stored_for_room(&engine);
     let first_id = id_of(&branch_b[0]);
     assert_eq!(gossip(&mut engine, branch_b[0].clone(), 0x70), Verdict::Ignore);
@@ -2423,7 +2442,7 @@ fn with_the_shared_room_full_a_heavier_branch_is_fetched_from_a_configured_peer_
 
     // The votes of the majority are for B.
     let voted = *branch_b[last - 1].block_id().as_bytes();
-    for validator in 1..=KEYS / 2 + 2 {
+    for validator in 1..=VALIDATORS / 2 + 1 {
         let vote = forkchoice_tests::attest(validator, BRANCH_SLOTS + 2, voted);
         engine.pool.insert((vote.validator, vote.data.signing_root()), vote);
     }
