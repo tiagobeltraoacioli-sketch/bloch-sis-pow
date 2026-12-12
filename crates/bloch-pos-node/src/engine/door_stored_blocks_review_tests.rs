@@ -13,7 +13,9 @@
 //! - that the door reads the key of an index and not the schedule;
 //! - the order in which stored branches are validated and what a refusal
 //!   removes;
-//! - what is stored on a parent below the finality latch.
+//! - what is stored on a parent below the finality latch;
+//! - that the block log, which a request for blocks is answered from, holds
+//!   the canonical chain and no other stored block.
 //!
 //! The fixtures have one proposer (two in one test), a genesis validator.
 //! An index outside the genesis set is modelled as the other tests of this
@@ -579,6 +581,85 @@ fn blocks_on_a_canonical_parent_below_the_finality_latch_are_not_stored_in_any_w
     let pruned_once_the_floor_is_above_their_slots = pruned + u64::try_from(ids.len()).expect("a small count");
     assert!(engine.blocks_pruned < pruned_once_the_floor_is_above_their_slots, "the sweeps had none of them to remove");
 }
+
+// ---------------------------------------------------------------------------
+// The block log.
+// ---------------------------------------------------------------------------
+
+/// The ids of the envelopes in the block log above `after_slot`, in log
+/// order: one page as a request for blocks is answered
+/// (`net::serve_get_blocks` reads `Store::blocks_after` and nothing else).
+fn logged_ids(dir: &std::path::Path, after_slot: u64) -> Vec<[u8; 32]> {
+    // The page size of the mesh (`net::SYNC_PAGE_BLOCKS`).
+    const PAGE: usize = 512;
+    crate::store::Store::blocks_after(dir, after_slot, PAGE)
+        .expect("read the block log")
+        .iter()
+        .map(|bytes| id_of(&crate::codec::decode_envelope(bytes).expect("a logged envelope decodes")))
+        .collect()
+}
+
+/// The block log holds the canonical chain. A block the door stored is not
+/// written to it: not when it is stored, not when it is judged and refused,
+/// and not when it is judged valid and kept as a side block. So a page read
+/// from the log, from whatever slot, has blocks of the chain only.
+#[test]
+fn the_block_log_holds_the_canonical_chain_and_no_other_stored_block() {
+    let _clock = validator_lifecycle::clock_at(64);
+    let (mut engine, dir, tip, side) = held_head_with_side_branch(1);
+    let valid = side[0];
+    let like = engine.blocks.get(&valid).cloned().expect("stored by the fixture");
+    let (parent, slot) = (like.header.parent, like.header.slot);
+    outside_the_genesis_set(&mut engine);
+
+    let canonical: Vec<[u8; 32]> = engine.chain.iter().skip(1).map(|(_, id)| *id.as_bytes()).collect();
+    assert_eq!(canonical.len(), 3, "fixture: three blocks above genesis");
+    assert_eq!(canonical.last(), Some(&tip));
+    assert_eq!(logged_ids(&dir.0, 0), canonical, "the log is the canonical chain, in order");
+
+    // Two headers on a canonical parent and one above the first of them.
+    let first = refused_at(&engine, &like, parent, slot, 1, 4096);
+    let above = refused_at(&engine, &like, id_of(&first), slot + 1, 1, 0);
+    let other = refused_at(&engine, &like, parent, slot, 2, 0);
+    let refused = [id_of(&first), id_of(&above), id_of(&other)];
+    for (n, env) in [first, above, other].into_iter().enumerate() {
+        assert_eq!(gossip(&mut engine, env, 0xD1), Verdict::Accept, "header {n}");
+    }
+    assert!(refused.iter().all(|id| engine.blocks.contains_key(id)), "the door stored them");
+    assert!(engine.blocks.contains_key(&valid), "beside the fixture's valid side block");
+    assert_eq!(logged_ids(&dir.0, 0), canonical, "storing a block writes nothing to the log");
+
+    // Judged: the valid side block is validated and kept, the refused
+    // headers on the canonical parent are removed.
+    let mut wall = 64u64;
+    while engine.side_branch_candidate().is_some() {
+        assert!(wall < 64 + 20 * 6, "the stored branches are judged within a few wall slots");
+        fold(&mut engine, wall);
+        wall += 6;
+    }
+    assert!(engine.blocks.is_validated(&valid), "the valid side block was judged");
+    assert!(engine.blocks.contains_key(&valid), "and is kept");
+    assert!(!engine.blocks.contains_key(&refused[0]) && !engine.blocks.contains_key(&refused[2]));
+    assert!(engine.blocks.contains_key(&refused[1]), "the block above a refused one is still stored");
+    assert_eq!(*engine.head_id().as_bytes(), tip);
+    assert_eq!(logged_ids(&dir.0, 0), canonical, "judging a side block writes nothing to the log");
+
+    // Whatever slot a page starts above, it has blocks of the chain only.
+    for after in [0, slot - 1, slot, slot + 1] {
+        let page = logged_ids(&dir.0, after);
+        assert!(page.iter().all(|id| canonical.contains(id)), "after slot {after}");
+        assert!(page.iter().all(|id| *id != valid && !refused.contains(id)), "after slot {after}");
+    }
+    println!(
+        "review: {} blocks stored, {} of them canonical; the log holds {}",
+        engine.blocks.len(),
+        canonical.len(),
+        logged_ids(&dir.0, 0).len()
+    );
+}
+
+#[path = "duty_count_third_review_tests.rs"]
+mod third;
 
 #[path = "side_store_budget_tests.rs"]
 mod room;
