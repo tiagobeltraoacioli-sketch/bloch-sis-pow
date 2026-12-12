@@ -2051,6 +2051,45 @@ fn a_block_of_this_nodes_own_key_on_a_refused_parent_is_shown_to_its_signature_w
     assert_eq!(parked_with_id(&t.engine, &id_of(&above_the_record)), 0);
 }
 
+/// Above the duty count, a block on a parent the memory by block id holds
+/// is answered without being shown to the watches, as a block above the
+/// count that is not stored is. Two headers of this node's own key for one
+/// duty, ahead of the clock, take the count of that duty and are not shown.
+/// A third, once the slot has come, is above the count and is not shown
+/// either; one of the first two, offered again, is within it and is.
+#[test]
+fn a_block_above_the_duty_count_on_a_refused_parent_is_not_shown_to_the_watches() {
+    let mut t = on_head();
+    let header = refused(&t.engine, &t.next, 0x10);
+    let header_id = id_of(&header);
+    let for_the_duty = |engine: &Engine, tag: u8| {
+        let mut env = built_on(engine, &t.next, header_id);
+        env.header.slot = 9;
+        env.header.state_root = [tag; 32];
+        signed(engine, env)
+    };
+    let (first, second, third) =
+        (for_the_duty(&t.engine, 0x41), for_the_duty(&t.engine, 0x42), for_the_duty(&t.engine, 0x43));
+    {
+        let _clock = validator_lifecycle::clock_at(8);
+        assert_eq!(gossip(&mut t.engine, header.clone(), 0xC1), Verdict::Accept, "fixture: stored, run on the head");
+        assert!(t.engine.refused_blocks.contains(&header_id), "fixture: refused, and an entry");
+        assert_eq!(gossip(&mut t.engine, first.clone(), 0xC2), Verdict::Ignore);
+        assert_eq!(gossip(&mut t.engine, second.clone(), 0xC2), Verdict::Ignore);
+        assert_eq!(on_record(&t.engine, &first).admitted, MAX_PROPOSALS_PER_GENESIS_DUTY, "fixture: the count is taken");
+        assert!(!t.engine.doppelganger_halted, "ahead of the clock: not shown");
+    }
+    let _clock = validator_lifecycle::clock_at(9);
+    assert_eq!(gossip(&mut t.engine, third.clone(), 0xC3), Verdict::Ignore);
+    assert_eq!(not_held_on_refused_parent(&t.engine), 3, "counted like the two before it");
+    assert!(!t.engine.doppelganger_halted, "above the count: not shown");
+    assert_eq!(gossip(&mut t.engine, first.clone(), 0xC4), Verdict::Ignore);
+    assert!(t.engine.doppelganger_halted, "within the count, and its slot has come: seen");
+    for env in [&first, &second, &third] {
+        assert!(!t.engine.blocks.contains_key(&id_of(env)) && parked_with_id(&t.engine, &id_of(env)) == 0);
+    }
+}
+
 /// A repeat of a refused block schedules nothing that waits on it. The
 /// door parks no network block on an entry of the memory by block id, so
 /// the waiting block of this test is put into the pool without the door.
