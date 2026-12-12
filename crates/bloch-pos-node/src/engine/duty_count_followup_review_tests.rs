@@ -187,7 +187,8 @@ fn a_block_the_head_refuses_for_its_proposer_signature_is_no_entry_and_the_accep
 
 /// A repeat of an envelope the head refused is answered without being
 /// stored, and nothing that follows a stored block follows it: a block
-/// parked on its id is not scheduled for the door, and a sync rewind is not
+/// that names it as its parent is not held, so none is scheduled for the
+/// door, and a sync rewind is not
 /// noted as having yielded a block. Another signature over the same header
 /// is answered the same way: the block id is remembered, not the envelope
 /// alone. Another header for the duty is another block: stored, run and
@@ -201,14 +202,17 @@ fn a_repeat_of_an_envelope_the_head_refused_moves_nothing_that_follows_a_stored_
     assert_eq!(gossip(&mut t.engine, header.clone(), 0xC1), Verdict::Accept, "the first offer, as before");
     assert!(t.engine.refused_on_adoption.contains(&header_id, &header.proposer_sig));
 
-    // A block that names the refused block as its parent waits for it.
+    // A block that names the refused block as its parent is not held.
     let child = built_on(&t.engine, &t.next, header_id);
     let child_id = id_of(&child);
     assert_eq!(gossip(&mut t.engine, child.clone(), 0xC2), Verdict::Ignore);
-    assert!(parked_authenticated(&t.engine, &child_id, &child.proposer_sig), "fixture: it is parked");
+    let parked_on_it = true;
+    let is_parked = parked_authenticated(&t.engine, &child_id, &child.proposer_sig);
+    assert!(!is_parked, "a block on the refused block is not parked");
+    assert_ne!(is_parked, parked_on_it);
     let waiting = |engine: &Engine| engine.orphans.iter().any(|(seen, ..)| *seen == child_id);
     let queued = |engine: &Engine| engine.deferred_orphans.iter().any(|(seen, ..)| *seen == child_id);
-    assert!(waiting(&t.engine) && !queued(&t.engine));
+    assert!(!waiting(&t.engine) && !queued(&t.engine));
     // A rewind is being waited on that a stored block of this slot settles.
     t.engine.sync_rewind.fruitless = 3;
     t.engine.sync_rewind.yield_ceiling = header.header.slot;
@@ -223,7 +227,7 @@ fn a_repeat_of_an_envelope_the_head_refused_moves_nothing_that_follows_a_stored_
     }
     assert_eq!(root_computations(), roots_before, "not run");
     assert_eq!(t.engine.blocks.len(), stored, "not stored");
-    assert!(waiting(&t.engine) && !queued(&t.engine), "what waits for the block is not scheduled");
+    assert!(!waiting(&t.engine) && !queued(&t.engine), "nothing waits for the block, and nothing is scheduled");
     assert_eq!(t.engine.orphans_admitted, admitted);
     assert_eq!(t.engine.sync_rewind.fruitless, 3, "and no rewind is noted as settled");
     assert_eq!(*t.engine.head_id().as_bytes(), t.parent);
@@ -239,7 +243,7 @@ fn a_repeat_of_an_envelope_the_head_refused_moves_nothing_that_follows_a_stored_
     assert_ne!(verdict, stored_and_run);
     assert_eq!(root_computations(), roots_before, "not run");
     assert_eq!(t.engine.blocks.len(), stored, "not stored");
-    assert!(waiting(&t.engine) && !queued(&t.engine), "what waits for the block is not scheduled");
+    assert!(!waiting(&t.engine) && !queued(&t.engine), "nothing waits for the block, and nothing is scheduled");
     assert_eq!(t.engine.orphans_admitted, admitted);
     assert_eq!(t.engine.sync_rewind.fruitless, 3, "and no rewind is noted as settled");
 
@@ -251,7 +255,7 @@ fn a_repeat_of_an_envelope_the_head_refused_moves_nothing_that_follows_a_stored_
     assert!(!t.engine.blocks.contains_key(&id_of(&other)));
     assert_eq!(t.engine.sync_rewind.fruitless, 0, "and the stored block settled the rewind");
     while t.engine.release_orphan_turn() {}
-    assert!(waiting(&t.engine), "the block parked on the first header still waits: its parent is never stored");
+    assert!(!waiting(&t.engine), "no block waits on the first header: none is held on a refused block");
     assert!(!t.engine.blocks.contains_key(&child_id));
     assert_eq!(t.engine.rejected_unsigned, 0);
 }

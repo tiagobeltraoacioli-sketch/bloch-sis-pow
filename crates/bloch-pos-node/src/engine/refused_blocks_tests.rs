@@ -178,13 +178,20 @@ fn the_memory_by_block_id_is_bounded_and_the_oldest_leaves_first() {
 }
 
 /// The size, against what can write an entry: the two verification lanes
-/// of a wall slot, and one header per validator and slot.
+/// of a wall slot together with the blocks verified in an earlier slot and
+/// held until they are run (stored and not yet judged, parked, held for
+/// their slot), and one header per validator and slot.
 #[test]
-fn the_size_of_the_memory_by_block_id_is_stated_against_the_lanes_and_the_keys() {
+fn the_size_of_the_memory_by_block_id_is_stated_against_the_lanes_what_is_held_unjudged_and_the_keys() {
     let verified_per_wall_slot = BLOCK_VERIFICATIONS_TOTAL_PER_SLOT + DIRECTED_BLOCK_VERIFICATIONS_TOTAL_PER_SLOT;
     assert_eq!(verified_per_wall_slot, 768);
-    assert_eq!(REFUSED_BLOCKS_REMEMBERED / verified_per_wall_slot, REFUSED_BLOCKS_FULL_LANE_SLOTS);
-    assert_eq!(REFUSED_BLOCKS_FULL_LANE_SLOTS, 21);
+    let slots_by_the_lanes_alone = 21;
+    assert_eq!(REFUSED_BLOCKS_REMEMBERED / verified_per_wall_slot, slots_by_the_lanes_alone);
+    let held_until_run = side_store_budget::UNJUDGED_BLOCKS_IN_ALL + ORPHAN_MAX + FUTURE_BLOCKS_MAX;
+    assert_eq!(held_until_run, 1_024 + 256 + 32);
+    assert_eq!((REFUSED_BLOCKS_REMEMBERED - held_until_run) / verified_per_wall_slot, REFUSED_BLOCKS_FULL_LANE_SLOTS);
+    assert_eq!(REFUSED_BLOCKS_FULL_LANE_SLOTS, 19);
+    assert_ne!(REFUSED_BLOCKS_FULL_LANE_SLOTS, slots_by_the_lanes_alone);
     // The window above the finalized floor while finality follows the head:
     // the finalized epoch, the justified one and the head's.
     let window = 3 * SLOTS_PER_EPOCH as usize;
@@ -775,10 +782,12 @@ fn a_block_the_rules_accept_is_stored_every_time_whatever_was_refused_under_its_
 /// remembered: a block ahead of the clock is held for its slot, a block on
 /// a parent this node does not hold is parked, a block above the count
 /// whose parent's post-state is not at hand is ignored or stored unjudged.
-/// None writes the memory. The side-branch validation writes its own
-/// memory of failed side blocks and not this one.
+/// None writes the memory. The side-branch validation, which runs a stored
+/// block on its parent's own post-state, writes its own memory of failed
+/// side blocks and this one: one entry for each block it refused for
+/// something the id fixes.
 #[test]
-fn a_block_that_was_not_run_and_a_block_the_side_branch_validation_refused_are_no_entries() {
+fn a_block_that_was_not_run_is_no_entry_and_a_block_the_side_branch_validation_refused_is_one() {
     // Ahead of the clock.
     {
         let mut t = on_head();
@@ -831,17 +840,29 @@ fn a_block_that_was_not_run_and_a_block_the_side_branch_validation_refused_are_n
         assert!(!t.engine.blocks.contains_key(&id_of(&junk)), "fixture: the side-branch validation refused it");
         assert!(t.engine.reorg_anchors.side.failed_index.contains(&id_of(&junk)), "its own memory has the id");
         assert!(t.others.iter().all(|other| t.engine.reorg_anchors.side.failed_index.contains(other)));
-        assert_eq!(t.engine.refused_blocks.len(), 0, "and this one is not written");
+        let not_written = 0usize;
+        let by_block_id = t.engine.refused_blocks.len();
+        assert_ne!(by_block_id, not_written, "and this one is written");
+        assert!(t.engine.refused_blocks.contains(&id_of(&junk)), "the block the side-branch validation ran and refused");
+        assert!(t.others.iter().all(|other| t.engine.refused_blocks.contains(other)), "and the others it refused");
+        assert_eq!(
+            by_block_id,
+            t.engine.reorg_anchors.side.failed_index.len(),
+            "one entry for each id in the memory of failed side blocks, and no other"
+        );
         assert_eq!(*t.engine.head_id().as_bytes(), t.tip);
     }
 }
 
 /// Where the memory is written, read and trimmed (the source text): written
 /// at two places, each inside the arm of a refusal the block id fixes and
-/// nowhere else; read at one place, the block door; trimmed at both sweeps
-/// of the finalized floor, after the two exact memories.
+/// nowhere else; read at three places: by the block door for the id of a
+/// network block, by the block door for the parent of a network block, and
+/// by the orphan pool's one way in for the parent of a network block;
+/// trimmed at both sweeps of the finalized floor, after the two exact
+/// memories.
 #[test]
-fn the_memory_by_block_id_is_written_for_one_class_of_refusal_read_by_the_door_and_trimmed_with_the_record() {
+fn the_memory_by_block_id_is_written_for_one_class_of_refusal_read_by_the_door_and_the_orphan_pool_and_trimmed_with_the_record() {
     let source = include_str!("../engine.rs");
     let write = "self.refused_blocks.remember(";
     let arms: Vec<&str> = source
@@ -855,9 +876,12 @@ fn the_memory_by_block_id_is_written_for_one_class_of_refusal_read_by_the_door_a
     assert_eq!(
         arms,
         ["(BlockFailure::Block, Some(env))", "BlockFailure::Block"],
-        "a block the head refused to adopt, and a block refused at the door above the count"
+        "a stored block a run refused, whoever ran it, and a block refused at the door above the count"
     );
-    assert_eq!(source.matches("self.refused_blocks.contains(").count(), 1, "read at one place");
+    let read_at_one_place = 1usize;
+    let reads = source.matches("self.refused_blocks.contains(").count();
+    assert_eq!(reads, 3, "read at three places");
+    assert_ne!(reads, read_at_one_place);
     let door = &source[source.find("    fn ingest_one_deferred(").expect("the block door")..];
     let door = &door[..door.find("\n    }\n").expect("the end of the block door")];
     let read = door
@@ -866,6 +890,39 @@ fn the_memory_by_block_id_is_written_for_one_class_of_refusal_read_by_the_door_a
     let body_checked = door.find("derive::body_root(&env.body.transactions)").expect("the body is compared with the header");
     assert!(body_checked < read, "after the body was compared with the header");
     assert_eq!(door.matches("Verdict::Reject").count(), door[..read].matches("Verdict::Reject").count(), "no `Reject` follows the read");
+    // The parent of a network block: read by the door after the body was
+    // compared with the header and decoded, before the block is held for
+    // its slot, parked or stored; and no `Reject` follows that read either.
+    let parent_read = "if src.bounded_by_wall_clock() && self.refused_blocks.contains(&env.header.parent) {";
+    assert_eq!(door.matches(parent_read).count(), 1, "the door reads the parent at one place");
+    let parent_at = door.find(parent_read).expect("the block door reads the parent, for network blocks");
+    let decoded = door.find("let decoded_transactions = match body_transactions(&env)").expect("the body is decoded");
+    assert!(body_checked < parent_at && decoded < parent_at && parent_at < read);
+    for holds in [
+        "self.future_blocks.insert(id,",
+        "self.park_orphan_authenticated(id, env, src, Some(authenticated));",
+        "self.blocks.insert(id, env);",
+    ] {
+        let at = door.find(holds).expect("where the door holds a block");
+        assert!(parent_at < at, "the parent is read before `{holds}`");
+    }
+    assert_eq!(
+        door.matches("Verdict::Reject").count(),
+        door[..parent_at].matches("Verdict::Reject").count(),
+        "no `Reject` follows the read of the parent"
+    );
+    // And by the orphan pool's one way in, before anything is held.
+    let pool = &source[source.find("    fn park_envelope(").expect("the orphan pool's way in")..];
+    let pool = &pool[..pool.find("\n    }\n").expect("the end of it")];
+    let pool_read = pool.find(parent_read).expect("the orphan pool reads the parent, for network blocks");
+    let pool_holds = pool.find("self.orphans.push_back(").expect("where an envelope is parked");
+    assert!(pool_read < pool_holds);
+    assert_eq!(pool.matches("self.orphans.push_back(").count(), 1);
+    assert_eq!(
+        source.matches("self.orphans.push_back(").count(),
+        1,
+        "nothing is parked to wait for a parent anywhere else"
+    );
 
     let trim = "self.refused_blocks.trim_below(floor);";
     let after = "self.refused_on_adoption.trim_below(floor);";

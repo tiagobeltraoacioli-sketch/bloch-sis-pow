@@ -14,7 +14,7 @@
 //! - which states a judged run is given, and what tells a rolled view of a
 //!   state from the state;
 //! - what the door does with a header the side-branch validation refused
-//!   when it is offered again.
+//!   when it is offered again, and with a block on it.
 
 use super::*;
 
@@ -431,14 +431,15 @@ fn the_states_held_for_a_judged_run_are_post_states_and_a_rolled_view_differs_fr
 // A header the side-branch validation refused, offered again.
 // ---------------------------------------------------------------------------
 
-/// The side-branch validation remembers a refused header in the memory of
-/// failed side blocks and not in the door's memory by block id. Offered
-/// again, the header is stored once more; it is no candidate for
-/// validation and is not run again; a further signature over it is
-/// answered `Ignore` for the stored id; and a block on it is stored as
-/// well.
+/// The side-branch validation remembers a header it refused for something
+/// the block id fixes in the memory of failed side blocks and in the door's
+/// memory by block id. Offered again, the header is answered `Ignore` from
+/// that memory: it is not stored, not parked and not run again, and neither
+/// is a further signature over it. A block on it is answered `Ignore` as
+/// well, neither stored nor parked, and nothing is remembered about that
+/// block: it was not run.
 #[test]
-fn a_header_the_side_branch_validation_refused_is_stored_once_more_when_offered_again_and_not_run() {
+fn a_header_the_side_branch_validation_refused_is_neither_stored_nor_run_when_offered_again_and_no_block_on_it_is_held() {
     let _clock = validator_lifecycle::clock_at(64);
     let (mut engine, _dir, tip, side) = held_head_with_side_branch(1);
     let like = engine.blocks.get(&side[0]).cloned().expect("stored by the fixture");
@@ -455,41 +456,65 @@ fn a_header_the_side_branch_validation_refused_is_stored_once_more_when_offered_
     }
     assert!(!engine.blocks.contains_key(&id), "refused by the side-branch validation and removed");
     assert!(engine.reorg_anchors.side.failed_index.contains(&id), "remembered in the memory of failed side blocks");
-    assert!(!engine.refused_blocks.contains(&id), "and not in the memory by block id");
+    let not_in_the_memory_by_block_id = false;
+    let by_block_id = engine.refused_blocks.contains(&id);
+    assert!(by_block_id, "and in the memory by block id");
+    assert_ne!(by_block_id, not_in_the_memory_by_block_id);
     assert_eq!(engine.refused_on_adoption.len(), 0);
+    let stored = engine.blocks.len();
+    let parked = engine.orphans.len() + engine.deferred_orphans.len();
+    let by_id = engine.refused_blocks.len();
 
     // The same envelope again.
-    assert_eq!(gossip(&mut engine, header.clone(), 0xD2), Verdict::Accept, "stored again");
-    assert!(engine.blocks.contains_key(&id));
+    let stored_again = Verdict::Accept;
+    let again_answer = gossip(&mut engine, header.clone(), 0xD2);
+    assert_eq!(again_answer, Verdict::Ignore, "answered from the memory by block id");
+    assert_ne!(again_answer, stored_again);
+    assert!(!engine.blocks.contains_key(&id), "not stored");
+    assert_eq!(parked_with_id(&engine, &id), 0, "not parked");
     let roots = root_computations();
-    assert!(engine.side_branch_candidate().is_none(), "a stored block that is remembered as failed is no candidate");
+    assert!(engine.side_branch_candidate().is_none(), "nothing is a candidate for validation");
     fold(&mut engine, wall + 6);
     assert_eq!(root_computations(), roots, "it is not run again");
-    assert!(engine.blocks.contains_key(&id) && !engine.blocks.is_validated(&id), "and stays stored, unjudged");
-    assert!(!engine.refused_blocks.contains(&id));
+    assert!(!engine.blocks.contains_key(&id), "and is not stored");
+    assert!(engine.refused_blocks.contains(&id));
 
     // Another signature over the header.
     let again = signed(&engine, header.clone());
     assert_ne!(again.proposer_sig, header.proposer_sig, "fixture: another envelope with the block id");
-    assert_eq!(gossip(&mut engine, again, 0xD3), Verdict::Ignore, "the stored id is remembered as failed");
+    assert_eq!(gossip(&mut engine, again, 0xD3), Verdict::Ignore, "the id is an entry of the memory by block id");
     assert_eq!(root_computations(), roots);
+    assert!(!engine.blocks.contains_key(&id));
+    assert_eq!(parked_with_id(&engine, &id), 0);
 
-    // A block on it, in this fixture (not past the KES gate): stored as
-    // well, on a parent that will not be run again.
+    // A block on it, in this fixture (not past the KES gate): neither
+    // stored nor parked, and not run.
     let child = refused_at(&engine, &like, id, slot + 1, 8, 0);
     let child_id = id_of(&child);
-    assert_eq!(gossip(&mut engine, child, 0xD4), Verdict::Accept, "a block on the stored header is stored");
-    assert!(engine.blocks.contains_key(&child_id) && engine.blocks.contains_key(&id));
+    let stored_on_the_header = Verdict::Accept;
+    let child_answer = gossip(&mut engine, child, 0xD4);
+    assert_eq!(child_answer, Verdict::Ignore, "a block on the refused header is not held");
+    assert_ne!(child_answer, stored_on_the_header);
+    assert!(!engine.blocks.contains_key(&child_id) && !engine.blocks.contains_key(&id), "not stored");
+    assert_eq!(parked_with_id(&engine, &child_id), 0, "not parked");
     let candidate = engine.side_branch_candidate().is_some();
     fold(&mut engine, wall + 12);
     println!(
-        "review: with a block stored on the header that is remembered as failed: a candidate for validation: {candidate}; \
+        "review: after a block on the header that is remembered as refused was offered: a candidate for validation: {candidate}; \
          after one more turn the block is stored: {}, validated: {}, remembered as failed: {}; transition runs since the refusal: {}",
         engine.blocks.contains_key(&child_id),
         engine.blocks.is_validated(&child_id),
         engine.reorg_anchors.side.failed_index.contains(&child_id),
         root_computations() - roots
     );
-    assert!(!engine.refused_blocks.contains(&child_id) && !engine.refused_blocks.contains(&id));
+    assert!(!candidate, "nothing was stored, so nothing is a candidate");
+    assert_eq!(root_computations(), roots, "no transition ran");
+    assert!(!engine.blocks.contains_key(&child_id));
+    // The header is an entry; the block on it is none: it was not run.
+    assert!(engine.refused_blocks.contains(&id) && !engine.refused_blocks.contains(&child_id));
+    assert!(!engine.reorg_anchors.side.failed_index.contains(&child_id));
+    assert_eq!(engine.refused_blocks.len(), by_id, "no entry was written since the refusal");
+    assert_eq!(engine.blocks.len(), stored, "the store holds what it held after the refusal");
+    assert_eq!(engine.orphans.len() + engine.deferred_orphans.len(), parked, "and so does the orphan pool");
     assert_eq!(*engine.head_id().as_bytes(), tip);
 }

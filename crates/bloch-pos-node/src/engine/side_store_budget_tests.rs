@@ -3,9 +3,11 @@
 //! The room for stored side blocks the transition has not judged
 //! (`side_store_budget`): what a proposer key, a configured peer and the
 //! whole store hold; what ends a charge; what is not stored at all; what
-//! leaves with a refused block, whoever ran it; the bound on a body vote's
-//! signature field; and a node whose shared room is full following a
-//! heavier branch.
+//! leaves with a refused block, whoever ran it, from the store and from
+//! the orphan pool; which runs write the memory by block id, and what the
+//! door does with a block on a parent that memory holds; the bound on a
+//! body vote's signature field; and a node whose shared room is full
+//! following a heavier branch.
 
 use super::*;
 use side_store_budget::{
@@ -124,6 +126,24 @@ fn gossip_source(n: usize) -> u8 {
 
 fn directed(engine: &mut Engine, env: BlockEnvelope, peer: u8) -> Verdict {
     engine.ingest_from_judged(env, Source::Directed(Some([peer; 32])))
+}
+
+/// `env` in the orphan pool without the door, as an envelope from gossip
+/// whose proposer was not authenticated: waiting for its parent, or queued
+/// for the door. Returns its block id.
+fn parked_without_the_door(engine: &mut Engine, env: &BlockEnvelope, queued: bool) -> [u8; 32] {
+    let id = id_of(env);
+    let entry = (id, env.clone(), Source::Gossip(Some([0xEE; 32])), None, crate::codec::encoded_envelope_len(env));
+    if queued {
+        engine.deferred_orphans.push_back(entry);
+    } else {
+        engine.orphans.push_back(entry);
+    }
+    id
+}
+
+fn not_held_on_refused_parent(engine: &Engine) -> u64 {
+    engine.blocks.unjudged().not_held_on_refused_parent
 }
 
 /// The ledger against the store. Every stored block that is neither
@@ -1099,6 +1119,24 @@ fn the_door_shows_a_block_it_does_not_store_to_the_equivocation_watch() {
         .find("        self.observe_proposer_equivocation(&env);\n        self.blocks.insert(id, env);")
         .expect("the watch sees a block immediately before it is stored");
     assert!(not_stored < stored, "and the door asks for room before it stores");
+    // A block on a parent the memory by block id holds is answered before
+    // any of that. Within the duty count and with its slot come, it is
+    // shown to the watch first, and to the watches of this node's own key.
+    let lookup = door
+        .find("if src.bounded_by_wall_clock() && self.refused_blocks.contains(&env.header.parent) {")
+        .expect("the door reads the parent in the memory by block id");
+    assert!(lookup < not_stored);
+    let answer = &door[lookup..];
+    let answer = &answer[..answer.find("return (Verdict::Ignore, None);").expect("answered `Ignore`")];
+    let shown_when = answer.find("if !above_count && slot_has_come {").expect("within the count, and its slot has come");
+    for watch in [
+        "self.observe_proposer_equivocation(&env);",
+        "self.note_own_signature(",
+        "self.note_possible_doppelganger(env.header.proposer_index, env.header.slot);",
+    ] {
+        assert!(answer[shown_when..].contains(watch), "shown: `{watch}`");
+    }
+    assert!(answer.contains("let slot_has_come = !(self.live && env.header.slot > self.wall_slot());"));
 }
 
 // ---------------------------------------------------------------------------
@@ -1159,6 +1197,12 @@ fn a_block_on_a_canonical_parent_below_the_finality_latch_is_not_stored() {
 /// signature over its header, from no source. The answer is `Ignore`. The
 /// block that was stored above it is not stored either while its parent is
 /// not held. This node's own block is not asked.
+///
+/// The door answers such an id from the memory by block id first, which
+/// the same run wrote. The two memories forget in their own order, so the
+/// room asks the memory of failed side blocks as well: this test empties
+/// the memory by block id after the refusal, and the answers are the
+/// room's.
 #[test]
 fn a_block_in_the_memory_of_failed_side_blocks_is_not_stored_when_it_is_offered_again() {
     let _clock = validator_lifecycle::clock_at(64);
@@ -1176,8 +1220,13 @@ fn a_block_in_the_memory_of_failed_side_blocks_is_not_stored_when_it_is_offered_
     assert_eq!(not_stored(&engine), 0);
     fold(&mut engine, 64);
     assert!(engine.failed_as_a_side_block(&refused_id), "fixture: the side-branch validation refused it");
-    assert!(!engine.refused_blocks.contains(&refused_id), "fixture: and the memory by block id does not hold it");
+    assert!(engine.refused_blocks.contains(&refused_id), "the same run wrote the memory by block id");
+    assert!(!engine.refused_blocks.contains(&above_id), "the block that left with it was not run: no entry");
     assert!(!engine.blocks.contains_key(&refused_id) && !engine.blocks.contains_key(&above_id));
+    // That memory has forgotten the id; the memory of failed side blocks
+    // has not.
+    engine.refused_blocks = RefusedBlocks::default();
+    assert!(engine.failed_as_a_side_block(&refused_id) && !engine.refused_blocks.contains(&refused_id));
     let stored = engine.blocks.len();
 
     // The envelope that was run, from gossip, from a peer that is not
@@ -1323,16 +1372,26 @@ fn the_blocks_above_stay_unless_the_refusal_is_one_the_block_id_fixes() {
 
     // A refused proposer signature: a fact about one envelope.
     let ids = build(&mut engine, 1);
+    // With an envelope parked on the block, and one parked on the block
+    // above it and queued for the door.
+    let on_the_block = refused_at(&engine, &like, ids[0], head_slot + 2, 90, 0);
+    let on_the_one_above = refused_at(&engine, &like, ids[1], head_slot + 3, 91, 0);
+    let parked = [
+        parked_without_the_door(&mut engine, &on_the_block, false),
+        parked_without_the_door(&mut engine, &on_the_one_above, true),
+    ];
+    let waits = |engine: &Engine| parked.iter().all(|id| parked_with_id(engine, id) == 1);
+    let evicted = engine.orphans_evicted;
     engine.drop_stored_descendants_of_refused(&ids[0], BlockFailure::ProposerSignature, Some(&*head_state));
-    assert!(stays(&engine, &ids), "refused for its proposer signature");
+    assert!(stays(&engine, &ids) && waits(&engine), "refused for its proposer signature");
 
     // A run that is no verdict on the block.
     engine.drop_stored_descendants_of_refused(&ids[0], BlockFailure::NoVerdict, Some(&*head_state));
-    assert!(stays(&engine, &ids), "a run that is no verdict on the block");
+    assert!(stays(&engine, &ids) && waits(&engine), "a run that is no verdict on the block");
 
     // A run on a state that is not the parent's.
     engine.drop_stored_descendants_of_refused(&ids[0], BlockFailure::Block, Some(&another_state));
-    assert!(stays(&engine, &ids), "run on another state");
+    assert!(stays(&engine, &ids) && waits(&engine), "run on another state");
 
     // A stored body the header does not name.
     let mut other_body = engine.blocks.get(&ids[0]).cloned().expect("stored");
@@ -1342,22 +1401,51 @@ fn the_blocks_above_stay_unless_the_refusal_is_one_the_block_id_fixes() {
     assert_eq!(id_of(&other_body), ids[0]);
     let named = engine.blocks.insert(ids[0], other_body).expect("stored");
     engine.drop_stored_descendants_of_refused(&ids[0], BlockFailure::Block, Some(&*head_state));
-    assert!(stays(&engine, &ids), "a body the header does not name");
+    assert!(stays(&engine, &ids) && waits(&engine), "a body the header does not name");
     engine.blocks.insert(ids[0], named);
+    assert_eq!(engine.orphans_evicted, evicted, "nothing has left the orphan pool");
 
-    // A validated block above, and the block above that one.
+    // A validated block above, and the block above that one. What is
+    // parked on the refused block leaves; what is parked on the validated
+    // block stays with it.
     engine.blocks.mark_validated(&ids[1]);
     engine.drop_stored_descendants_of_refused(&ids[0], BlockFailure::Block, Some(&*head_state));
     assert!(stays(&engine, &ids), "a validated block and what is above it");
     assert_eq!(engine.blocks.unjudged().removed_with_refused_ancestor, 0);
+    assert_eq!(parked_with_id(&engine, &parked[0]), 0, "parked on the refused block: left");
+    assert_eq!(parked_with_id(&engine, &parked[1]), 1, "parked on the validated block: stays");
+    assert_eq!(engine.orphans_evicted, evicted + 1);
 
     // All three conditions met: the two above leave, the block itself is
-    // the caller's to remove.
+    // the caller's to remove. So does what is parked on the block, on a
+    // block that leaves the store, and on an envelope that leaves the
+    // pool, waiting or queued; what is parked on another parent stays.
     let ids = build(&mut engine, 2);
+    let on_the_block = refused_at(&engine, &like, ids[0], head_slot + 2, 92, 0);
+    let on_the_highest = refused_at(&engine, &like, ids[2], head_slot + 4, 93, 0);
+    let on_a_parked_one = refused_at(&engine, &like, id_of(&on_the_highest), head_slot + 5, 94, 0);
+    let elsewhere = refused_at(&engine, &like, [0x77; 32], head_slot + 2, 95, 0);
+    let leaving = [
+        parked_without_the_door(&mut engine, &on_the_block, true),
+        parked_without_the_door(&mut engine, &on_the_highest, false),
+        parked_without_the_door(&mut engine, &on_a_parked_one, true),
+    ];
+    let staying = parked_without_the_door(&mut engine, &elsewhere, false);
+    engine.reorg_anchors.side.wanting.insert(leaving[1]);
+    engine.reorg_anchors.side.wanting.insert(staying);
+    let evicted = engine.orphans_evicted;
     engine.drop_stored_descendants_of_refused(&ids[0], BlockFailure::Block, Some(&*head_state));
     assert!(engine.blocks.contains_key(&ids[0]));
     assert!(!engine.blocks.contains_key(&ids[1]) && !engine.blocks.contains_key(&ids[2]));
     assert_eq!(engine.blocks.unjudged().removed_with_refused_ancestor, 2);
+    assert!(leaving.iter().all(|id| parked_with_id(&engine, id) == 0), "what was parked above the block left");
+    assert_eq!(parked_with_id(&engine, &staying), 1, "what is parked elsewhere stays");
+    assert_eq!(parked_with_id(&engine, &parked[1]), 1);
+    assert_eq!(engine.orphans_evicted, evicted + 3);
+    assert!(!engine.reorg_anchors.side.wanting.contains(&leaving[1]) && engine.reorg_anchors.side.wanting.contains(&staying));
+    // Nothing that left is an entry of a memory of refusals: none was run.
+    assert_eq!(engine.refused_blocks.len(), 0);
+    assert!(nothing_remembered_as_failed(&engine));
 
     // Without the state it ran on, the state this node keeps under the
     // parent's id is what counts: at hand for the head, not for a parent
@@ -1380,6 +1468,16 @@ fn the_blocks_above_stay_unless_the_refusal_is_one_the_block_id_fixes() {
     assert_eq!(engine.chain.len(), 4);
     assert!(engine.chain[1..].iter().all(|(_, id)| engine.blocks.contains_key(id.as_bytes())));
     assert!(engine.blocks.contains_key(&deep_id) && engine.blocks.contains_key(&above_id));
+    // Nor by its id alone: nothing stored on a canonical block is removed,
+    // and nothing parked on one leaves the pool.
+    let on_genesis = refused_at(&engine, &like, genesis, head_slot + 1, 96, 0);
+    let parked_on_genesis = parked_without_the_door(&mut engine, &on_genesis, false);
+    engine.drop_above_refused(&genesis);
+    engine.drop_above_refused(&tip);
+    assert_eq!(engine.chain.len(), 4);
+    assert!(engine.chain[1..].iter().all(|(_, id)| engine.blocks.contains_key(id.as_bytes())));
+    assert!(engine.blocks.contains_key(&deep_id) && engine.blocks.contains_key(&above_id));
+    assert_eq!(parked_with_id(&engine, &parked_on_genesis), 1);
 }
 
 /// The door does the same when it is the one that runs the block. To judge
@@ -1407,9 +1505,11 @@ fn the_blocks_stored_above_a_parent_the_door_runs_and_refuses_leave_with_it() {
     let above_id = id_of(&above);
     let higher = refused_at(&engine, &template, above_id, parent_slot + 2, 3, 0);
     let higher_id = id_of(&higher);
+    let on_parent = refused_at(&engine, &template, parent, parent_slot + 3, 4, 0);
     for (id, env) in [(parent, parent_env), (above_id, above), (higher_id, higher)] {
         engine.blocks.insert(id, env);
     }
+    let parked_on_parent = parked_without_the_door(&mut engine, &on_parent, false);
     assert!(engine.exact_parent_state(&parent).is_none(), "fixture: no held state is the parent's");
     assert!(engine.exact_parent_state(&head).is_some(), "fixture: the state of the parent's parent is held");
 
@@ -1435,6 +1535,13 @@ fn the_blocks_stored_above_a_parent_the_door_runs_and_refuses_leave_with_it() {
     assert!(!engine.blocks.contains_key(&above_id) && !engine.blocks.contains_key(&higher_id), "and what was above it");
     assert!(!engine.blocks.contains_key(&child_id));
     assert_eq!(engine.blocks.unjudged().removed_with_refused_ancestor, 2);
+    // The run wrote the memory by block id, for the parent and for nothing
+    // else; the envelope that was parked on the parent left the pool, and
+    // the block that made the door run the parent is held nowhere.
+    assert!(engine.refused_blocks.contains(&parent), "the parent is an entry of the memory by block id");
+    assert_eq!(engine.refused_blocks.len(), 1, "and nothing that left with it is one");
+    assert_eq!(parked_with_id(&engine, &parked_on_parent), 0, "what was parked on the parent left");
+    assert_eq!(parked_with_id(&engine, &child_id), 0);
     assert_eq!(*engine.head_id().as_bytes(), head);
 }
 
@@ -1547,6 +1654,385 @@ fn the_blocks_stored_above_a_block_a_reorganisation_refuses_leave_with_it() {
     assert_eq!(engine.blocks.unjudged().in_all(), Held::default(), "their places are free");
     assert_eq!(*engine.head_id().as_bytes(), tip);
     assert_the_ledger_is_the_store(&engine, &[]);
+}
+
+/// And so does the orphan pool, when the side-branch validation is the one
+/// that refuses the block. An envelope parked on the refused block, one
+/// parked on a block that left the store with it, and those parked on an
+/// envelope that leaves, waiting or queued for the door: all leave. What
+/// is parked on another parent stays. Another envelope with the refused
+/// block's own id is offered to the door again, which answers it from the
+/// memory by block id. None of what left was run, and none is remembered:
+/// the refused block is the one entry.
+#[test]
+fn what_is_parked_on_a_refused_block_or_on_what_leaves_with_it_leaves_the_orphan_pool() {
+    let _clock = validator_lifecycle::clock_at(64);
+    let (mut engine, _dir, tip, side) = held_head_with_side_branch(1);
+    let like = engine.blocks.get(&side[0]).cloned().expect("stored by the fixture");
+    let (parent, slot) = (like.header.parent, like.header.slot);
+    outside_the_genesis_set(&mut engine);
+
+    // A block the transition refuses and a block above it, through the door.
+    let refused = refused_at(&engine, &like, parent, slot, 1, 0);
+    let above = refused_at(&engine, &like, id_of(&refused), slot + 1, 2, 0);
+    let (refused_id, above_id) = (id_of(&refused), id_of(&above));
+    assert_eq!(gossip(&mut engine, refused.clone(), 0xD1), Verdict::Accept);
+    assert_eq!(gossip(&mut engine, above.clone(), 0xD1), Verdict::Accept);
+
+    // In the orphan pool: on the refused block (waiting), on the block
+    // above it (queued), on the first of those (waiting), on that one
+    // (queued); on a parent this node does not hold; and another envelope
+    // with the refused block's own id.
+    let on_refused = refused_at(&engine, &like, refused_id, slot + 1, 3, 0);
+    let on_above = refused_at(&engine, &like, above_id, slot + 2, 4, 0);
+    let on_parked = refused_at(&engine, &like, id_of(&on_refused), slot + 2, 5, 0);
+    let on_that = refused_at(&engine, &like, id_of(&on_parked), slot + 3, 6, 0);
+    let elsewhere = refused_at(&engine, &like, [0x77; 32], slot + 1, 7, 0);
+    let same_id = signed(&engine, refused.clone());
+    assert_ne!(same_id.proposer_sig, refused.proposer_sig, "fixture: another envelope with the block id");
+    let leaving = [
+        parked_without_the_door(&mut engine, &on_refused, false),
+        parked_without_the_door(&mut engine, &on_above, true),
+        parked_without_the_door(&mut engine, &on_parked, false),
+        parked_without_the_door(&mut engine, &on_that, true),
+    ];
+    let staying = parked_without_the_door(&mut engine, &elsewhere, false);
+    assert_eq!(parked_without_the_door(&mut engine, &same_id, false), refused_id);
+    engine.reorg_anchors.side.wanting.insert(leaving[0]);
+    let evicted = engine.orphans_evicted;
+    let admitted = engine.orphans_admitted;
+
+    // Turns of the side-branch validation, without a turn of the pool: what
+    // is queued for the door stays queued until the block is refused.
+    for wall in 64..70 {
+        for _ in 0..8 {
+            engine.validate_side_branch_turn(wall);
+        }
+    }
+    assert!(engine.failed_as_a_side_block(&refused_id), "fixture: the side-branch validation refused it");
+    assert!(!engine.blocks.contains_key(&refused_id) && !engine.blocks.contains_key(&above_id));
+    assert_eq!(engine.blocks.unjudged().removed_with_refused_ancestor, 1);
+    assert!(leaving.iter().all(|id| parked_with_id(&engine, id) == 0), "what was parked above the block left the pool");
+    assert_eq!(engine.orphans_evicted, evicted + 4);
+    assert!(!engine.reorg_anchors.side.wanting.contains(&leaving[0]));
+    assert_eq!(parked_with_id(&engine, &staying), 1, "what is parked on another parent stays");
+
+    // The refused block is the one entry: nothing that left was run.
+    assert!(engine.refused_blocks.contains(&refused_id));
+    assert!(!engine.refused_blocks.contains(&above_id));
+    assert!(leaving.iter().all(|id| !engine.refused_blocks.contains(id) && !engine.failed_as_a_side_block(id)));
+    assert!(!engine.failed_as_a_side_block(&above_id));
+
+    // The other envelope with the block's id was queued for the door, and
+    // the door answers it from the memory by block id.
+    assert_eq!(engine.deferred_orphans.iter().filter(|(seen, ..)| *seen == refused_id).count(), 1);
+    assert_eq!(engine.orphans_admitted, admitted + 1);
+    let answered = engine.blocks.unjudged().not_stored_refused_id;
+    while engine.release_orphan_turn() {}
+    assert_eq!(parked_with_id(&engine, &refused_id), 0);
+    assert!(!engine.blocks.contains_key(&refused_id));
+    assert_eq!(engine.blocks.unjudged().not_stored_refused_id, answered + 1);
+    assert_eq!(parked_with_id(&engine, &staying), 1);
+    assert_eq!(*engine.head_id().as_bytes(), tip);
+    assert_the_ledger_is_the_store(&engine, &[]);
+}
+
+/// The door's own run of a block above the duty count does the same when
+/// it refuses the block for something its id fixes: what is parked on that
+/// id, and on what is parked on it, leaves the pool, and a block stored on
+/// the id leaves the store. The block that was run is the one entry.
+#[test]
+fn what_is_held_on_a_block_the_door_runs_above_the_duty_count_and_refuses_leaves_with_it() {
+    let _clock = validator_lifecycle::clock_at(8);
+    let mut t = on_head();
+    for tag in [0x10, 0x11] {
+        let header = refused(&t.engine, &t.next, tag);
+        assert_eq!(gossip(&mut t.engine, header, 0xC1), Verdict::Accept, "fixture: the count is taken");
+    }
+    let header = refused(&t.engine, &t.next, 0x12);
+    let header_id = id_of(&header);
+    // Parked on it through the door, before any envelope with the id was
+    // run: a block on it, and a block on that one.
+    let child = built_on(&t.engine, &t.next, header_id);
+    let child_id = id_of(&child);
+    let grandchild = built_on(&t.engine, &child, child_id);
+    let grandchild_id = id_of(&grandchild);
+    assert_eq!(gossip(&mut t.engine, child.clone(), 0xC2), Verdict::Ignore);
+    assert_eq!(gossip(&mut t.engine, grandchild.clone(), 0xC2), Verdict::Ignore);
+    assert!(parked_authenticated(&t.engine, &child_id, &child.proposer_sig), "fixture: parked, waiting for its parent");
+    assert!(parked_authenticated(&t.engine, &grandchild_id, &grandchild.proposer_sig), "fixture: and the block on it");
+    // And a block stored on the id, without the door.
+    let stored_on_it = refused_at(&t.engine, &t.next, header_id, t.next.header.slot + 1, 9, 0);
+    let stored_id = id_of(&stored_on_it);
+    t.engine.blocks.insert(stored_id, stored_on_it);
+    let entries = t.engine.refused_blocks.len();
+    let evicted = t.engine.orphans_evicted;
+
+    let runs = judgements_above_the_duty_count();
+    assert_eq!(gossip(&mut t.engine, header.clone(), 0xC3), Verdict::Ignore);
+    assert_eq!(judgements_above_the_duty_count() - runs, 1, "fixture: the door ran it");
+    assert!(t.engine.refused_blocks.contains(&header_id), "refused for something its id fixes");
+    assert_eq!(t.engine.refused_blocks.len(), entries + 1, "the one entry");
+    assert_eq!(parked_with_id(&t.engine, &child_id) + parked_with_id(&t.engine, &grandchild_id), 0, "what was parked on it left");
+    assert_eq!(t.engine.orphans_evicted, evicted + 2);
+    assert!(!t.engine.blocks.contains_key(&stored_id), "and what was stored on it");
+    assert_eq!(t.engine.blocks.unjudged().removed_with_refused_ancestor, 1);
+    assert!(!t.engine.refused_blocks.contains(&child_id) && !t.engine.refused_blocks.contains(&stored_id));
+    assert_eq!(*t.engine.head_id().as_bytes(), t.parent);
+}
+
+// ---------------------------------------------------------------------------
+// The memory by block id: who writes it.
+// ---------------------------------------------------------------------------
+
+/// Every caller that hands a refused stored block on writes the memory by
+/// block id when the refusal is one the block id fixes, and only then. The
+/// side-branch validation and the door's judgement of a stored parent
+/// write the memory of failed side blocks as well; the head remembers the
+/// envelope it ran. A refused proposer signature is remembered as that
+/// envelope and never as the id; a run that is no verdict on the block is
+/// remembered nowhere. A block that is not stored (any more) has no slot
+/// to file its id under: the memory by block id is not written for it.
+#[test]
+fn a_refusal_the_block_id_fixes_writes_the_memory_by_block_id_whoever_ran_the_block() {
+    let _clock = validator_lifecycle::clock_at(8);
+    let mut t = on_head();
+    let mut tag = 0x20u8;
+    for as_the_side_branch_validation in [false, true] {
+        for failure in [BlockFailure::Block, BlockFailure::ProposerSignature, BlockFailure::NoVerdict] {
+            tag += 1;
+            let env = refused(&t.engine, &t.next, tag);
+            let id = id_of(&env);
+            let before = (t.engine.refused_blocks.len(), t.engine.refused_on_adoption.len(), remembered_as_failed(&t.engine));
+            t.engine.blocks.insert(id, env.clone());
+            t.engine.side_block_failed(id, failure, as_the_side_branch_validation);
+            assert!(!t.engine.blocks.contains_key(&id), "removed, whatever the refusal");
+            let the_id_fixes_it = failure == BlockFailure::Block;
+            assert_eq!(t.engine.refused_blocks.contains(&id), the_id_fixes_it, "{failure:?}, {as_the_side_branch_validation}");
+            assert_eq!(
+                t.engine.reorg_anchors.side.failed_index.contains(&id),
+                the_id_fixes_it && as_the_side_branch_validation,
+                "{failure:?}, {as_the_side_branch_validation}"
+            );
+            assert_eq!(
+                t.engine.refused_on_adoption.contains(&id, &env.proposer_sig),
+                the_id_fixes_it && !as_the_side_branch_validation,
+                "{failure:?}, {as_the_side_branch_validation}"
+            );
+            assert_eq!(
+                t.engine.reorg_anchors.side.signature_failed(&id, &env.proposer_sig),
+                failure == BlockFailure::ProposerSignature,
+                "{failure:?}, {as_the_side_branch_validation}"
+            );
+            if failure == BlockFailure::NoVerdict {
+                let after = (t.engine.refused_blocks.len(), t.engine.refused_on_adoption.len(), remembered_as_failed(&t.engine));
+                assert_eq!(after, before, "no verdict on the block: remembered nowhere");
+            }
+        }
+    }
+    assert_eq!(t.engine.refused_blocks.len(), 2, "one entry for each of the two refusals a block id fixes");
+    assert_eq!(t.engine.refused_envelopes.len(), 0, "the memory of envelopes refused at the door is another caller's");
+
+    // Not stored: no envelope, no slot, no entry by block id.
+    for as_the_side_branch_validation in [false, true] {
+        tag += 1;
+        let id = id_of(&refused(&t.engine, &t.next, tag));
+        t.engine.side_block_failed(id, BlockFailure::Block, as_the_side_branch_validation);
+        assert!(!t.engine.refused_blocks.contains(&id));
+        assert_eq!(t.engine.reorg_anchors.side.failed_index.contains(&id), as_the_side_branch_validation);
+    }
+    assert_eq!(t.engine.refused_blocks.len(), 2);
+    assert_eq!(*t.engine.head_id().as_bytes(), t.parent);
+}
+
+// ---------------------------------------------------------------------------
+// A block on a parent the memory by block id holds.
+// ---------------------------------------------------------------------------
+
+/// A network block whose parent is an entry of the memory by block id is
+/// answered `Ignore` and held nowhere: not stored, not parked, not held
+/// for its slot. It asks for no gap, it is not run, and nothing is
+/// remembered about it. From gossip, from a peer that is not configured,
+/// from a configured peer; with a signature that authenticates and with
+/// one that does not. Each is counted. A block on a parent that is no
+/// entry is parked as before, and this node's own block does not read the
+/// memory.
+#[test]
+fn a_block_on_a_parent_the_memory_by_block_id_holds_is_neither_stored_nor_parked() {
+    let _clock = validator_lifecycle::clock_at(8);
+    let mut t = on_head();
+    let header = refused(&t.engine, &t.next, 0x10);
+    let header_id = id_of(&header);
+    assert_eq!(gossip(&mut t.engine, header.clone(), 0xC1), Verdict::Accept, "fixture: stored, run on the head");
+    assert!(t.engine.refused_blocks.contains(&header_id), "fixture: refused, and an entry");
+    let held_nowhere = |engine: &Engine, id: &[u8; 32]| {
+        !engine.blocks.contains_key(id) && parked_with_id(engine, id) == 0 && !engine.future_blocks.contains_key(id)
+    };
+    let entries = t.engine.refused_blocks.len();
+    let stored = t.engine.blocks.len();
+    let roots = root_computations();
+    t.engine.needs_sync = false;
+
+    // Authenticated, from each network source.
+    let child = built_on(&t.engine, &t.next, header_id);
+    let child_id = id_of(&child);
+    assert_eq!(gossip(&mut t.engine, child.clone(), 0xC2), Verdict::Ignore);
+    assert!(held_nowhere(&t.engine, &child_id));
+    assert_eq!(not_held_on_refused_parent(&t.engine), 1);
+    assert_eq!(requested(&mut t.engine, child.clone(), 0xC3), Verdict::Ignore);
+    assert_eq!(directed(&mut t.engine, child.clone(), 0xC4), Verdict::Ignore);
+    assert!(held_nowhere(&t.engine, &child_id));
+    assert_eq!(not_held_on_refused_parent(&t.engine), 3);
+    assert!(!t.engine.needs_sync, "it asks for no gap");
+
+    // Ahead of the clock: not held for its slot either.
+    let mut ahead = built_on(&t.engine, &t.next, header_id);
+    ahead.header.slot = 9;
+    let ahead = signed(&t.engine, ahead);
+    let ahead_id = id_of(&ahead);
+    assert_eq!(gossip(&mut t.engine, ahead.clone(), 0xC5), Verdict::Ignore);
+    assert!(held_nowhere(&t.engine, &ahead_id));
+    assert_eq!(not_held_on_refused_parent(&t.engine), 4);
+    // The same header on a parent that is no entry is held for its slot.
+    let mut ahead_elsewhere = ahead.clone();
+    ahead_elsewhere.header.parent = [0x77; 32];
+    let ahead_elsewhere = signed(&t.engine, ahead_elsewhere);
+    assert_eq!(gossip(&mut t.engine, ahead_elsewhere.clone(), 0xC5), Verdict::Ignore);
+    assert!(t.engine.future_blocks.contains_key(&id_of(&ahead_elsewhere)), "fixture: a block ahead of the clock is held");
+
+    // A signature that does not authenticate, of an index outside the
+    // genesis set: such an envelope is parked, unless its parent is an
+    // entry.
+    outside_the_genesis_set(&mut t.engine);
+    let mut unauthenticated = built_on(&t.engine, &t.next, header_id);
+    unauthenticated.header.state_root = [0x31; 32];
+    unauthenticated.proposer_sig = other_key_signature(&unauthenticated.header.proposal_signing_root());
+    let mut unauthenticated_elsewhere = unauthenticated.clone();
+    unauthenticated_elsewhere.header.parent = [0x78; 32];
+    unauthenticated_elsewhere.proposer_sig = other_key_signature(&unauthenticated_elsewhere.header.proposal_signing_root());
+    assert_eq!(gossip(&mut t.engine, unauthenticated_elsewhere.clone(), 0xC6), Verdict::Ignore);
+    assert_eq!(parked_with_id(&t.engine, &id_of(&unauthenticated_elsewhere)), 1, "fixture: parked without a proof");
+    assert_eq!(not_held_on_refused_parent(&t.engine), 4);
+    assert_eq!(gossip(&mut t.engine, unauthenticated.clone(), 0xC6), Verdict::Ignore);
+    assert!(held_nowhere(&t.engine, &id_of(&unauthenticated)));
+    assert_eq!(not_held_on_refused_parent(&t.engine), 5, "refused by the orphan pool's way in, and counted");
+
+    // Nothing was run, nothing was stored, and no entry was written.
+    assert_eq!(root_computations(), roots, "no transition ran");
+    assert_eq!(t.engine.blocks.len(), stored);
+    assert_eq!(t.engine.refused_blocks.len(), entries);
+    assert!(!t.engine.refused_blocks.contains(&child_id) && !t.engine.failed_as_a_side_block(&child_id));
+    assert!(!t.engine.needs_sync);
+
+    // A block on a parent that is no entry and is not held: parked, and it
+    // asks for the gap.
+    let elsewhere = built_on(&t.engine, &t.next, [0x79; 32]);
+    assert_eq!(gossip(&mut t.engine, elsewhere.clone(), 0xC7), Verdict::Ignore);
+    assert!(parked_authenticated(&t.engine, &id_of(&elsewhere), &elsewhere.proposer_sig));
+    assert!(t.engine.needs_sync);
+    assert_eq!(not_held_on_refused_parent(&t.engine), 5);
+
+    // This node's own block does not read the memory.
+    let mut own = built_on(&t.engine, &t.next, header_id);
+    own.header.state_root = [0x32; 32];
+    let own = signed(&t.engine, own);
+    let _ = t.engine.ingest_from_judged(own.clone(), Source::Local);
+    assert_eq!(not_held_on_refused_parent(&t.engine), 5);
+    assert_eq!(parked_with_id(&t.engine, &id_of(&own)), 1, "parked as a block on a parent this node does not hold");
+    assert_eq!(*t.engine.head_id().as_bytes(), t.parent);
+}
+
+/// A block that was held for its slot when its parent was refused is
+/// answered by the door at its slot: released, it is neither stored nor
+/// parked, and it is counted. Nothing is remembered about it.
+#[test]
+fn a_block_held_for_its_slot_on_a_parent_that_is_then_refused_is_answered_by_the_door_at_its_slot() {
+    let mut t = on_head();
+    let header = refused(&t.engine, &t.next, 0x10);
+    let header_id = id_of(&header);
+    let child = built_on(&t.engine, &t.next, header_id);
+    let child_id = id_of(&child);
+    {
+        let _clock = validator_lifecycle::clock_at(header.header.slot);
+        // The block on it comes first: ahead of the clock, held for its slot.
+        assert_eq!(gossip(&mut t.engine, child.clone(), 0xC1), Verdict::Ignore);
+        assert!(t.engine.future_blocks.contains_key(&child_id), "fixture: held for its slot");
+        assert_eq!(gossip(&mut t.engine, header.clone(), 0xC1), Verdict::Accept, "stored, run on the head");
+        assert!(t.engine.refused_blocks.contains(&header_id), "and refused for something its id fixes");
+        assert!(t.engine.future_blocks.contains_key(&child_id), "what is held for its slot waits for that slot");
+        assert_eq!(not_held_on_refused_parent(&t.engine), 0);
+    }
+    let _clock = validator_lifecycle::clock_at(child.header.slot);
+    let roots = root_computations();
+    t.engine.release_future_blocks(child.header.slot, 8);
+    while t.engine.release_orphan_turn() {}
+    assert!(!t.engine.future_blocks.contains_key(&child_id));
+    assert!(!t.engine.blocks.contains_key(&child_id), "not stored");
+    assert_eq!(parked_with_id(&t.engine, &child_id), 0, "not parked");
+    assert_eq!(not_held_on_refused_parent(&t.engine), 1);
+    assert_eq!(root_computations(), roots, "not run");
+    assert!(!t.engine.refused_blocks.contains(&child_id));
+    assert_eq!(*t.engine.head_id().as_bytes(), t.parent);
+}
+
+/// A block of this node's own key on a parent the memory by block id holds
+/// is still shown to the watch of the node's own signatures once its slot
+/// has come: one for a slot above the node's signing record stops its
+/// duties, as it does when such a block is stored. Ahead of the clock it is
+/// not shown.
+#[test]
+fn a_block_of_this_nodes_own_key_on_a_refused_parent_is_shown_to_its_signature_watch_when_its_slot_has_come() {
+    let mut t = on_head();
+    let header = refused(&t.engine, &t.next, 0x10);
+    let header_id = id_of(&header);
+    let mut above_the_record = built_on(&t.engine, &t.next, header_id);
+    above_the_record.header.slot = 9;
+    let above_the_record = signed(&t.engine, above_the_record);
+    {
+        let _clock = validator_lifecycle::clock_at(8);
+        assert_eq!(gossip(&mut t.engine, header.clone(), 0xC1), Verdict::Accept, "fixture: stored, run on the head");
+        assert!(t.engine.refused_blocks.contains(&header_id), "fixture: refused, and an entry");
+        assert!(!t.engine.doppelganger_halted, "fixture: slots the signing record covers");
+        assert_eq!(gossip(&mut t.engine, above_the_record.clone(), 0xC2), Verdict::Ignore);
+        assert_eq!(not_held_on_refused_parent(&t.engine), 1);
+        assert!(!t.engine.doppelganger_halted, "ahead of the clock: not shown");
+    }
+    let _clock = validator_lifecycle::clock_at(9);
+    assert_eq!(gossip(&mut t.engine, above_the_record.clone(), 0xC3), Verdict::Ignore);
+    assert_eq!(not_held_on_refused_parent(&t.engine), 2);
+    assert!(t.engine.doppelganger_halted, "its slot has come: seen");
+    assert!(!t.engine.blocks.contains_key(&id_of(&above_the_record)));
+    assert_eq!(parked_with_id(&t.engine, &id_of(&above_the_record)), 0);
+}
+
+/// A repeat of a refused block schedules nothing that waits on it. The
+/// door parks no network block on an entry of the memory by block id, so
+/// the waiting block of this test is put into the pool without the door.
+#[test]
+fn a_repeat_of_a_refused_block_schedules_nothing_that_is_parked_on_it() {
+    let _clock = validator_lifecycle::clock_at(8);
+    let mut t = on_head();
+    let header = refused(&t.engine, &t.next, 0x10);
+    let header_id = id_of(&header);
+    assert_eq!(gossip(&mut t.engine, header.clone(), 0xC1), Verdict::Accept, "fixture: stored, run on the head");
+    assert!(t.engine.refused_blocks.contains(&header_id), "fixture: refused, and an entry");
+    let child = built_on(&t.engine, &t.next, header_id);
+    let child_id = parked_without_the_door(&mut t.engine, &child, false);
+    let waiting = |engine: &Engine| engine.orphans.iter().any(|(seen, ..)| *seen == child_id);
+    let queued = |engine: &Engine| engine.deferred_orphans.iter().any(|(seen, ..)| *seen == child_id);
+    let admitted = t.engine.orphans_admitted;
+    let roots = root_computations();
+    for source in [0xC3u8, 0xC4] {
+        assert_eq!(gossip(&mut t.engine, header.clone(), source), Verdict::Ignore);
+        assert_eq!(requested(&mut t.engine, header.clone(), source), Verdict::Ignore);
+        assert_eq!(directed(&mut t.engine, header.clone(), source), Verdict::Ignore);
+    }
+    let signed_again = signed(&t.engine, header.clone());
+    assert_ne!(signed_again.proposer_sig, header.proposer_sig, "fixture: another envelope with the block id");
+    assert_eq!(gossip(&mut t.engine, signed_again, 0xC5), Verdict::Ignore);
+    assert_eq!(root_computations(), roots, "not run");
+    assert!(waiting(&t.engine) && !queued(&t.engine), "what waits on the block is not scheduled");
+    assert_eq!(t.engine.orphans_admitted, admitted);
 }
 
 // ---------------------------------------------------------------------------

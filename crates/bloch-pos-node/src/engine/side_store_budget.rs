@@ -55,20 +55,25 @@
 //! every branch. And a block from the network whose id is in the memory of
 //! failed side blocks ([`Engine::failed_as_a_side_block`]): no envelope with
 //! that id passes the transition, and stored again it would hold a place
-//! and not be judged again. (An id the head refused is answered by the door
-//! itself, from the memory by block id, before the room is asked.)
+//! and not be judged again. (The door itself answers such an id from the
+//! memory by block id, which every run that refuses a block for what its
+//! id fixes writes, before the room is asked; the two memories forget in
+//! their own order.)
 //!
 //! **What leaves with a refused block.** When the transition refuses a
 //! stored block for something its block id fixes, the blocks stored above
-//! it leave with it ([`Engine::drop_stored_descendants_of_refused`]): each
-//! of them names it as an ancestor, and no envelope with that id passes.
-//! Whoever ran the block: the side-branch validation, the head
-//! (`advance`, `do_reorg`) or the door judging a stored parent. A refused
-//! proposer signature ([`BlockFailure::ProposerSignature`]) and a run that
-//! is no verdict on the block ([`BlockFailure::NoVerdict`]) remove nothing
-//! here. None of the blocks that leave is stored again while the refused
-//! block is remembered: the door stores a block only on a parent it holds,
-//! and the refused block is not stored again.
+//! it leave with it ([`Engine::drop_stored_descendants_of_refused`]), and
+//! so does what the orphan pool holds on it or on them
+//! ([`Engine::drop_parked_above`]): each of them names it as an ancestor,
+//! and no envelope with that id passes. Whoever ran the block: the
+//! side-branch validation, the head (`advance`, `do_reorg`) or the door
+//! judging a stored parent. A refused proposer signature
+//! ([`BlockFailure::ProposerSignature`]) and a run that is no verdict on
+//! the block ([`BlockFailure::NoVerdict`]) remove nothing here. What
+//! leaves was not run and is remembered nowhere: only the refused block
+//! is an entry of the memory by block id. None of it comes back while that
+//! entry is held: the door neither stores nor parks the refused block or a
+//! block on it, and a block further up finds no parent stored.
 //!
 //! **Following another branch with the rooms full.** A block that was not
 //! stored is not lost to this node. A block built on it finds no parent, is
@@ -92,7 +97,7 @@
 
 use super::{derive, BlockEnvelope, BlockFailure, CommittedState, Engine, KeyLookup, Source};
 use sha3::{Digest, Sha3_256};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 type Root = [u8; 32];
 
@@ -261,6 +266,10 @@ pub(super) struct Unjudged {
     /// room from the memory of failed side blocks
     /// ([`Engine::note_not_stored_refused_id`]).
     pub(super) not_stored_refused_id: u64,
+    /// Blocks from the network neither stored nor parked because their
+    /// parent's id is in the memory by block id
+    /// ([`Engine::note_not_held_on_refused_parent`]).
+    pub(super) not_held_on_refused_parent: u64,
 }
 
 impl Unjudged {
@@ -436,6 +445,20 @@ impl Engine {
         ));
     }
 
+    /// Count and log a block from the network that is neither stored nor
+    /// parked because the transition refused its parent for something the
+    /// parent's id fixes: the door, or the orphan pool's way in, read the
+    /// parent's id in the memory by block id.
+    pub(super) fn note_not_held_on_refused_parent(&mut self, id: &[u8; 32], parent: &[u8; 32]) {
+        let counts = self.blocks.unjudged_mut();
+        counts.not_held_on_refused_parent = counts.not_held_on_refused_parent.saturating_add(1);
+        crate::net::rejection_log::emit(crate::net::rejection_log::Class::Block, || eprintln!(
+            "ignore {}: the transition refused its parent {} for something the parent's id fixes",
+            crate::codec::hex8(id),
+            crate::codec::hex8(parent),
+        ));
+    }
+
     /// Whether `id` is a block from the network that is not stored because
     /// its id is in the memory of failed side blocks
     /// ([`Self::failed_as_a_side_block`]); counted and logged if so. This
@@ -568,8 +591,10 @@ impl Engine {
 
     /// The stored block `id` is about to be removed because a run of the
     /// transition refused it (`failure`). If the refusal is one its block
-    /// id fixes, remove the blocks stored above it: each names `id` as an
-    /// ancestor, and no envelope with that id passes the transition.
+    /// id fixes, remove the blocks stored above it, and drop from the
+    /// orphan pool what is parked on it or on them
+    /// ([`Self::drop_parked_above`]): each names `id` as an ancestor, and
+    /// no envelope with that id passes the transition.
     ///
     /// Called BEFORE the block itself is removed (its header and body are
     /// read here), by every caller that hands a refused stored block to
@@ -612,7 +637,25 @@ impl Engine {
         {
             return;
         }
+        self.drop_above_refused(id);
+    }
+
+    /// Remove the stored blocks above `id`, and drop from the orphan pool
+    /// what is parked on `id` or on them ([`Self::drop_parked_above`]).
+    /// For the caller that has just had the transition refuse a block with
+    /// this id, on its parent's own post-state, for something the id fixes,
+    /// and is writing the id to the memory by block id. An envelope with
+    /// the id need not be stored: the store keeps the blocks stored on an
+    /// id whether or not it still holds that id.
+    ///
+    /// A canonical or validated block is never removed here, nor anything
+    /// above one; and nothing at all when `id` is canonical.
+    pub(super) fn drop_above_refused(&mut self, id: &[u8; 32]) {
+        if self.canonical.contains(id) {
+            return;
+        }
         let mut above: Vec<Root> = self.blocks.children_of(id).to_vec();
+        let mut gone = BTreeSet::from([*id]);
         let mut removed = 0u64;
         while let Some(next) = above.pop() {
             if self.canonical.contains(&next) || self.blocks.is_validated(&next) {
@@ -621,16 +664,69 @@ impl Engine {
             above.extend_from_slice(self.blocks.children_of(&next));
             if self.blocks.remove(&next).is_some() {
                 removed = removed.saturating_add(1);
+                gone.insert(next);
             }
         }
+        let parked = self.drop_parked_above(gone);
         if removed > 0 {
             let counts = self.blocks.unjudged_mut();
             counts.removed_with_refused_ancestor = counts.removed_with_refused_ancestor.saturating_add(removed);
+        }
+        if removed > 0 || parked > 0 {
             crate::net::rejection_log::emit(crate::net::rejection_log::Class::Block, || eprintln!(
-                "removed {removed} stored block(s) above the refused block {}",
+                "removed {removed} stored and {parked} parked block(s) above the refused block {}",
                 crate::codec::hex8(id),
             ));
         }
+    }
+
+    /// Drop from the orphan pool, waiting or queued for the door, every
+    /// envelope parked on one of `gone`, and every envelope parked on one
+    /// that is dropped. `gone` are block ids no block on which can apply: a
+    /// block the transition refused for something its id fixes, and the
+    /// blocks removed from the store with it. A block id fixes the parent
+    /// its header names, so what is said of a parent holds for every
+    /// envelope parked on it, authenticated or not. Returns how many left.
+    ///
+    /// An envelope whose own id is the refused block's is not touched here:
+    /// `side_block_failed` offers what is parked under that id to the door
+    /// again, and the door answers it from the memory by block id. Nor is a
+    /// block held for its slot: released at that slot, it is answered by
+    /// the door, which reads its parent in the same memory.
+    ///
+    /// The envelopes that leave were not run and are remembered nowhere.
+    /// One that belongs to the chain after all comes again from the peers
+    /// this node syncs from. One pass over the pool.
+    pub(super) fn drop_parked_above(&mut self, gone: BTreeSet<Root>) -> u64 {
+        if self.orphans.is_empty() && self.deferred_orphans.is_empty() {
+            return 0;
+        }
+        let mut parked_on: HashMap<Root, Vec<Root>> = HashMap::new();
+        for (seen, env, ..) in self.orphans.iter().chain(self.deferred_orphans.iter()) {
+            parked_on.entry(env.header.parent).or_default().push(*seen);
+        }
+        let mut pending: Vec<Root> = gone.into_iter().collect();
+        let mut leaving: BTreeSet<Root> = BTreeSet::new();
+        while let Some(on) = pending.pop() {
+            for seen in parked_on.remove(&on).unwrap_or_default() {
+                if leaving.insert(seen) {
+                    pending.push(seen);
+                }
+            }
+        }
+        if leaving.is_empty() {
+            return 0;
+        }
+        let before = self.orphans.len().saturating_add(self.deferred_orphans.len());
+        self.orphans.retain(|(seen, ..)| !leaving.contains(seen));
+        self.deferred_orphans.retain(|(seen, ..)| !leaving.contains(seen));
+        let after = self.orphans.len().saturating_add(self.deferred_orphans.len());
+        for seen in &leaving {
+            self.reorg_anchors.side.wanting.remove(seen);
+        }
+        let dropped = before.saturating_sub(after) as u64;
+        self.orphans_evicted = self.orphans_evicted.saturating_add(dropped);
+        dropped
     }
 
     /// Mirror the ledger into the node's metrics. Once per turn of the slot
@@ -656,5 +752,6 @@ impl Engine {
             unjudged.refused_for_vote_signature_length,
         );
         NodeMetrics::set(&NODE.side_blocks_not_stored_refused_id_total, unjudged.not_stored_refused_id);
+        NodeMetrics::set(&NODE.blocks_not_held_on_refused_parent_total, unjudged.not_held_on_refused_parent);
     }
 }
