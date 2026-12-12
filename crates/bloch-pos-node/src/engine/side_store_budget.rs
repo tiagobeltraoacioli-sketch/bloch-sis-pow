@@ -122,7 +122,9 @@ pub(super) const UNJUDGED_BYTES_PER_CONFIGURED_PEER: usize = 16 * 1024 * 1024;
 /// Unjudged blocks charged in all: both rooms.
 pub(super) const UNJUDGED_BLOCKS_IN_ALL: usize =
     UNJUDGED_BLOCKS_MAX + UNJUDGED_BLOCKS_FROM_CONFIGURED_PEERS_MAX;
-/// Bytes of unjudged blocks charged in all: both rooms.
+/// Bytes of unjudged blocks charged in all: both rooms. Each room is held
+/// to its own size where a block is placed; the sum is read by the tests.
+#[cfg(test)]
 pub(super) const UNJUDGED_BYTES_IN_ALL: usize =
     UNJUDGED_BYTES_MAX + UNJUDGED_BYTES_FROM_CONFIGURED_PEERS_MAX;
 
@@ -342,6 +344,7 @@ impl Unjudged {
     }
 
     /// The charge of `id`, if it has one.
+    #[cfg(test)]
     pub(super) fn charge_of(&self, id: &Root) -> Option<Charge> {
         self.charged.get(id).copied()
     }
@@ -362,6 +365,7 @@ impl Unjudged {
     }
 
     /// What the deliveries of the configured peer `peer` hold.
+    #[cfg(test)]
     pub(super) fn of_configured_peer(&self, peer: &Option<[u8; 32]>) -> Held {
         self.by_peer.get(peer).copied().unwrap_or_default()
     }

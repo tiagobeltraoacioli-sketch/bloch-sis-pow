@@ -373,6 +373,52 @@ fn only_a_stored_block_the_transition_has_not_judged_is_charged() {
 }
 
 // ---------------------------------------------------------------------------
+// The ledger, as the node's metrics.
+// ---------------------------------------------------------------------------
+
+/// Each gauge and counter of the ledger is mirrored into the series of its
+/// own name: what the rooms hold, and each count of what the door did not
+/// hold or what left with a refused block.
+#[test]
+fn the_ledger_is_mirrored_into_the_node_metrics_series_by_series() {
+    use crate::metrics::NODE;
+    use std::sync::atomic::Ordering::Relaxed;
+    let _clock = validator_lifecycle::clock_at(64);
+    let (mut engine, _dir, _tip, side) = held_head_with_side_branch(1);
+    let like = engine.blocks.get(&side[0]).cloned().expect("stored by the fixture");
+    let (parent, slot) = (like.header.parent, like.header.slot);
+    outside_the_genesis_set(&mut engine);
+    // One block in the shared room and two in the room of configured peers.
+    let stored = refused_at(&engine, &like, parent, slot, 1, 0);
+    assert_eq!(gossip(&mut engine, stored, 0xD1), Verdict::Accept);
+    let ledger = engine.blocks.unjudged_mut();
+    for n in 0..2u8 {
+        let charge =
+            Charge { place: Place::ConfiguredPeer(Some([0xC1; 32])), bytes: 1_000 + n as usize, proposer: [0u8; 32] };
+        ledger.charge([0xA0 + n; 32], charge);
+    }
+    ledger.not_stored_for_room = 11;
+    ledger.not_stored_below_finality = 12;
+    ledger.removed_with_refused_ancestor = 13;
+    ledger.refused_for_vote_signature_length = 14;
+    ledger.not_stored_refused_id = 15;
+    ledger.not_held_on_refused_parent = 16;
+    let all = engine.blocks.unjudged().in_all();
+    assert_eq!(all.blocks, 3, "fixture: three charges");
+
+    engine.mirror_unjudged_metrics();
+    assert_eq!(NODE.unjudged_side_blocks.load(Relaxed), 3);
+    assert_eq!(NODE.unjudged_side_block_bytes.load(Relaxed), all.bytes as u64);
+    assert_eq!(NODE.unjudged_side_blocks_from_configured_peers.load(Relaxed), 2);
+    assert_eq!(NODE.side_blocks_not_stored_no_room_total.load(Relaxed), 11);
+    assert_eq!(NODE.side_blocks_not_stored_below_finality_total.load(Relaxed), 12);
+    assert_eq!(NODE.side_blocks_removed_with_refused_ancestor_total.load(Relaxed), 13);
+    assert_eq!(NODE.blocks_refused_for_vote_signature_length_total.load(Relaxed), 14);
+    assert_eq!(NODE.side_blocks_not_stored_refused_id_total.load(Relaxed), 15);
+    assert_eq!(NODE.blocks_not_held_on_refused_parent_total.load(Relaxed), 16);
+}
+
+// ---------------------------------------------------------------------------
 // The share of one proposer key.
 // ---------------------------------------------------------------------------
 
