@@ -378,11 +378,26 @@ fn only_a_stored_block_the_transition_has_not_judged_is_charged() {
 
 /// Each gauge and counter of the ledger is mirrored into the series of its
 /// own name: what the rooms hold, and each count of what the door did not
-/// hold or what left with a refused block.
+/// hold or what left with a refused block. The ledger is mirrored twice,
+/// with other values the second time, one gauge lower: each series follows
+/// its own source, whatever the series held before.
 #[test]
 fn the_ledger_is_mirrored_into_the_node_metrics_series_by_series() {
     use crate::metrics::NODE;
     use std::sync::atomic::Ordering::Relaxed;
+    let series = || {
+        [
+            NODE.unjudged_side_blocks.load(Relaxed),
+            NODE.unjudged_side_block_bytes.load(Relaxed),
+            NODE.unjudged_side_blocks_from_configured_peers.load(Relaxed),
+            NODE.side_blocks_not_stored_no_room_total.load(Relaxed),
+            NODE.side_blocks_not_stored_below_finality_total.load(Relaxed),
+            NODE.side_blocks_removed_with_refused_ancestor_total.load(Relaxed),
+            NODE.blocks_refused_for_vote_signature_length_total.load(Relaxed),
+            NODE.side_blocks_not_stored_refused_id_total.load(Relaxed),
+            NODE.blocks_not_held_on_refused_parent_total.load(Relaxed),
+        ]
+    };
     let _clock = validator_lifecycle::clock_at(64);
     let (mut engine, _dir, _tip, side) = held_head_with_side_branch(1);
     let like = engine.blocks.get(&side[0]).cloned().expect("stored by the fixture");
@@ -407,15 +422,23 @@ fn the_ledger_is_mirrored_into_the_node_metrics_series_by_series() {
     assert_eq!(all.blocks, 3, "fixture: three charges");
 
     engine.mirror_unjudged_metrics();
-    assert_eq!(NODE.unjudged_side_blocks.load(Relaxed), 3);
-    assert_eq!(NODE.unjudged_side_block_bytes.load(Relaxed), all.bytes as u64);
-    assert_eq!(NODE.unjudged_side_blocks_from_configured_peers.load(Relaxed), 2);
-    assert_eq!(NODE.side_blocks_not_stored_no_room_total.load(Relaxed), 11);
-    assert_eq!(NODE.side_blocks_not_stored_below_finality_total.load(Relaxed), 12);
-    assert_eq!(NODE.side_blocks_removed_with_refused_ancestor_total.load(Relaxed), 13);
-    assert_eq!(NODE.blocks_refused_for_vote_signature_length_total.load(Relaxed), 14);
-    assert_eq!(NODE.side_blocks_not_stored_refused_id_total.load(Relaxed), 15);
-    assert_eq!(NODE.blocks_not_held_on_refused_parent_total.load(Relaxed), 16);
+    assert_eq!(series(), [3, all.bytes as u64, 2, 11, 12, 13, 14, 15, 16]);
+
+    // Other values: one charge of the room of configured peers ends, and
+    // every count moves.
+    let ledger = engine.blocks.unjudged_mut();
+    assert!(ledger.release(&[0xA1; 32]).is_some(), "fixture: the second charge of that room");
+    ledger.not_stored_for_room = 21;
+    ledger.not_stored_below_finality = 22;
+    ledger.removed_with_refused_ancestor = 23;
+    ledger.refused_for_vote_signature_length = 24;
+    ledger.not_stored_refused_id = 25;
+    ledger.not_held_on_refused_parent = 26;
+    let fewer = engine.blocks.unjudged().in_all();
+    assert_eq!((fewer.blocks, fewer.bytes), (2, all.bytes - 1_001), "fixture: two charges");
+
+    engine.mirror_unjudged_metrics();
+    assert_eq!(series(), [2, fewer.bytes as u64, 1, 21, 22, 23, 24, 25, 26]);
 }
 
 // ---------------------------------------------------------------------------
