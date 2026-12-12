@@ -58,4 +58,4 @@ Automated scanning catches dependency vulnerabilities, unsafe usage, panics, and
 `.gitlab-ci.yml` (+ `.github/workflows/security.yml` for the GitHub mirror) run the scanners on every change, blocking on high-severity vulns / license failures and reporting pedantic lints. `SECURITY_TOOLING.md` documents each tool + local-run commands. OSV-Scanner / Dependabot-style monitoring watches for the hickory fix so the tracked exception can be lifted.
 
 ---
-*© 2026 Tiago Beltrão de Azevedo Tenório Acioli · AGPL-3.0-or-later. Unaudited mainnet beta. Do your own research — nothing here is financial, legal, or security advice, and the software is provided "as is" without warranty of any kind. The Bloch-SIS-PoW protocol is ownerless; this report is one honest internal accounting, not a certification.*
+*© 2026 Bloch Inc. · AGPL-3.0-or-later. Unaudited mainnet beta. Do your own research — nothing here is financial, legal, or security advice, and the software is provided "as is" without warranty of any kind. The Bloch-SIS-PoW protocol is ownerless; this report is one honest internal accounting, not a certification.*

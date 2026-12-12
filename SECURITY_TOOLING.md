@@ -210,4 +210,4 @@ The native eUTXO contract VM had a dedicated internal adversarial audit (`crates
 **A third-party audit is required before any consensus activation of the native-contract features.** Automated scanning is a floor, not a ceiling.
 
 ---
-*© 2026 Tiago Beltrão de Azevedo Tenório Acioli · licensed AGPL-3.0-or-later. Unaudited mainnet beta — BLCH is not a security and carries no value claim. This document reflects the real code, not aspiration.*
+*© 2026 Bloch Inc. · licensed AGPL-3.0-or-later. Unaudited mainnet beta — BLCH is not a security and carries no value claim. This document reflects the real code, not aspiration.*

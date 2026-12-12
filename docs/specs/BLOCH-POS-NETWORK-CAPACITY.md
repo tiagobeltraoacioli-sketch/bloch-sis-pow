@@ -503,6 +503,6 @@ every frame class the §3.3 caps allow; the 2 MiB row at 10 Mbps is
 
 ## 9. Copyright
 
-Copyright (C) 2026 Postern Labs Ltda.
+Copyright (C) 2026 Bloch Inc.
 This document is part of the Bloch protocol documentation, licensed under
 AGPL-3.0-or-later.
