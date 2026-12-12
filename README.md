@@ -355,10 +355,10 @@ The Bloch **protocol** — its consensus rules and specification — is open;
 anyone may implement it. **This implementation** is the copyrighted work of
 Bloch Inc., licensed to the public under the **GNU Affero General Public
 License v3.0 or later** (`AGPL-3.0-or-later`); see [LICENSE](LICENSE),
-[NOTICE](NOTICE) and [AUTHORS](AUTHORS). Any distributed fork — or any use of
-the software to provide a service over a network — must release its complete
-corresponding source under the same license. Other terms are available only
-from Bloch Inc., in writing.
+[NOTICE](NOTICE) and [AUTHORS](AUTHORS). Whoever distributes the software,
+unchanged or modified, and whoever lets users interact over a network with a
+version they have modified, must offer its complete corresponding source under
+the same license. Other terms are available only from Bloch Inc., in writing.
 
 On 2026-12-11 the first-party components that used to be `MIT OR Apache-2.0`
 — `crates/bloch-sis-pow`, `anchoring/`, `tools/faucet/`, `tools/indexer/`,
