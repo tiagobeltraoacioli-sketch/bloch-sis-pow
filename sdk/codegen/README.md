@@ -35,9 +35,10 @@ Re-running is idempotent: same spec in, byte-identical clients out.
    - the standard top-level `error` object (transport/auth: `-32001`/`-32002`),
    - the non-standard string `result.error` (HTTP 200, most method failures).
 5. **Applies rails + licensing** from the start: SPDX headers on every file,
-   `LICENSE-MIT` + `LICENSE-APACHE` in each package, honesty rails in each
-   README, and a `@generated from docs/openapi.yaml` banner on the derived
-   model/client files.
+   an AGPL-3.0-or-later licence section and honesty rails in each README
+   (the licence text is the root `LICENSE`), and a
+   `@generated from docs/openapi.yaml` banner on the derived model/client
+   files.
 
 6. **Runs `gofmt -w`** over the emitted Go files when the Go toolchain is on
    PATH. The emitter writes single-space struct fields; gofmt column-aligns
@@ -66,7 +67,7 @@ every JavaScript consumer silently. Rule and rationale:
 
 - `generate.py` — the generator (stdlib + PyYAML only).
 - `static_assets.py` — verbatim scaffold (errors, unit helpers, the amount
-  codec + its tests, the `Signer` seam, packaging metadata, READMEs, licenses).
+  codec + its tests, the `Signer` seam, packaging metadata, READMEs).
   Not spec-derived, so these carry the SPDX header but not the `@generated`
   banner.
 

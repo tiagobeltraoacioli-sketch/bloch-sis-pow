@@ -1,9 +1,9 @@
-# SPDX-License-Identifier: MIT OR Apache-2.0
-# Copyright (c) Bloch community contributors
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Bloch Inc.
 #
 # Static scaffold assets emitted verbatim by generate.py. These are the
 # hand-written support files (transport errors, unit helpers, the Signer seam,
-# packaging metadata, READMEs, licenses). They are NOT derived from the spec, so
+# packaging metadata, READMEs). They are NOT derived from the spec, so
 # they carry the SPDX header but not the "@generated" banner.
 
 # ── Shared honesty / licensing rails (Markdown) ─────────────────────────────
@@ -31,55 +31,12 @@ This is the community edition. It is not, and must not be described as, any
 branded/commercial distribution.
 """
 
-# ── Licenses (copied from sdk/typescript/) ──────────────────────────────────
-LICENSE_MIT = """\
-MIT License
-
-Copyright (c) Bloch community contributors
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-"""
-
-LICENSE_APACHE = """\
-                                 Apache License
-                           Version 2.0, January 2004
-                        http://www.apache.org/licenses/
-
-This project is dual-licensed under MIT OR Apache-2.0, at your option.
-
-The full text of the Apache License, Version 2.0 is available at:
-
-    http://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
-WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
-License for the specific language governing permissions and limitations under
-the License.
-"""
-
 # ════════════════════════════════════════════════════════════════════════════
 #  PYTHON STATIC FILES
 # ════════════════════════════════════════════════════════════════════════════
 PY_ERRORS = '''\
-# SPDX-License-Identifier: MIT OR Apache-2.0
-# Copyright (c) Bloch community contributors
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Bloch Inc.
 #
 # Errors raised by the Bloch client. Bloch reports method failures in TWO
 # shapes and this SDK normalizes both into BlochRpcError:
@@ -138,8 +95,8 @@ class BlochTransportError(Exception):
 '''
 
 PY_UNITS = '''\
-# SPDX-License-Identifier: MIT OR Apache-2.0
-# Copyright (c) Bloch community contributors
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Bloch Inc.
 #
 # Unit helpers: satoshis <-> BLCH display, plus a light address-network guess.
 #
@@ -271,8 +228,8 @@ def sats_to_decimal(sats: int) -> Decimal:
 '''
 
 PY_SIGNER = '''\
-# SPDX-License-Identifier: MIT OR Apache-2.0
-# Copyright (c) Bloch community contributors
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Bloch Inc.
 #
 # Signer seam for the write path.
 #
@@ -305,13 +262,13 @@ class Signer(Protocol):
 '''
 
 PY_INIT = '''\
-# SPDX-License-Identifier: MIT OR Apache-2.0
-# Copyright (c) Bloch community contributors
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Bloch Inc.
 #
 # blochclient — community Python client for the Bloch JSON-RPC surface.
 #
 # SCAFFOLD / generated / pre-production / UNAUDITED. Bloch is ownerless and
-# neutral; this SDK is permissively-licensed community tooling with no
+# neutral; this SDK is AGPL-3.0-or-later licensed tooling with no
 # privileged access. Base is experimental mainnet-beta (k=4 trivially
 # forgeable, 51%-attackable). BLCH is neutral protocol gas, NOT a security,
 # worthless by design as anything but gas; 17% premine disclosed. Plans, not
@@ -361,7 +318,7 @@ __all__ = [
 '''
 
 PY_PYPROJECT = '''\
-# SPDX-License-Identifier: MIT OR Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 [build-system]
 requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
@@ -372,13 +329,12 @@ version = "@VERSION@"
 description = "Community, generated Python client for the Bloch (bloch-sis) JSON-RPC API. SCAFFOLD / unaudited / pre-production."
 readme = "README.md"
 requires-python = ">=3.8"
-license = { text = "MIT OR Apache-2.0" }
-authors = [{ name = "Bloch community contributors" }]
+license = { text = "AGPL-3.0-or-later" }
+authors = [{ name = "Bloch Inc." }]
 keywords = ["bloch", "blockdag", "json-rpc", "blockchain", "sdk"]
 classifiers = [
     "Development Status :: 3 - Alpha",
-    "License :: OSI Approved :: MIT License",
-    "License :: OSI Approved :: Apache Software License",
+    "License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)",
     "Programming Language :: Python :: 3",
     "Typing :: Typed",
 ]
@@ -486,7 +442,11 @@ by hand.
 
 ## License
 
-Dual-licensed under **MIT OR Apache-2.0**. See `LICENSE-MIT` and `LICENSE-APACHE`.
+Licensed under **AGPL-3.0-or-later**. Copyright (C) 2026 Bloch Inc. See
+`LICENSE` and `NOTICE` at the repository root. Versions published before
+2026-12-11 under MIT OR Apache-2.0 remain available under those terms.
+Embedding this SDK in a product that is not released under the AGPL needs
+other terms from Bloch Inc.
 '''
 
 PY_GITIGNORE = '''\
@@ -503,8 +463,8 @@ dist/
 #  GO STATIC FILES
 # ════════════════════════════════════════════════════════════════════════════
 GO_ERRORS = '''\
-// SPDX-License-Identifier: MIT OR Apache-2.0
-// Copyright (c) Bloch community contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Bloch Inc.
 //
 // Errors returned by the Bloch client. Bloch reports method failures in TWO
 // shapes and this SDK surfaces both:
@@ -553,8 +513,8 @@ func (e *TransportError) Error() string {
 '''
 
 GO_SATOSHIS = '''\
-// SPDX-License-Identifier: MIT OR Apache-2.0
-// Copyright (c) Bloch community contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Bloch Inc.
 // @generated (static asset) by sdk/codegen — do not edit by hand.
 //
 // The Satoshis wire codec: uint64 in memory, decimal string in JSON.
@@ -674,8 +634,8 @@ func (s Satoshis) Bloch() string {
 '''
 
 GO_UNITS = '''\
-// SPDX-License-Identifier: MIT OR Apache-2.0
-// Copyright (c) Bloch community contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Bloch Inc.
 //
 // Unit helpers: satoshis <-> BLCH display, plus a light address-network guess.
 // The satoshi amount (Satoshis, uint64 / decimal string on the wire — see
@@ -761,8 +721,8 @@ func AddressNetwork(address string) string {
 '''
 
 GO_SIGNER = '''\
-// SPDX-License-Identifier: MIT OR Apache-2.0
-// Copyright (c) Bloch community contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Bloch Inc.
 //
 // Signer seam for the write path.
 //
@@ -786,8 +746,8 @@ type Signer interface {
 '''
 
 GO_SATOSHIS_TEST = '''\
-// SPDX-License-Identifier: MIT OR Apache-2.0
-// Copyright (c) Bloch community contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Bloch Inc.
 // @generated (static asset) by sdk/codegen — do not edit by hand.
 
 package blochclient
@@ -1018,8 +978,8 @@ func TestBlochToSatsBounds(t *testing.T) {
 '''
 
 GO_DOC = '''\
-// SPDX-License-Identifier: MIT OR Apache-2.0
-// Copyright (c) Bloch community contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Bloch Inc.
 
 // Package blochclient is a community, generated Go client for the Bloch
 // (bloch-sis) JSON-RPC 2.0 API.
@@ -1027,7 +987,7 @@ GO_DOC = '''\
 // SCAFFOLD / generated / pre-production / UNAUDITED. It is generated from
 // docs/openapi.yaml by sdk/codegen/generate.py — the spec drives the client;
 // regenerate on any spec change. Bloch is ownerless and neutral; this SDK is
-// permissively-licensed community tooling with no privileged access. The base
+// AGPL-3.0-or-later licensed tooling with no privileged access. The base
 // is experimental mainnet-beta (k=4 trivially forgeable, 51%-attackable). BLCH
 // is neutral protocol gas, NOT a security, worthless by design as anything but
 // gas; a 17% premine is disclosed. Plans, not promises.
@@ -1159,7 +1119,11 @@ by hand.
 
 ## License
 
-Dual-licensed under **MIT OR Apache-2.0**. See `LICENSE-MIT` and `LICENSE-APACHE`.
+Licensed under **AGPL-3.0-or-later**. Copyright (C) 2026 Bloch Inc. See
+`LICENSE` and `NOTICE` at the repository root. Versions published before
+2026-12-11 under MIT OR Apache-2.0 remain available under those terms.
+Embedding this SDK in a product that is not released under the AGPL needs
+other terms from Bloch Inc.
 '''
 
 GO_GITIGNORE = '''\
@@ -1209,9 +1173,10 @@ Re-running is idempotent: same spec in, byte-identical clients out.
    - the standard top-level `error` object (transport/auth: `-32001`/`-32002`),
    - the non-standard string `result.error` (HTTP 200, most method failures).
 5. **Applies rails + licensing** from the start: SPDX headers on every file,
-   `LICENSE-MIT` + `LICENSE-APACHE` in each package, honesty rails in each
-   README, and a `@generated from docs/openapi.yaml` banner on the derived
-   model/client files.
+   an AGPL-3.0-or-later licence section and honesty rails in each README
+   (the licence text is the root `LICENSE`), and a
+   `@generated from docs/openapi.yaml` banner on the derived model/client
+   files.
 
 6. **Runs `gofmt -w`** over the emitted Go files when the Go toolchain is on
    PATH. The emitter writes single-space struct fields; gofmt column-aligns
@@ -1240,7 +1205,7 @@ every JavaScript consumer silently. Rule and rationale:
 
 - `generate.py` — the generator (stdlib + PyYAML only).
 - `static_assets.py` — verbatim scaffold (errors, unit helpers, the amount
-  codec + its tests, the `Signer` seam, packaging metadata, READMEs, licenses).
+  codec + its tests, the `Signer` seam, packaging metadata, READMEs).
   Not spec-derived, so these carry the SPDX header but not the `@generated`
   banner.
 

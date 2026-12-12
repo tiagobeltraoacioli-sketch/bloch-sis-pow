@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
-// Copyright (c) Bloch community contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Bloch Inc.
 // @generated from docs/openapi.yaml — do not edit by hand.
 //
 // Typed models for the Bloch JSON-RPC surface.
