@@ -1411,6 +1411,25 @@ struct ReorgAnchors {
     cached: CachedGenerations,
     /// Progress and budget of side-branch validation (V1-1).
     side: SideValidation,
+    /// Set by a reorganisation until the block log holds what it adopted.
+    unlogged: Option<UnloggedTail>,
+}
+
+/// The canonical heights that are in memory and not yet in the published
+/// block log. A reorganisation adopts its branch first and has the log
+/// rewritten afterwards, on the writer thread; until that rewrite is
+/// published the log still ends with the blocks that were given back. A
+/// released body is read back from the log, so nothing from `from` up is
+/// released while this is set ([`Engine::hollow_finalized_bodies`]).
+#[derive(Clone, Copy)]
+struct UnloggedTail {
+    /// The lowest such height: one above the fork point of the lowest
+    /// reorganisation still waiting.
+    from: usize,
+    /// The log holds the whole canonical chain again once
+    /// [`Store::rewrites_published`] reaches this. `None` when no rewrite
+    /// was queued (an engine that does not write its log).
+    published_at: Option<u64>,
 }
 
 /// Where one slice of the side-branch fold stopped
@@ -3271,6 +3290,8 @@ mod reject_roots;
 pub(crate) use reject_roots::{parse_reject_block_root, ENV_REJECT_BLOCK_ROOTS};
 #[cfg(test)]
 mod side_branch_tests;
+#[cfg(test)]
+mod reorg_release_tests;
 #[cfg(test)]
 mod same_id_envelope_tests;
 #[cfg(test)]
@@ -9464,6 +9485,24 @@ impl Engine {
     // no state to fall back to when replaying a prefix that already applied.
     // They stay COUNTED by the hardened ratchet on purpose: a panic site with
     // a hand proof is exactly what the ratchet exists to keep in view.
+    //
+    // The fifth, on the read-back of released bodies, rests on
+    // `hollow_finalized_bodies` releasing only what the published log holds.
+    // That one and the transition's stay panics. They are not turned into a
+    // logged `process::exit` like `could not start block log rewrite`, for a
+    // reason beyond the count. This fold runs on the consensus thread during a
+    // reorganisation, and an earlier reorganisation's rewrite of the log can
+    // still be with the writer. A panic unwinds: the engine is dropped,
+    // `Store`'s `Drop` joins the writer, and the queued rewrite is published
+    // before the process ends, so the restart replays the chain this node
+    // had adopted. `process::exit` runs no destructor: the writer would be
+    // cut off and the restart would replay the log as it was before. (The
+    // block log's own fatal exits, `could not start block log rewrite` and
+    // `block log append failed`, are reached only after the writer has been
+    // joined.) Neither site returns an error for the caller to step around: a
+    // canonical block that cannot be read back or no longer applies means
+    // the log or the state is damaged, and the boot replay, which checks
+    // every block, is where that has to be found.
     fn replay_to(&self, id: [u8; 32]) -> CommittedState {
         self.replay_from(None, id)
     }
@@ -9557,12 +9596,26 @@ impl Engine {
     /// rewrite of the block log is pending: a block adopted by that reorg is
     /// not yet in the published log, and a released body must always be
     /// readable back from it.
+    ///
+    /// For the same reason nothing a reorganisation adopted is released
+    /// before the rewrite that carries it is published
+    /// ([`UnloggedTail`]): the reorganisation ratchets the latch, and so
+    /// arrives here, before it queues that rewrite, and a rewrite that fails
+    /// never publishes. The bodies held back are released by the first call
+    /// after publication; the slot loop makes one when the store reports it.
     fn hollow_finalized_bodies(&mut self) {
         let Some((latch, _)) = self.finalized_latch else { return };
         if self.store.rewrite_pending() {
             return;
         }
-        let top = usize::try_from(latch).unwrap_or(usize::MAX).min(self.chain.len());
+        let mut top = usize::try_from(latch).unwrap_or(usize::MAX).min(self.chain.len());
+        if let Some(tail) = self.reorg_anchors.unlogged {
+            if tail.published_at.is_some_and(|count| self.store.rewrites_published() >= count) {
+                self.reorg_anchors.unlogged = None;
+            } else {
+                top = top.min(tail.from);
+            }
+        }
         let mut released = 0usize;
         for i in (1..top).rev() {
             let id = *self.chain[i].1.as_bytes();
@@ -9958,6 +10011,12 @@ impl Engine {
             // published (`replace_rewound_stored_latch`).
             self.finalized_latch = (cut > 0).then_some((cut as u64, ancestor));
         }
+        // The published log still ends with the blocks given back above the
+        // fork point. The ratchet below may release finalized bodies; it
+        // must not release any of the adopted branch before the rewrite
+        // queued further down is published.
+        let unlogged_from = self.reorg_anchors.unlogged.map_or(after_cut, |tail| tail.from.min(after_cut));
+        self.reorg_anchors.unlogged = Some(UnloggedTail { from: unlogged_from, published_at: None });
         self.ratchet_finalized();
         self.retain_reorg_anchors();
         let cur_e = epoch_of(self.state.slot());
@@ -9974,6 +10033,11 @@ impl Engine {
             if let Err(e) = self.store.rewrite_tail_async(cut as u64, expected_last, branch.clone()) {
                 eprintln!("FATAL: could not start block log rewrite: {e}");
                 std::process::exit(1);
+            }
+            // Any earlier rewrite was joined by the call above, so the one
+            // just queued is the next to be published.
+            if let Some(tail) = self.reorg_anchors.unlogged.as_mut() {
+                tail.published_at = Some(self.store.rewrites_published().saturating_add(1));
             }
             // Free for the same reason as `apply_canonical`'s: every block
             // in `branch` passed `apply_block`, so the adopted head's header
@@ -12867,6 +12931,8 @@ pub fn run(cfg: Config) -> io::Result<()> {
                 // PER-3: a latch raised by the reorg waited for its branch to
                 // be durable in the log; it is now.
                 engine.persist_finalized_latch();
+                // So did the finalized bodies of the adopted branch.
+                engine.hollow_finalized_bodies();
                 if let Err(e) = engine.write_local_cache() {
                     eprintln!("state-cache: post-reorg write failed; restart may require full replay: {e}");
                 }
