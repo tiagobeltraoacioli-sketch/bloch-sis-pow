@@ -601,8 +601,9 @@ fn logged_ids(dir: &std::path::Path, after_slot: u64) -> Vec<[u8; 32]> {
 
 /// The block log holds the canonical chain. A block the door stored is not
 /// written to it: not when it is stored, not when it is judged and refused,
-/// and not when it is judged valid and kept as a side block. So a page read
-/// from the log, from whatever slot, has blocks of the chain only.
+/// not when it leaves with a refused block below it, and not when it is
+/// judged valid and kept as a side block. So a page read from the log, from
+/// whatever slot, has blocks of the chain only.
 #[test]
 fn the_block_log_holds_the_canonical_chain_and_no_other_stored_block() {
     let _clock = validator_lifecycle::clock_at(64);
@@ -630,7 +631,8 @@ fn the_block_log_holds_the_canonical_chain_and_no_other_stored_block() {
     assert_eq!(logged_ids(&dir.0, 0), canonical, "storing a block writes nothing to the log");
 
     // Judged: the valid side block is validated and kept, the refused
-    // headers on the canonical parent are removed.
+    // headers on the canonical parent are removed, and the block above the
+    // first of them with it.
     let mut wall = 64u64;
     while engine.side_branch_candidate().is_some() {
         assert!(wall < 64 + 20 * 6, "the stored branches are judged within a few wall slots");
@@ -640,7 +642,10 @@ fn the_block_log_holds_the_canonical_chain_and_no_other_stored_block() {
     assert!(engine.blocks.is_validated(&valid), "the valid side block was judged");
     assert!(engine.blocks.contains_key(&valid), "and is kept");
     assert!(!engine.blocks.contains_key(&refused[0]) && !engine.blocks.contains_key(&refused[2]));
-    assert!(engine.blocks.contains_key(&refused[1]), "the block above a refused one is still stored");
+    let still_stored = true;
+    let above_is_stored = engine.blocks.contains_key(&refused[1]);
+    assert!(!above_is_stored, "the block above a refused one left with it");
+    assert_ne!(above_is_stored, still_stored);
     assert_eq!(*engine.head_id().as_bytes(), tip);
     assert_eq!(logged_ids(&dir.0, 0), canonical, "judging a side block writes nothing to the log");
 
