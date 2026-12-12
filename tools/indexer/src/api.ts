@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Small read-only HTTP API over the index store (Node stdlib http, no framework).
 //
 // Amounts leave here in exactly the form the node's Genesis-4 RPC uses: a

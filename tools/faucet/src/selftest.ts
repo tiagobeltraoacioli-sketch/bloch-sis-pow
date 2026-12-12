@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Offline self-test: drives the faucet pipeline end-to-end with the stub
 // transport + stub signer (no node, no keys, no broadcast). Exits non-zero on
 // failure. Run with: npm run selftest

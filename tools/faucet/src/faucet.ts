@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Core faucet flow: validate a testnet address, select UTXOs from the funding
 // wallet via getutxos, hand an unsigned job to the Signer, and broadcast the
 // signed raw tx via sendrawtransaction.

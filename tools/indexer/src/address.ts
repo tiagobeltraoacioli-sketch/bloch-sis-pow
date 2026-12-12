@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Bloch address helpers (testnet-aware).
 //
 // An address is: <prefix> + hex(20-byte pubkey hash) + hex(4-byte checksum),

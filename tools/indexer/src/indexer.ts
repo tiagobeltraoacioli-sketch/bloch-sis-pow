@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Stage a bounded, linked batch before mutating indexed balances. RPC reads are
 // not an atomic chain snapshot; observed branch shifts defer the pass unchanged.
 // A reorg after the final observation is detected on a subsequent pass.

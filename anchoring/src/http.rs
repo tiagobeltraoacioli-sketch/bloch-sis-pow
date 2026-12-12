@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! A real blocking JSON-RPC transport over `ureq`, behind the `http` feature.
 //!
 //! Off by default so the crate builds fully offline. Enable with

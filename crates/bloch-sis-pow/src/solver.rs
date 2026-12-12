@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //
 // Mining algorithm: search for short s satisfying both the Module-SIS
 // constraint and the auxiliary hash difficulty filter.

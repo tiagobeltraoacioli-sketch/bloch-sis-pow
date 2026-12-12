@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! A **minimal, self-contained** transaction codec — enough to build an anchor
 //! tx skeleton and to decode outputs back off the chain.
 //!

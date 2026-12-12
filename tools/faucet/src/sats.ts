@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //
 // T-5 fix (audit finding): this file is a VERBATIM copy of the canonical
 // source, `tools/indexer/src/sats.ts`. The two tools previously implemented

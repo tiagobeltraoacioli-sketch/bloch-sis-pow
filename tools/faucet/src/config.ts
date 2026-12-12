@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Configuration loader for the Bloch testnet faucet.
 // All values come from the environment (see .env.example). No secrets are
 // hardcoded; the signing key lives entirely behind FAUCET_SIGNER_CMD.

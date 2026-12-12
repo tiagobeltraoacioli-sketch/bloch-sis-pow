@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // The faucet's single-page web form. Self-contained HTML (no external assets),
 // theme-aware, with the required honesty rails on-screen.
 

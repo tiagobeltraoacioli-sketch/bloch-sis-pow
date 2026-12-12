@@ -185,7 +185,9 @@ For security issues, **do not** open a public issue. Email
 
 ## License
 
-Dual MIT / Apache-2.0. See `LICENSE-MIT` and `LICENSE-APACHE`.
+AGPL-3.0-or-later. Copyright (C) 2026 Bloch Inc. See `LICENSE` and `NOTICE` at
+the repository root. Versions published before 2026-12-11 under
+MIT OR Apache-2.0 remain available under those terms.
 
 ## Checked difficulty inputs (CR-12, 2026-09-17)
 

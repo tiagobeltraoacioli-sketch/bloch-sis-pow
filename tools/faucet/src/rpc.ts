@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Minimal JSON-RPC 2.0 client for the Bloch node RPC surface.
 //
 // Bloch quirks handled here (see src/rpc/mod.rs in the node):

@@ -1,10 +1,10 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
-// Copyright (c) Bloch community contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Bloch Inc.
 //
 // @bloch/sdk — community TypeScript client for the Bloch JSON-RPC surface.
 //
 // SCAFFOLD / pre-production / unaudited. See README for the honesty rails:
-// Bloch is ownerless and neutral; this SDK is permissively-licensed community
+// Bloch is ownerless and neutral; this SDK is AGPL-3.0-or-later licensed
 // tooling with no privileged access; the base is unaudited mainnet-beta
 // (k=4 trivially forgeable, 51%-attackable); BLCH is neutral protocol gas,
 // NOT a value or investment claim.

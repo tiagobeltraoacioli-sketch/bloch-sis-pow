@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // JSON-RPC 2.0 client for the Bloch node, plus a typed block/transaction model
 // matching the node's `format_tx` output (src/rpc/mod.rs).
 //

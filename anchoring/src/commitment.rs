@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The [`Commitment`] — a fixed-size digest an external system anchors to Bloch.
 //!
 //! A commitment is whatever compact fingerprint *your* system wants Bloch to

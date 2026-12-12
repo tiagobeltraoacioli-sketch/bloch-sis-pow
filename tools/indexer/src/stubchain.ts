@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Offline scripted chain that speaks the subset of Bloch JSON-RPC the indexer
 // uses (getblockcount / getblockhash / getblockbyheight / getdaginfo), and can
 // perform a reorg on command. Lets you exercise the reorg-safe logic with no

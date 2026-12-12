@@ -1,7 +1,7 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! # bloch-anchoring — reference L2 / anchoring & commitment framework
 //!
-//! A **standalone, permissively-licensed (MIT OR Apache-2.0) scaffold** for the
+//! A **standalone scaffold (licensed AGPL-3.0-or-later)** for the
 //! anchoring pattern of the Bloch roadmap §2.2: an external system (an L2,
 //! rollup, sidechain, state-channel hub, finality gadget, or notary) commits a
 //! **compact commitment** — a state root, checkpoint hash, or batch digest —

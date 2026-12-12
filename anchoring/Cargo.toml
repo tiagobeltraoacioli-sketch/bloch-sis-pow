@@ -6,7 +6,7 @@
 # fixed P2PKH outputs, JSON-RPC `sendrawtransaction`) — no future data-carrier
 # output is assumed (see README, "What a data-carrier GIP would add").
 #
-# License: MIT OR Apache-2.0 (matches the protocol's permissive licensing).
+# License: AGPL-3.0-or-later (the license of the rest of this repository).
 
 # Empty [workspace] table => this crate is its OWN workspace root and is NOT a
 # member of the parent Bloch workspace at ../Cargo.toml. This keeps it fully
@@ -18,7 +18,7 @@ name = "bloch-anchoring"
 version = "0.0.0-scaffold"
 edition = "2021"
 description = "Reference L2/anchoring & commitment framework for Bloch — submit a compact commitment, wait for PoW confirmations, retrieve/prove it by height or txid. SCAFFOLD, unaudited, pre-production."
-license = "MIT OR Apache-2.0"
+license = "AGPL-3.0-or-later"
 repository = "https://gitlab.com/bloch-protocol/bloch"
 keywords = ["bloch", "anchoring", "commitment", "l2", "checkpoint"]
 categories = ["cryptography::cryptocurrencies"]

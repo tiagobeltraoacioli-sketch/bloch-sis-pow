@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! [`Anchor`], [`Txid`], [`Finality`] and [`InclusionReference`] — the objects
 //! Bloch hands back once your commitment is in the chain.
 //!
