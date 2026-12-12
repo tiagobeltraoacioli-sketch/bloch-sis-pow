@@ -538,10 +538,20 @@ fn blocks_on_a_canonical_parent_below_the_finality_latch_are_not_stored_in_any_w
     let they_are_all_stored = ids.iter().all(|id| engine.blocks.contains_key(id));
     assert!(!they_are_all_stored);
     assert!(ids.iter().all(|id| !engine.blocks.contains_key(id)));
+    // The fixture finalized under the machine's clock, and the sweep after
+    // its last block recorded the wall epoch of that moment: any epoch,
+    // according to how long the fixture ran. Take the one that would hide a
+    // sweep below, the first of the later wall epochs. A sweep is due once
+    // per wall epoch: one asked for here, at the head's slot, records the
+    // head's wall epoch, and each wall epoch below is then a new one.
+    engine.finalized_sweep = Some((floor, epoch_of(head_slot) + 1));
+    let pruned = engine.blocks_pruned;
+    engine.prune_below_finalized_if_due();
+    assert_eq!(engine.finalized_sweep, Some((floor, epoch_of(head_slot))), "recorded at the head's wall epoch");
     drop(clock);
 
     // Later wall epochs with the floor where it is.
-    let (pruned, sweeps) = (engine.blocks_pruned, engine.finalized_sweeps);
+    let sweeps = engine.finalized_sweeps;
     for (epochs, env) in (1u64..).zip(above_the_head) {
         let wall = head_slot + epochs * SLOTS_PER_EPOCH;
         let _clock = validator_lifecycle::clock_at(wall);
