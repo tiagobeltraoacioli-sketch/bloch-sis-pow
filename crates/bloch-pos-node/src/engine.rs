@@ -1252,7 +1252,8 @@ impl BlockFailure {
     ///   one the header commits to;
     /// - `TooManyTransactions`: the one refusal that reads the body and is
     ///   reached before the body is compared with the header, so it may
-    ///   have counted a body that is not the header's.
+    ///   have counted a body that is not the header's. The name alone does
+    ///   not tell; [`Self::of_run`], which has the body, compares it.
     ///
     /// Every other refusal either reads no body (the slot, the version) or
     /// follows the transition's own comparison of the body with the
@@ -1270,20 +1271,38 @@ impl BlockFailure {
         }
     }
 
-    /// The class of the refusal `err` of a run, on `pre`, of a block whose
-    /// header names `parent`.
+    /// The class of the refusal `err` of a run of the block `env` on `pre`.
     ///
-    /// A run on a state whose head is not `parent` is no verdict whatever
-    /// the refusal is called. The transition compares the slots before it
-    /// compares the parent, so on a state at or past the block's slot such
-    /// a run ends in `NonMonotonicSlot`, not in `WrongParent`: the name
-    /// alone does not tell. Compared here, the same way the transition
-    /// compares it.
-    fn of_run(pre: &CommittedState, parent: &[u8; 32], err: &TransitionError) -> Self {
-        if pre.head().as_bytes() != parent {
+    /// A run on a state whose head is not the parent the header names is no
+    /// verdict whatever the refusal is called. The transition compares the
+    /// slots before it compares the parent, so on a state at or past the
+    /// block's slot such a run ends in `NonMonotonicSlot`, not in
+    /// `WrongParent`: the name alone does not tell. Compared here, the same
+    /// way the transition compares it.
+    ///
+    /// `TooManyTransactions` is the refusal of a body with more than
+    /// `MAX_TRANSACTIONS_PER_BLOCK` transactions, in force from
+    /// `STAKING_TX_METERING_ACTIVATION_EPOCH` on by the header's own slot.
+    /// The transition returns it before it has compared the body with the
+    /// header, so by its name it is no verdict ([`Self::of`]). The
+    /// comparison is made here instead, as the door makes it before a block
+    /// is stored: when the root of the envelope's transactions is the
+    /// header's `body_root`, the list that was counted is the one the
+    /// header commits to, every envelope with the id carries it, and the
+    /// refusal is one the block id fixes. One hash of the body, for a
+    /// refusal that is then remembered by id and not run again.
+    fn of_run(pre: &CommittedState, env: &BlockEnvelope, err: &TransitionError) -> Self {
+        if pre.head().as_bytes() != &env.header.parent {
             return Self::NoVerdict;
         }
-        Self::of(err)
+        match err {
+            TransitionError::TooManyTransactions
+                if env.header.body_root == derive::body_root(&env.body.transactions) =>
+            {
+                Self::Block
+            }
+            _ => Self::of(err),
+        }
     }
 }
 
@@ -9197,7 +9216,7 @@ impl Engine {
                         env.header.slot
                     ));
                 }
-                Err(BlockFailure::of_run(&self.state, &env.header.parent, &err))
+                Err(BlockFailure::of_run(&self.state, env, &err))
             }
         }
     }
@@ -9754,7 +9773,7 @@ impl Engine {
                     // Removed. What is remembered of it, and that what is
                     // parked under the id is judged again: see
                     // `side_block_failed`.
-                    let failure = BlockFailure::of_run(pre, &env.header.parent, &err);
+                    let failure = BlockFailure::of_run(pre, env, &err);
                     // The blocks stored above a block refused for what its
                     // id fixes leave with it (`side_store_budget`).
                     self.drop_stored_descendants_of_refused(env.block_id().as_bytes(), failure, Some(pre));
@@ -9928,7 +9947,7 @@ impl Engine {
         let txs = body_transactions(env).map_err(|e| (BlockFailure::NoVerdict, e.to_string()))?;
         self.tr
             .apply_block(pre, &envelope, &env.body.attestations, &txs)
-            .map_err(|e| (BlockFailure::of_run(pre, &env.header.parent, &e), format!("{e:?}")))
+            .map_err(|e| (BlockFailure::of_run(pre, env, &e), format!("{e:?}")))
     }
 
     /// Whether the stored block `id` is remembered as failing the

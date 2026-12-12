@@ -8,7 +8,7 @@
 //!
 //! - which class the refusal of a body over the transaction count has, on
 //!   the parent's own post-state and with the body the header commits to,
-//!   and what the node keeps of such a run;
+//!   and what the node remembers of such a run;
 //! - that a byte string the transaction decoder accepts is the encoding of
 //!   what it decodes to, for the encodings this test reaches;
 //! - which states a judged run is given, and what tells a rolled view of a
@@ -39,11 +39,14 @@ fn held(engine: &Engine) -> (usize, usize, usize, (usize, usize, usize)) {
 /// anything else of the body is read. The envelope codec carries such a
 /// body, it decodes, and its root is the header's, so the checks the door
 /// makes of a body hold for it. Run on its parent's own post-state, the
-/// refusal is classed as no verdict on the block, and the node keeps
-/// nothing of the run, whichever caller hands the refusal on. With one
-/// transaction fewer the next refusal is one the block id fixes.
+/// refusal is classed as one the block id fixes: the header commits to the
+/// list that was counted. The node remembers the run as it remembers any
+/// such refusal, whichever caller hands it on: the block id; the envelope,
+/// when the head ran it; the id among the failed side blocks, when the
+/// side-branch validation did. With one transaction fewer the next refusal
+/// is one the block id fixes as well.
 #[test]
-fn a_body_over_the_transaction_count_is_refused_on_the_parents_own_state_and_classed_as_no_verdict() {
+fn a_body_over_the_transaction_count_is_refused_on_the_parents_own_state_for_something_the_block_id_fixes() {
     use bloch_pos_committee::params::{MAX_TRANSACTIONS_PER_BLOCK, STAKING_TX_METERING_ACTIVATION_EPOCH};
     // The count is enforced from a finite epoch on.
     assert_eq!(STAKING_TX_METERING_ACTIVATION_EPOCH, 10_400);
@@ -86,10 +89,11 @@ fn a_body_over_the_transaction_count_is_refused_on_the_parents_own_state_and_cla
         Some(TransitionError::TooManyTransactions)
     );
     let a_refusal_the_block_id_fixes = BlockFailure::Block;
+    let no_verdict_on_the_block = BlockFailure::NoVerdict;
     let (class, why) = t.engine.transition_judged(&state, &over).expect_err("refused");
     assert!(why.contains("TooManyTransactions"), "{why}");
-    assert_eq!(class, BlockFailure::NoVerdict);
-    assert_ne!(class, a_refusal_the_block_id_fixes);
+    assert_eq!(class, a_refusal_the_block_id_fixes);
+    assert_ne!(class, no_verdict_on_the_block);
 
     // One transaction fewer: the count holds, and the refusal that follows
     // is one the block id fixes.
@@ -97,10 +101,11 @@ fn a_body_over_the_transaction_count_is_refused_on_the_parents_own_state_and_cla
     assert!(!why_within.contains("TooManyTransactions"), "{why_within}");
     assert_eq!(class_within, a_refusal_the_block_id_fixes, "{why_within}");
 
-    // What the node keeps of the run, as the head and as the side-branch
-    // validation hand a refusal on: the block leaves the store, and no
-    // memory is written.
+    // What the node remembers of the run, as the head and as the
+    // side-branch validation hand a refusal on: the block leaves the store,
+    // and the memories of a refusal the block id fixes are written.
     let before = held(&t.engine);
+    let remembered_nowhere = before;
     for remember_block in [false, true] {
         t.engine.blocks.insert(id, over.clone());
         let failure = if remember_block {
@@ -108,14 +113,20 @@ fn a_body_over_the_transaction_count_is_refused_on_the_parents_own_state_and_cla
         } else {
             t.engine.apply_canonical_judged(&over).expect_err("refused")
         };
-        assert_eq!(failure, BlockFailure::NoVerdict);
+        assert_eq!(failure, a_refusal_the_block_id_fixes);
+        assert_ne!(failure, no_verdict_on_the_block);
         t.engine.side_block_failed(id, failure, remember_block);
         assert!(!t.engine.blocks.contains_key(&id), "removed");
-        assert_eq!(held(&t.engine), before, "and remembered nowhere");
+        assert_ne!(held(&t.engine), remembered_nowhere, "and remembered");
     }
-    assert!(!t.engine.refused_blocks.contains(&id));
-    assert!(!t.engine.refused_on_adoption.contains(&id, &over.proposer_sig));
-    assert!(!t.engine.reorg_anchors.side.failed_index.contains(&id));
+    assert!(t.engine.refused_blocks.contains(&id), "by block id");
+    assert!(t.engine.refused_on_adoption.contains(&id, &over.proposer_sig), "as the envelope the head ran");
+    assert!(t.engine.reorg_anchors.side.failed_index.contains(&id), "and among the failed side blocks");
+    assert_eq!(
+        held(&t.engine),
+        (before.0 + 1, before.1 + 1, before.2, (before.3 .0 + 1, before.3 .1 + 1, before.3 .2)),
+        "one entry each, and nothing in the memory of envelopes refused at the door"
+    );
     assert_eq!(*t.engine.head_id().as_bytes(), t.parent);
 }
 

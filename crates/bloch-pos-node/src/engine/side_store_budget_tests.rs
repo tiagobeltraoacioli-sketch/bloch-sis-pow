@@ -1515,6 +1515,68 @@ fn the_blocks_stored_above_a_block_a_reorganisation_refuses_leave_with_it() {
 }
 
 // ---------------------------------------------------------------------------
+// The class of a body over the transaction count.
+// ---------------------------------------------------------------------------
+
+/// A body over the transaction count is refused before the transition has
+/// compared it with the header. On the parent's own post-state the refusal
+/// is one the block id fixes when the body is the header's, and no verdict
+/// on the block when it is not: the header may then commit to a list
+/// within the count. On a state that is not the parent's it is no verdict
+/// whatever the body is, and by its name alone it is none.
+#[test]
+fn a_body_over_the_transaction_count_is_a_verdict_on_the_block_only_when_it_is_the_headers() {
+    use bloch_pos_committee::params::{MAX_TRANSACTIONS_PER_BLOCK, STAKING_TX_METERING_ACTIVATION_EPOCH};
+    let _clock = validator_lifecycle::clock_at(8);
+    let mut t = on_head();
+    let state = t.engine.state.arc();
+    let exits = |count: usize| -> Vec<Vec<u8>> {
+        (0..count)
+            .map(|n| PosTransaction::Exit { validator: u32::try_from(n).expect("a small count") }.canonical_bytes())
+            .collect()
+    };
+    // A header at the first slot of the epoch from which the count is
+    // enforced, that commits to a list within the count; the envelope
+    // carries one transaction more.
+    let mut another_body = t.next.clone();
+    another_body.header.slot = STAKING_TX_METERING_ACTIVATION_EPOCH * SLOTS_PER_EPOCH;
+    another_body.header.body_root = derive::body_root(&exits(MAX_TRANSACTIONS_PER_BLOCK));
+    another_body.body.transactions = exits(MAX_TRANSACTIONS_PER_BLOCK + 1);
+    assert_ne!(another_body.header.body_root, derive::body_root(&another_body.body.transactions));
+    // The same envelope under a header that commits to the list it carries.
+    let mut its_own_body = another_body.clone();
+    its_own_body.header.body_root = derive::body_root(&its_own_body.body.transactions);
+    assert_eq!(state.head().as_bytes(), &its_own_body.header.parent, "fixture: the parent's own post-state");
+
+    for (env, class) in [(&another_body, BlockFailure::NoVerdict), (&its_own_body, BlockFailure::Block)] {
+        // As the side-branch validation and the door run a block.
+        let (failure, why) = t.engine.transition_judged(&state, env).expect_err("refused");
+        assert!(why.contains("TooManyTransactions"), "{why}");
+        assert_eq!(failure, class);
+        // As the head runs it.
+        assert_eq!(t.engine.apply_canonical_judged(env).expect_err("refused"), class);
+        assert_eq!(BlockFailure::of_run(&state, env, &TransitionError::TooManyTransactions), class);
+    }
+    assert_eq!(*t.engine.head_id().as_bytes(), t.parent);
+
+    // On a state that is not the parent's: no verdict, with the header's
+    // own body as well.
+    let before_it = t.engine.manifest.genesis_state();
+    assert_ne!(before_it.head().as_bytes(), &its_own_body.header.parent, "fixture: another state");
+    assert_eq!(
+        BlockFailure::of_run(&before_it, &its_own_body, &TransitionError::TooManyTransactions),
+        BlockFailure::NoVerdict
+    );
+    // By its name alone.
+    assert_eq!(BlockFailure::of(&TransitionError::TooManyTransactions), BlockFailure::NoVerdict);
+    // Every other refusal is classed as before, whatever the body is.
+    for env in [&another_body, &its_own_body] {
+        assert_eq!(BlockFailure::of_run(&state, env, &TransitionError::BodyRootMismatch), BlockFailure::NoVerdict);
+        assert_eq!(BlockFailure::of_run(&state, env, &TransitionError::StateRootMismatch), BlockFailure::Block);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The signature field of a body vote.
 // ---------------------------------------------------------------------------
 

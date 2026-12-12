@@ -299,9 +299,10 @@ fn a_run_on_a_state_that_is_not_the_parents_is_no_verdict_whatever_the_refusal_i
         }
     }
     assert!(t.engine.transition_judged(&own, &t.next).is_ok(), "on its parent's own post-state it passes");
-    assert_eq!(BlockFailure::of_run(&own, &t.parent, &TransitionError::NonMonotonicSlot), BlockFailure::Block);
-    assert_eq!(BlockFailure::of_run(&past_it, &t.parent, &TransitionError::NonMonotonicSlot), BlockFailure::NoVerdict);
-    assert_eq!(BlockFailure::of_run(&past_it, &t.parent, &TransitionError::StateRootMismatch), BlockFailure::NoVerdict);
+    assert_eq!(t.next.header.parent, t.parent, "fixture: the block names that parent");
+    assert_eq!(BlockFailure::of_run(&own, &t.next, &TransitionError::NonMonotonicSlot), BlockFailure::Block);
+    assert_eq!(BlockFailure::of_run(&past_it, &t.next, &TransitionError::NonMonotonicSlot), BlockFailure::NoVerdict);
+    assert_eq!(BlockFailure::of_run(&past_it, &t.next, &TransitionError::StateRootMismatch), BlockFailure::NoVerdict);
 }
 
 /// A block whose run was no verdict leaves the store and is remembered
