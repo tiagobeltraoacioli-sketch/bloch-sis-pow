@@ -85,10 +85,11 @@ Files that keep other terms
 Earlier versions
 ----------------
 
-Parts of this repository were published before 2026-12-11 under other terms
-(MIT, Apache-2.0, or both). Those versions remain available under those
-terms. From that date onward this notice applies. The decision is recorded
-in docs/adr/ADR-042-bloch-inc-holder-agpl-everywhere.md.
+Parts of this repository were published earlier under other terms (MIT,
+Apache-2.0, or both). Those versions remain available under those terms.
+This notice applies to this version and to later ones. The decision, taken
+on 2026-12-11, is recorded in
+docs/adr/ADR-042-bloch-inc-holder-agpl-everywhere.md.
 
 
 Other terms

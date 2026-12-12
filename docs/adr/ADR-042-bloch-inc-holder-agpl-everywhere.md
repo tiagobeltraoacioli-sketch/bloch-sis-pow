@@ -13,8 +13,8 @@
 
 Before this decision the repository's own code lived under two licence
 regimes. The node and consensus crates were AGPL-3.0-or-later (the Genesis-3
-node from the start, the proof-of-stake crates since ADR-039). A second group
-had stayed under MIT, Apache-2.0 or both:
+node, and the proof-of-stake crates since ADR-039). A second group had stayed
+under MIT, Apache-2.0 or both:
 
 - `crates/bloch-sis-pow`, kept permissive on purpose by ADR-039 decision 3. It
   is still a workspace member on the consensus path: `bloch-crypto` depends on
@@ -84,8 +84,9 @@ author's name. This ADR makes no statement about it, and `NOTICE` says so.
 
 - In source files an identifier line was replaced on its own line. No line
   was added to or removed from a source file, so line numbers are unchanged.
-  The two generator files under `sdk/codegen` are the exception: they held
-  the MIT and Apache texts, which were removed.
+  Three tool files are the exception: the two generator files under
+  `sdk/codegen`, which held the MIT and Apache texts that were removed, and
+  `tools/doc-sweep/check_stale.py`, whose licence rules changed.
 - A source file without an identifier line stays without one; `NOTICE` covers
   it.
 - `crates/coherence-prover/program` and `crates/coherence-core`, which is
