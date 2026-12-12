@@ -255,9 +255,11 @@ pub(super) struct Unjudged {
     /// Authenticated blocks not stored because a body vote's signature
     /// field is longer than [`MAX_BODY_VOTE_SIGNATURE_BYTES`].
     pub(super) refused_for_vote_signature_length: u64,
-    /// Authenticated blocks from the network not stored because their id
-    /// is in the memory of failed side blocks
-    /// ([`Engine::failed_as_a_side_block`]).
+    /// Authenticated blocks from the network not stored because the
+    /// transition refused a block with their id for something the id
+    /// fixes: answered by the door from the memory by block id, or by the
+    /// room from the memory of failed side blocks
+    /// ([`Engine::note_not_stored_refused_id`]).
     pub(super) not_stored_refused_id: u64,
 }
 
@@ -421,20 +423,29 @@ impl Engine {
     }
 
     /// Count and log a block from the network that is not stored because
-    /// its id is in the memory of failed side blocks
-    /// ([`Self::failed_as_a_side_block`]). Returns whether `id` is such a
-    /// block. This node's own block ([`Source::Local`]) is not asked, as
-    /// where the door reads the memory by block id.
-    fn refuses_failed_side_block(&mut self, id: &[u8; 32], src: Source) -> bool {
-        if !src.bounded_by_wall_clock() || !self.failed_as_a_side_block(id) {
-            return false;
-        }
+    /// the transition refused a block with its id for something the id
+    /// fixes: the door read the id in the memory by block id, or the room
+    /// read it in the memory of failed side blocks. One counter and one log
+    /// line for both: to whoever runs the node they are one answer.
+    pub(super) fn note_not_stored_refused_id(&mut self, id: &[u8; 32]) {
         let counts = self.blocks.unjudged_mut();
         counts.not_stored_refused_id = counts.not_stored_refused_id.saturating_add(1);
         crate::net::rejection_log::emit(crate::net::rejection_log::Class::Block, || eprintln!(
             "ignore {}: the transition refused a block with this id for something the id fixes",
             crate::codec::hex8(id),
         ));
+    }
+
+    /// Whether `id` is a block from the network that is not stored because
+    /// its id is in the memory of failed side blocks
+    /// ([`Self::failed_as_a_side_block`]); counted and logged if so. This
+    /// node's own block ([`Source::Local`]) is not asked, as where the door
+    /// reads the memory by block id.
+    fn refuses_failed_side_block(&mut self, id: &[u8; 32], src: Source) -> bool {
+        if !src.bounded_by_wall_clock() || !self.failed_as_a_side_block(id) {
+            return false;
+        }
+        self.note_not_stored_refused_id(id);
         true
     }
 

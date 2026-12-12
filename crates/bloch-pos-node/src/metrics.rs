@@ -299,8 +299,8 @@ pub struct NodeMetrics {
     /// signature field is longer than any signing mode produces.
     pub blocks_refused_for_vote_signature_length_total: AtomicU64,
     /// Authenticated blocks the door did not store because their block id
-    /// is in the memory of failed side blocks: no envelope with it passes
-    /// the transition.
+    /// is in the memory by block id or in the memory of failed side
+    /// blocks: no envelope with it passes the transition.
     pub side_blocks_not_stored_refused_id_total: AtomicU64,
     /// Network events reserved in the engine queue budget and not yet handled
     /// (`net::QueueBudget`, external audit 2026-09-07 O06). Bounded by

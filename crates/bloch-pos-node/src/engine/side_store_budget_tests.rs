@@ -1222,6 +1222,41 @@ fn a_block_in_the_memory_of_failed_side_blocks_is_not_stored_when_it_is_offered_
     assert_the_ledger_is_the_store(&engine, &[]);
 }
 
+/// A block the door answers from the memory by block id is counted, and
+/// logged, where the door reads that memory: every envelope with the id of
+/// a block the head refused, from every network source. A block whose id
+/// is no entry is not counted, and this node's own block does not read the
+/// memory.
+#[test]
+fn a_block_the_door_answers_from_the_memory_by_block_id_is_counted() {
+    let _clock = validator_lifecycle::clock_at(8);
+    let mut t = on_head();
+    let not_stored = |engine: &Engine| engine.blocks.unjudged().not_stored_refused_id;
+    let header = refused(&t.engine, &t.next, 0x10);
+    let id = id_of(&header);
+    assert_eq!(gossip(&mut t.engine, header.clone(), 0xC1), Verdict::Accept, "fixture: stored, run on the head");
+    assert!(t.engine.refused_blocks.contains(&id), "fixture: refused, and remembered by block id");
+    assert_eq!(not_stored(&t.engine), 0, "the first offer was not answered from the memory");
+
+    assert_eq!(gossip(&mut t.engine, header.clone(), 0xC2), Verdict::Ignore);
+    assert_eq!(not_stored(&t.engine), 1);
+    assert_eq!(requested(&mut t.engine, header.clone(), 0xC3), Verdict::Ignore);
+    assert_eq!(directed(&mut t.engine, header.clone(), 0xC4), Verdict::Ignore);
+    assert_eq!(not_stored(&t.engine), 3);
+    let signed_again = signed(&t.engine, header.clone());
+    assert_ne!(signed_again.proposer_sig, header.proposer_sig, "fixture: another envelope with the block id");
+    assert_eq!(gossip(&mut t.engine, signed_again, 0xC5), Verdict::Ignore);
+    assert_eq!(not_stored(&t.engine), 4);
+    assert!(!t.engine.blocks.contains_key(&id));
+
+    // A block whose id is no entry.
+    assert_eq!(gossip(&mut t.engine, t.next.clone(), 0xC6), Verdict::Accept);
+    assert_eq!(not_stored(&t.engine), 4);
+    // This node's own block does not read the memory.
+    let _ = t.engine.ingest_from_judged(header, Source::Local);
+    assert_eq!(not_stored(&t.engine), 4);
+}
+
 // ---------------------------------------------------------------------------
 // What leaves with a refused block.
 // ---------------------------------------------------------------------------

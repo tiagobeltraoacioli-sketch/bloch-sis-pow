@@ -6901,6 +6901,13 @@ impl Engine {
         // compared with the header, so that an envelope with this header
         // and another body is answered as any such envelope is.
         let refused_by_id = src.bounded_by_wall_clock() && self.refused_blocks.contains(&id);
+        if refused_by_id {
+            // Every way on from here answers `Ignore` and stores nothing.
+            // Counted and logged where the memory is read: an entry is
+            // cleared only by the floor, by newer entries or by a restart,
+            // so what the door answers from it is to be seen.
+            self.note_not_stored_refused_id(&id);
+        }
         if above_count
             && (refused_on_adoption
                 || refused_by_id
