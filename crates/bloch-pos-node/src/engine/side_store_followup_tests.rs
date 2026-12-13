@@ -1190,5 +1190,62 @@ fn the_rolls_kept_for_the_schedule_question_are_its_own_and_push_out_none_of_the
     assert!(engine.state.schedule_kept(&at_hand, 9).is_none());
 }
 
+// ---------------------------------------------------------------------------
+// The count of sightings.
+// ---------------------------------------------------------------------------
+
+/// `bloch_pos_equivocations_observed_total` counts each sighting of two
+/// headers of one proposer for one slot, on a node that holds no evidence
+/// against that proposer and on one that does. While evidence against the
+/// proposer waits in the pool the pair is not reported again (nothing is
+/// verified, submitted or logged), and it is counted as before: once for
+/// each time the watch is shown the second header.
+#[test]
+fn a_pair_is_counted_as_a_sighting_also_while_evidence_against_its_proposer_waits_in_the_pool() {
+    use bloch_pos_committee::interfaces::SlashingEvidence;
+    let counted = validator_lifecycle::equivocation_sightings_counted;
+    let _watch = validator_lifecycle::proposer_watch_open();
+    let _clock = validator_lifecycle::clock_at(9);
+    let mut t = on_head();
+    let headers: Vec<BlockEnvelope> = (0..2u16).map(|n| refused_at(&t.engine, &t.next, t.parent, 9, 0x61 + n, 0)).collect();
+    let pair = (as_reported(&headers[0]), as_reported(&headers[1]));
+    let _ = pairs_reported();
+    let before = counted();
+    // The series itself, which is one for the process: other tests move it
+    // too, so it is read for "at least".
+    let series = || crate::metrics::NODE.equivocations_observed_total.load(std::sync::atomic::Ordering::Relaxed);
+    let series_before = series();
+
+    // No evidence waits: the pair is reported, and counted.
+    assert_eq!(gossip(&mut t.engine, headers[0].clone(), 0xC1), Verdict::Accept);
+    assert_eq!(counted() - before, 0, "one header for the duty is no sighting");
+    assert_eq!(gossip(&mut t.engine, headers[1].clone(), 0xC1), Verdict::Accept);
+    assert_eq!(pairs_reported(), vec![pair.clone()]);
+    assert_eq!(counted() - before, 1);
+
+    // Evidence against the proposer waits in the pool: the second header,
+    // offered again from two sources, is reported neither time and counted
+    // both times.
+    let evidence = PosTransaction::SlashingEvidence(SlashingEvidence::ProposerEquivocation {
+        first: pair.0.clone(),
+        second: pair.1.clone(),
+    });
+    let key = evidence.canonical_bytes();
+    t.engine.mempool.insert(key.clone(), evidence);
+    assert!(t.engine.evidence_pending_against(headers[0].header.proposer_index));
+    for (n, source) in [0xC2u8, 0xC3].into_iter().enumerate() {
+        assert_eq!(gossip(&mut t.engine, headers[1].clone(), source), Verdict::Ignore);
+        assert!(pairs_reported().is_empty(), "evidence waits: not reported");
+        assert_eq!(counted() - before, 2 + n as u64, "evidence waits: counted all the same");
+    }
+
+    // The evidence has left the pool: reported and counted, once.
+    t.engine.mempool.remove(&key);
+    assert_eq!(gossip(&mut t.engine, headers[1].clone(), 0xC4), Verdict::Ignore);
+    assert_eq!(pairs_reported(), vec![pair]);
+    assert_eq!(counted() - before, 4);
+    assert!(series() - series_before >= 4, "each sighting moved the series");
+}
+
 #[path = "side_store_followup_review_tests.rs"]
 mod followup_review;
