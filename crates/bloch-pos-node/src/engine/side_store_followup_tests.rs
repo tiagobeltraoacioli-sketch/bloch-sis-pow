@@ -1189,3 +1189,6 @@ fn the_rolls_kept_for_the_schedule_question_are_its_own_and_push_out_none_of_the
     assert_eq!(engine.state.schedule_rolled_epochs(), 6);
     assert!(engine.state.schedule_kept(&at_hand, 9).is_none());
 }
+
+#[path = "side_store_followup_review_tests.rs"]
+mod followup_review;
