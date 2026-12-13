@@ -3083,6 +3083,12 @@ mod state_cell {
     /// side entry cost a transition and a long roll; review RC3-03).
     const DOOR_HEAD_CACHE_CAP: usize = 2;
 
+    /// Rolled parent states kept for the block door's schedule question
+    /// ([`StateCell::schedule_kept`]). They are held apart from the door's
+    /// own entries above: an entry of one kind never pushes out an entry of
+    /// the other.
+    pub(super) const SCHEDULE_ROLLS_KEPT: usize = 2;
+
     struct Entry {
         generation: u64,
         epoch: u64,
@@ -3141,6 +3147,9 @@ mod state_cell {
         /// `(wall slot, epochs)`: the rolls spent in that slot on the block
         /// door's schedule question. See `try_spend_schedule_roll`.
         schedule_rolls: std::cell::Cell<(Option<u64>, u64)>,
+        /// The rolls kept for the schedule question, oldest first: at most
+        /// [`SCHEDULE_ROLLS_KEPT`] (`parent`, `epoch`, the rolled state).
+        schedule_views: RefCell<Vec<([u8; 32], u64, Arc<CommittedState>)>>,
         /// See [`StateCell::door_cached`].
         door_rolls: RefCell<Vec<DoorEntry>>,
         /// See [`StateCell::rolled_aside`]: `(generation, epoch, state)`.
@@ -3163,6 +3172,7 @@ mod state_cell {
                 door_long_roll_slot: std::cell::Cell::new(None),
                 door_short_rolls: std::cell::Cell::new((None, 0)),
                 schedule_rolls: std::cell::Cell::new((None, 0)),
+                schedule_views: RefCell::new(Vec::new()),
                 door_rolls: RefCell::new(Vec::new()),
                 aside: RefCell::new(None),
                 #[cfg(test)]
@@ -3432,6 +3442,32 @@ mod state_cell {
         pub(super) fn note_schedule_roll(&self, _epochs: u64) {
             #[cfg(test)]
             self.schedule_rolled.set(self.schedule_rolled.get().saturating_add(_epochs));
+        }
+
+        /// A parent post-state rolled to `epoch` that was kept for the block
+        /// door's schedule question. Keyed like [`Self::door_cached`], by the
+        /// parent's block id and the epoch, so an entry can never be stale.
+        pub(super) fn schedule_kept(&self, parent: &[u8; 32], epoch: u64) -> Option<Arc<CommittedState>> {
+            self.schedule_views
+                .borrow()
+                .iter()
+                .find(|(kept_parent, kept_epoch, _)| kept_parent == parent && *kept_epoch == epoch)
+                .map(|(_, _, rolled)| Arc::clone(rolled))
+        }
+
+        /// Keep a roll made for the schedule question. At most
+        /// [`SCHEDULE_ROLLS_KEPT`] are kept and the oldest leaves first.
+        /// Nothing else empties them: an entry is a function of a block id
+        /// and an epoch and stays true for as long as it is held.
+        pub(super) fn schedule_keep(&self, parent: [u8; 32], epoch: u64, rolled: Arc<CommittedState>) {
+            let mut kept = self.schedule_views.borrow_mut();
+            if kept.iter().any(|(kept_parent, kept_epoch, _)| *kept_parent == parent && *kept_epoch == epoch) {
+                return;
+            }
+            kept.push((parent, epoch, rolled));
+            while kept.len() > SCHEDULE_ROLLS_KEPT {
+                kept.remove(0);
+            }
         }
 
         /// A parent post-state rolled to `epoch` that the block door already
@@ -6453,12 +6489,19 @@ impl Engine {
     /// is longer than [`DOOR_FREE_ROLL_EPOCHS`], or it does not fit in what
     /// is left of the wall slot's [`SCHEDULE_ROLL_EPOCHS_PER_SLOT`].
     ///
+    /// What it can cost, by construction: one roll is of at most
+    /// [`DOOR_FREE_ROLL_EPOCHS`] epochs; the rolls of one wall slot are
+    /// together of at most [`SCHEDULE_ROLL_EPOCHS_PER_SLOT`] epochs, whoever
+    /// sends and whatever parents and epochs are named; and at most
+    /// `SCHEDULE_ROLLS_KEPT` rolled states are kept.
+    ///
     /// A roll the door has made for this parent and epoch is read from the
-    /// door's cache, and one made here is kept there, so neither is paid
-    /// twice while the cache holds it. The cache is keyed by block id and
-    /// epoch and never goes stale ([`StateCell::door_cached`]). The
-    /// allowance is this question's own. The view is read and handed to no
-    /// run of the transition.
+    /// door's cache. One made here is kept apart from the door's
+    /// ([`StateCell::schedule_keep`]), so that what is asked here can push
+    /// out no roll the door paid for, and the door none kept here. Both are
+    /// keyed by block id and epoch and never go stale. The allowance is
+    /// this question's own. The view is read and handed to no run of the
+    /// transition.
     fn schedule_view(&self, parent: [u8; 32], exact: Arc<CommittedState>, epoch: u64) -> Option<Arc<CommittedState>> {
         let exact_epoch = epoch_of(exact.slot());
         if epoch < exact_epoch {
@@ -6467,7 +6510,7 @@ impl Engine {
         if epoch == exact_epoch {
             return Some(exact);
         }
-        if let Some(hit) = self.state.door_cached(&parent, epoch) {
+        if let Some(hit) = self.state.schedule_kept(&parent, epoch).or_else(|| self.state.door_cached(&parent, epoch)) {
             return Some(hit);
         }
         let distance = epoch.saturating_sub(exact_epoch);
@@ -6484,7 +6527,7 @@ impl Engine {
             st = Arc::new(self.tr.process_epoch(&st).expect("process_epoch is infallible"));
             at = at.saturating_add(1);
         }
-        self.state.door_remember(false, parent, epoch, Arc::clone(&st));
+        self.state.schedule_keep(parent, epoch, Arc::clone(&st));
         Some(st)
     }
 

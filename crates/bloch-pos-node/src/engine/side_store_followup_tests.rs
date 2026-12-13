@@ -16,7 +16,9 @@
 //! - a validator's own block, back from gossip in every state this node can
 //!   hold it in, and the two watches of the node's own key;
 //! - the allowance one source has, in one wall slot, of runs above the duty
-//!   count that do not accept the block.
+//!   count that do not accept the block;
+//! - what the schedule question can cost: the longest roll, the rolls of
+//!   one wall slot, and the rolled states it keeps, apart from the door's.
 
 use super::*;
 
@@ -501,7 +503,11 @@ fn the_roll_for_a_block_of_a_later_epoch_is_made_once_and_within_an_allowance_of
     assert_eq!(SCHEDULE_ROLL_EPOCHS_PER_SLOT, 6);
     assert!(engine.schedule_view(at_hand, Arc::clone(&state), 3).is_some());
     assert_eq!(engine.state.schedule_rolled_epochs(), 6);
-    assert!(engine.state.door_cached(&at_hand, 1).is_none(), "fixture: the door's cache keeps two rolls for such parents");
+    // Restated 2026-12-13: the rolls of the schedule question are kept
+    // apart from the door's own, two of them, where they were kept in the
+    // door's cache, two of its entries (the expectation until then:
+    // `engine.state.door_cached(&at_hand, 1).is_none()`).
+    assert!(engine.state.schedule_kept(&at_hand, 1).is_none(), "fixture: two rolls are kept, and this is the oldest of three");
     assert!(engine.schedule_view(at_hand, Arc::clone(&state), 1).is_none(), "the allowance of this wall slot is spent");
     let other = (0..4u32).find(|index| Engine::drawn_proposer(&by_hand_one(&engine, &state), 34) != Some(*index)).expect("four keys");
     let unasked = unjudged_by(key_of(&signers, other), other, &like, at_hand, 34, 0x600, 0, 0);
@@ -558,6 +564,7 @@ fn a_header_for_an_epoch_below_its_parents_own_is_not_asked_of_the_schedule() {
     assert_eq!(not_stored_not_scheduled(&engine), 0);
     assert_eq!(engine.state.schedule_rolled_epochs(), 0);
     assert!(engine.state.door_cached(&at_hand, 0).is_none() && engine.state.door_cached(&at_hand, 1).is_none());
+    assert!(engine.state.schedule_kept(&at_hand, 0).is_none() && engine.state.schedule_kept(&at_hand, 1).is_none());
 }
 
 /// `state` rolled one epoch, by hand.
@@ -1086,4 +1093,99 @@ fn what_a_source_has_spent_of_its_allowance_is_its_own_and_of_one_wall_slot() {
     assert_eq!(spent.runs.len(), 2, "an entry per source that was charged");
     assert!(!spent.spent(8, a) && !spent.spent(8, None), "the next wall slot");
     assert!(spent.runs.is_empty(), "nothing is kept from the wall slot before");
+}
+
+// ---------------------------------------------------------------------------
+// What the schedule question can cost.
+// ---------------------------------------------------------------------------
+
+/// The three numbers that bound the work of the schedule question, whatever
+/// is sent: the longest roll, the epochs rolled in one wall slot, and the
+/// rolled states kept.
+#[test]
+fn the_schedule_question_rolls_three_epochs_at_most_six_in_a_wall_slot_and_keeps_two_states() {
+    assert_eq!(DOOR_FREE_ROLL_EPOCHS, 3, "the longest roll");
+    assert_eq!(SCHEDULE_ROLL_EPOCHS_PER_SLOT, 6, "the rolls of one wall slot, together");
+    assert_eq!(state_cell::SCHEDULE_ROLLS_KEPT, 2, "the rolled states kept");
+}
+
+/// A header for a slot more epochs past its parent's state than the longest
+/// roll: the schedule is not asked, as when the parent's state is not at
+/// hand. The header is stored as before the rule, whichever key signed it;
+/// nothing is rolled, nothing is spent of the wall slot's allowance and
+/// nothing is kept.
+#[test]
+fn a_header_further_past_its_parents_state_than_the_longest_roll_is_not_asked_of_the_schedule() {
+    let _clock = validator_lifecycle::clock_at(200);
+    let (mut engine, _dir, signers, at_hand, state, _far, like) = four_keys_and_a_parent_at_hand();
+    assert_eq!(epoch_of(state.slot()), 0, "fixture: the parent's state is of epoch 0");
+    let slot = (DOOR_FREE_ROLL_EPOCHS + 1) * SLOTS_PER_EPOCH + 1;
+    for index in 0..4u32 {
+        let env = unjudged_by(key_of(&signers, index), index, &like, at_hand, slot, 0x900 + index, 0, 0);
+        assert_eq!(gossip(&mut engine, env.clone(), 0xD0 + index as u8), Verdict::Accept, "validator {index}: stored as before");
+        assert!(engine.blocks.unjudged().charge_of(&id_of(&env)).is_some());
+    }
+    assert_eq!(not_stored_not_scheduled(&engine), 0);
+    assert_eq!(engine.state.schedule_rolled_epochs(), 0, "nothing was rolled");
+    assert!(engine.state.try_spend_schedule_roll(200, SCHEDULE_ROLL_EPOCHS_PER_SLOT), "and nothing of the allowance was spent");
+    assert!(engine.state.schedule_kept(&at_hand, epoch_of(slot)).is_none());
+
+    // One epoch nearer, the question is asked: of four keys at most one is
+    // stored. (The next wall slot: this one's allowance was just spent.)
+    drop(_clock);
+    let _clock = validator_lifecycle::clock_at(201);
+    let slot = DOOR_FREE_ROLL_EPOCHS * SLOTS_PER_EPOCH + 1;
+    let mut stored = 0;
+    for index in 0..4u32 {
+        let env = unjudged_by(key_of(&signers, index), index, &like, at_hand, slot, 0xA00 + index, 0, 0);
+        if gossip(&mut engine, env, 0xD0 + index as u8) == Verdict::Accept {
+            stored += 1;
+        }
+    }
+    assert_eq!((stored, not_stored_not_scheduled(&engine)), (1, 3), "asked: the drawn key's is stored");
+    assert_eq!(engine.state.schedule_rolled_epochs(), DOOR_FREE_ROLL_EPOCHS, "one roll, of the longest length");
+}
+
+/// The rolled states the schedule question keeps are its own: at most two,
+/// the oldest leaving first, and held apart from the rolls the door keeps
+/// for itself. What is asked of the schedule pushes out no roll of the
+/// door's, and the door's rolls push out none kept here. A roll the door
+/// already made for a parent and an epoch is read by the question, at no
+/// cost.
+#[test]
+fn the_rolls_kept_for_the_schedule_question_are_its_own_and_push_out_none_of_the_doors() {
+    let _clock = validator_lifecycle::clock_at(200);
+    let (engine, _dir, _signers, at_hand, state, _far, _like) = four_keys_and_a_parent_at_hand();
+    let (door_a, door_b, door_c) = ([0xD1u8; 32], [0xD2u8; 32], [0xD3u8; 32]);
+    engine.state.door_remember(false, door_a, 5, Arc::clone(&state));
+    engine.state.door_remember(false, door_b, 5, Arc::clone(&state));
+
+    // Three rolls for the question, six epochs: the whole allowance of the
+    // wall slot. Two are kept; the door's two are where they were.
+    for epoch in 1..=3u64 {
+        assert!(engine.schedule_view(at_hand, Arc::clone(&state), epoch).is_some(), "epoch {epoch}");
+    }
+    assert_eq!(engine.state.schedule_rolled_epochs(), 6);
+    assert!(engine.state.schedule_kept(&at_hand, 1).is_none(), "the oldest of three left");
+    assert!(engine.state.schedule_kept(&at_hand, 2).is_some() && engine.state.schedule_kept(&at_hand, 3).is_some());
+    assert!(engine.state.door_cached(&door_a, 5).is_some() && engine.state.door_cached(&door_b, 5).is_some());
+    for epoch in 1..=3u64 {
+        assert!(engine.state.door_cached(&at_hand, epoch).is_none(), "nothing of the question's is in the door's cache");
+    }
+
+    // A further roll of the door's pushes out the door's oldest, and none
+    // kept for the question.
+    engine.state.door_remember(false, door_c, 5, Arc::clone(&state));
+    assert!(engine.state.door_cached(&door_a, 5).is_none() && engine.state.door_cached(&door_c, 5).is_some());
+    assert!(engine.state.schedule_kept(&at_hand, 2).is_some() && engine.state.schedule_kept(&at_hand, 3).is_some());
+
+    // A roll the door made for this parent is read, whatever its distance,
+    // with nothing spent (the wall slot's allowance is used up) and nothing
+    // more kept.
+    let far = Arc::clone(&state);
+    engine.state.door_remember(false, at_hand, 9, Arc::clone(&far));
+    let read = engine.schedule_view(at_hand, Arc::clone(&state), 9).expect("read from the door's cache");
+    assert!(Arc::ptr_eq(&read, &far));
+    assert_eq!(engine.state.schedule_rolled_epochs(), 6);
+    assert!(engine.state.schedule_kept(&at_hand, 9).is_none());
 }
