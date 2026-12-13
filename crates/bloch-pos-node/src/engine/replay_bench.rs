@@ -710,6 +710,7 @@ pub(super) fn boot_engine(manifest: Manifest, dir: &Path) -> Engine {
         refused_envelopes: Default::default(),
         refused_on_adoption: Default::default(),
         refused_blocks: Default::default(),
+        refused_runs_above_count: Default::default(),
         rejected_unsigned: 0,
         rejected_future: 0,
         last_applied_ms: now_ms(),

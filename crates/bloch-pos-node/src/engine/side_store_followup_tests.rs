@@ -14,7 +14,9 @@
 //! - a side block from gossip is stored only if its parent's own state,
 //!   when it is at hand, draws its proposer for its slot;
 //! - a validator's own block, back from gossip in every state this node can
-//!   hold it in, and the two watches of the node's own key.
+//!   hold it in, and the two watches of the node's own key;
+//! - the allowance one source has, in one wall slot, of runs above the duty
+//!   count that do not accept the block.
 
 use super::*;
 
@@ -899,4 +901,189 @@ fn a_block_of_the_nodes_key_for_the_slot_its_observation_window_opened_in_is_a_s
         }
         assert_eq!(stopped_and_record(&t.engine), before, "{held:?}: shown to no watch");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Runs above the duty count that do not accept, and the source of the block.
+// ---------------------------------------------------------------------------
+
+fn not_run_for_source_allowance(engine: &Engine) -> u64 {
+    engine.blocks.unjudged().not_run_for_source_allowance
+}
+
+/// A node whose head is the fixture's `next`, with the count of that duty
+/// used up: `next`, and a header the transition refuses, stored beside the
+/// head. Their parent is canonical, is not the head, and its own post-state
+/// is at hand. Returns, with the fixture, a block the consensus rules
+/// accept for the same duty that the node has not seen.
+fn a_used_up_duty_beside_the_head() -> (OnHead, BlockEnvelope) {
+    let mut t = on_head();
+    let valid = accepted(&t, 0x77);
+    assert_eq!(gossip(&mut t.engine, t.next.clone(), 0xA0), Verdict::Accept);
+    assert_eq!(*t.engine.head_id().as_bytes(), id_of(&t.next), "fixture: the head adopted it");
+    let vote = forkchoice_tests::attest(0, t.next.header.slot, id_of(&t.next));
+    t.engine.pool.insert((vote.validator, vote.data.signing_root()), vote);
+    let second = refused(&t.engine, &t.next, 0x01);
+    assert_eq!(gossip(&mut t.engine, second, 0xA0), Verdict::Accept, "fixture: within the count, stored beside the head");
+    assert_eq!(on_record(&t.engine, &t.next).admitted, MAX_PROPOSALS_PER_GENESIS_DUTY, "fixture: the count is used up");
+    assert!(t.engine.exact_parent_state(&t.parent).is_some(), "fixture: the parent's own state is at hand");
+    assert_eq!(*t.engine.head_id().as_bytes(), id_of(&t.next), "fixture: the head is held");
+    (t, valid)
+}
+
+/// Above the count of its duty a block beside the head is run through the
+/// transition before it is stored. Of the runs that do not accept the
+/// block, one source has an allowance per wall slot. When it is spent, a
+/// further block above the count from that source is answered `Ignore`
+/// without a run, the block the consensus rules accept included, and
+/// nothing is remembered about it. The allowance is the source's own:
+/// another source's block is run, and so is the same block when another
+/// source brings it. An answer to this node's own sync request from a peer
+/// that is not configured has the same allowance. Outside it: a configured
+/// peer, every block of which is run and charged to nobody; and a block on
+/// the head, which is run whatever its source has spent and is charged to
+/// nobody. When the wall slot turns the source has its allowance again.
+///
+/// The time of one run that refuses at the transition's last step is
+/// printed (on this fixture's state: one validator and two funded outputs,
+/// not the size of a live chain's).
+#[test]
+fn a_source_has_an_allowance_of_runs_above_the_duty_count_that_do_not_accept() {
+    const ALLOWED: usize = REFUSED_RUNS_ABOVE_THE_COUNT_PER_SOURCE_PER_SLOT;
+    let clock = validator_lifecycle::clock_at(8);
+    let (mut t, valid) = a_used_up_duty_beside_the_head();
+    let like = t.next.clone();
+    let mut tag = 0x10u8;
+    let mut further = |engine: &Engine| {
+        tag += 1;
+        refused(engine, &like, tag)
+    };
+
+    // One gossip source: as many runs that do not accept as the allowance.
+    let runs = judgements_above_the_duty_count();
+    for n in 0..ALLOWED {
+        let env = further(&t.engine);
+        assert_eq!(gossip(&mut t.engine, env.clone(), 0xB1), Verdict::Ignore);
+        assert_eq!(judgements_above_the_duty_count(), runs + n + 1, "run {n}");
+        assert!(t.engine.refused_blocks.contains(&id_of(&env)), "refused, and its id an entry");
+    }
+    assert_eq!(not_run_for_source_allowance(&t.engine), 0);
+
+    // Then none: a further header, and the block the rules accept.
+    let unrun = further(&t.engine);
+    assert_eq!(gossip(&mut t.engine, unrun.clone(), 0xB1), Verdict::Ignore);
+    assert_eq!(gossip(&mut t.engine, valid.clone(), 0xB1), Verdict::Ignore);
+    assert_eq!(judgements_above_the_duty_count(), runs + ALLOWED, "neither is run");
+    assert_eq!(not_run_for_source_allowance(&t.engine), 2);
+    assert!(!t.engine.blocks.contains_key(&id_of(&unrun)) && !t.engine.blocks.contains_key(&id_of(&valid)));
+    for env in [&unrun, &valid] {
+        assert!(
+            !t.engine.refused_blocks.contains(&id_of(env))
+                && !t.engine.refused_envelopes.contains(&id_of(env), &env.proposer_sig),
+            "nothing is remembered about a block that was not run"
+        );
+    }
+
+    // Another source spends its own: the same two blocks are run for it,
+    // and the one the rules accept is stored.
+    assert_eq!(gossip(&mut t.engine, unrun.clone(), 0xB2), Verdict::Ignore);
+    assert!(t.engine.refused_blocks.contains(&id_of(&unrun)), "run, and refused");
+    assert_eq!(gossip(&mut t.engine, valid.clone(), 0xB2), Verdict::Accept, "run, accepted and stored");
+    assert!(t.engine.blocks.contains_key(&id_of(&valid)));
+    assert_eq!(judgements_above_the_duty_count(), runs + ALLOWED + 2);
+    assert_eq!(*t.engine.head_id().as_bytes(), id_of(&t.next));
+
+    // An answer to this node's own sync request, from a peer that is not
+    // configured: the same allowance, that peer's own.
+    let runs = judgements_above_the_duty_count();
+    for _ in 0..ALLOWED + 2 {
+        let env = further(&t.engine);
+        assert_eq!(requested(&mut t.engine, env, 0xB3), Verdict::Ignore);
+    }
+    assert_eq!(judgements_above_the_duty_count(), runs + ALLOWED);
+    assert_eq!(not_run_for_source_allowance(&t.engine), 4);
+
+    // A configured peer is outside the allowance: every block it brings is
+    // run, and the runs are charged to nobody (the same transport identity
+    // still has its whole allowance as a gossip source).
+    let runs = judgements_above_the_duty_count();
+    for _ in 0..ALLOWED + 2 {
+        let env = further(&t.engine);
+        assert_eq!(directed(&mut t.engine, env, 0xC1), Verdict::Ignore);
+    }
+    assert_eq!(judgements_above_the_duty_count(), runs + ALLOWED + 2, "every one is run");
+    for _ in 0..ALLOWED + 1 {
+        let env = further(&t.engine);
+        assert_eq!(gossip(&mut t.engine, env, 0xC1), Verdict::Ignore);
+    }
+    assert_eq!(judgements_above_the_duty_count(), runs + ALLOWED + 2 + ALLOWED);
+    assert_eq!(not_run_for_source_allowance(&t.engine), 5);
+
+    // A block on the head is outside it. The count of a duty on the head is
+    // used up; every further header for it is run, from the source that
+    // spent its allowance beside the head and from one that spent nothing,
+    // and the runs are charged to nobody.
+    let head = id_of(&t.next);
+    let on_the_head = |engine: &Engine, tag: u16| refused_at(engine, &like, head, 3, tag, 0);
+    for tag in 0..MAX_PROPOSALS_PER_GENESIS_DUTY as u16 {
+        let env = on_the_head(&t.engine, tag);
+        assert_eq!(gossip(&mut t.engine, env, 0xA1), Verdict::Accept, "fixture: within the count, run by the head");
+    }
+    let runs = judgements_above_the_duty_count();
+    for n in 0..ALLOWED as u16 + 2 {
+        let env = on_the_head(&t.engine, 0x100 + n);
+        assert_eq!(gossip(&mut t.engine, env, 0xB1), Verdict::Ignore);
+        let env = on_the_head(&t.engine, 0x200 + n);
+        assert_eq!(gossip(&mut t.engine, env, 0xB4), Verdict::Ignore);
+    }
+    assert_eq!(judgements_above_the_duty_count(), runs + 2 * (ALLOWED + 2), "every one is run");
+    assert_eq!(not_run_for_source_allowance(&t.engine), 5, "none is answered for the allowance");
+    let runs = judgements_above_the_duty_count();
+    for _ in 0..ALLOWED + 1 {
+        let env = further(&t.engine);
+        assert_eq!(gossip(&mut t.engine, env, 0xB4), Verdict::Ignore);
+    }
+    assert_eq!(judgements_above_the_duty_count(), runs + ALLOWED, "its runs on the head were not charged to it");
+    assert_eq!(not_run_for_source_allowance(&t.engine), 6);
+
+    // The wall slot turns: the first source has its allowance again.
+    drop(clock);
+    let _clock = validator_lifecycle::clock_at(9);
+    let runs = judgements_above_the_duty_count();
+    for _ in 0..ALLOWED + 1 {
+        let env = further(&t.engine);
+        assert_eq!(gossip(&mut t.engine, env, 0xB1), Verdict::Ignore);
+    }
+    assert_eq!(judgements_above_the_duty_count(), runs + ALLOWED);
+    assert_eq!(not_run_for_source_allowance(&t.engine), 7);
+
+    // One run that refuses at the last step, measured on this fixture.
+    let pre = t.engine.exact_parent_state(&t.parent).expect("fixture: at hand");
+    let env = further(&t.engine);
+    let begun = std::time::Instant::now();
+    assert!(t.engine.transition_judged(&pre, &env).is_err());
+    eprintln!("measured on the fixture's state: one run of the transition that refuses at its last step {:?}", begun.elapsed());
+}
+
+/// The record of what sources have spent: each source its own, sources
+/// without a transport identity one between them, and nothing kept from an
+/// earlier wall slot.
+#[test]
+fn what_a_source_has_spent_of_its_allowance_is_its_own_and_of_one_wall_slot() {
+    const ALLOWED: usize = REFUSED_RUNS_ABOVE_THE_COUNT_PER_SOURCE_PER_SLOT;
+    let (a, b) = (Some([0xA1u8; 32]), Some([0xB1u8; 32]));
+    let mut spent = RefusedRunsBySource::default();
+    for run in 0..ALLOWED {
+        assert!(!spent.spent(7, a), "run {run} of the allowance");
+        spent.charge(7, a);
+    }
+    assert!(spent.spent(7, a));
+    assert!(!spent.spent(7, b) && !spent.spent(7, None), "another source has its own");
+    for _ in 0..ALLOWED {
+        spent.charge(7, None);
+    }
+    assert!(spent.spent(7, None) && !spent.spent(7, b), "sources without an identity share one");
+    assert_eq!(spent.runs.len(), 2, "an entry per source that was charged");
+    assert!(!spent.spent(8, a) && !spent.spent(8, None), "the next wall slot");
+    assert!(spent.runs.is_empty(), "nothing is kept from the wall slot before");
 }

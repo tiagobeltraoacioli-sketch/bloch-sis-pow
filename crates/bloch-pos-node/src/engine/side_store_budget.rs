@@ -284,6 +284,11 @@ pub(super) struct Unjudged {
     /// their parent's own post-state draws another proposer for their slot
     /// ([`Engine::refuses_unscheduled_proposer`]).
     pub(super) not_stored_not_scheduled: u64,
+    /// Authenticated blocks above the count of their duty, beside the
+    /// head, that the door did not run because their source had spent its
+    /// allowance of runs that do not accept, for the wall slot
+    /// ([`Engine::note_not_run_for_source_allowance`]).
+    pub(super) not_run_for_source_allowance: u64,
 }
 
 impl Unjudged {
@@ -445,6 +450,19 @@ impl Engine {
     /// new one; a block whose entry is gone is stored and judged once more.
     pub(super) fn failed_as_a_side_block(&self, id: &[u8; 32]) -> bool {
         self.reorg_anchors.side.failed_index.contains(id)
+    }
+
+    /// Count and log a block above the count of its duty that the door
+    /// does not run, and so does not store, because the source that
+    /// delivered it has spent its allowance of runs that do not accept, for
+    /// this wall slot.
+    pub(super) fn note_not_run_for_source_allowance(&mut self, id: &[u8; 32]) {
+        let counts = self.blocks.unjudged_mut();
+        counts.not_run_for_source_allowance = counts.not_run_for_source_allowance.saturating_add(1);
+        crate::net::rejection_log::emit(crate::net::rejection_log::Class::Block, || eprintln!(
+            "ignore {}: above the proposal count of its duty, and its source has no run left in this wall slot",
+            crate::codec::hex8(id),
+        ));
     }
 
     /// Count and log a block from the network that is not stored because
@@ -830,6 +848,7 @@ impl Engine {
         NodeMetrics::set(&NODE.side_blocks_not_stored_refused_id_total, unjudged.not_stored_refused_id);
         NodeMetrics::set(&NODE.blocks_not_held_on_refused_parent_total, unjudged.not_held_on_refused_parent);
         NodeMetrics::set(&NODE.side_blocks_not_stored_not_scheduled_total, unjudged.not_stored_not_scheduled);
+        NodeMetrics::set(&NODE.side_blocks_not_run_source_allowance_total, unjudged.not_run_for_source_allowance);
     }
 
     /// Mirror into the node's metrics what the store holds of blocks that

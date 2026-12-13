@@ -310,6 +310,10 @@ pub struct NodeMetrics {
     /// did not store because their parent's own state draws another
     /// proposer for their slot.
     pub side_blocks_not_stored_not_scheduled_total: AtomicU64,
+    /// Authenticated blocks above the proposal count of their duty, beside
+    /// the head, that the door did not run: their source had spent its
+    /// allowance of runs that do not accept, for the wall slot.
+    pub side_blocks_not_run_source_allowance_total: AtomicU64,
     /// Stored blocks beside the canonical chain that passed the state
     /// transition and hold their body: blocks a reorganisation took off the
     /// chain, and side-branch blocks validated without being adopted. A
@@ -419,6 +423,7 @@ impl NodeMetrics {
             side_blocks_not_stored_refused_id_total: AtomicU64::new(0),
             blocks_not_held_on_refused_parent_total: AtomicU64::new(0),
             side_blocks_not_stored_not_scheduled_total: AtomicU64::new(0),
+            side_blocks_not_run_source_allowance_total: AtomicU64::new(0),
             validated_side_blocks: AtomicU64::new(0),
             validated_side_block_bytes: AtomicU64::new(0),
             net_queue_inflight: AtomicU64::new(0),
@@ -732,6 +737,12 @@ impl NodeMetrics {
             "counter",
             "Authenticated side blocks not stored: their parent's own state draws another proposer for their slot",
             self.get(&self.side_blocks_not_stored_not_scheduled_total),
+        );
+        series(
+            "bloch_pos_side_blocks_not_run_source_allowance_total",
+            "counter",
+            "Authenticated side blocks above the proposal count of their duty not run: their source had no run left in the wall slot",
+            self.get(&self.side_blocks_not_run_source_allowance_total),
         );
         series(
             "bloch_pos_validated_side_blocks",
@@ -1365,6 +1376,7 @@ mod tests {
             "bloch_pos_side_blocks_not_stored_refused_id_total",
             "bloch_pos_blocks_not_held_on_refused_parent_total",
             "bloch_pos_side_blocks_not_stored_not_scheduled_total",
+            "bloch_pos_side_blocks_not_run_source_allowance_total",
             "bloch_pos_validated_side_blocks",
             "bloch_pos_validated_side_block_bytes",
             "bloch_pos_last_applied_unix",

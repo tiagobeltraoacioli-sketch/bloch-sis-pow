@@ -371,6 +371,19 @@ fn a_stored_envelope_whose_body_is_not_its_headers_is_removed_by_the_head_and_re
 /// block is run on it at every offer and nothing is remembered from those
 /// runs. With the parent's own post-state at hand again the envelope is run
 /// once more, refused for what it is, and remembered from then on.
+///
+/// Restated 2026-12-13. A run above the count that does not accept the
+/// block is now charged to the source that delivered it, whatever the run
+/// answered, and a source has
+/// `REFUSED_RUNS_ABOVE_THE_COUNT_PER_SOURCE_PER_SLOT` of them in a wall
+/// slot. Until then the six offers below came from one source in one wall
+/// slot and each was run (kept as
+/// `offers_run_for_one_source_before_the_allowance`). What this test states
+/// is what is remembered, so the offers on each state now come from a
+/// source of their own, each within its allowance, and every one of them is
+/// still run. A step is added after them: such runs are charged like any
+/// other, so the first source has what is left of its allowance and then
+/// is not run for.
 #[test]
 fn a_run_above_the_count_on_a_state_that_is_not_the_parents_is_remembered_nowhere() {
     let _clock = validator_lifecycle::clock_at(64);
@@ -397,7 +410,12 @@ fn a_run_above_the_count_on_a_state_that_is_not_the_parents_is_remembered_nowher
 
     let past_it = engine.state.arc();
     let before_it = Arc::new(engine.manifest.genesis_state());
-    for (not_the_parents, refusal) in [(past_it, "NonMonotonicSlot"), (before_it, "WrongParent")] {
+    let offers_run_for_one_source_before_the_allowance = 6usize;
+    const OFFERS_ON_EACH_STATE: usize = 3;
+    const _: () = assert!(OFFERS_ON_EACH_STATE < REFUSED_RUNS_ABOVE_THE_COUNT_PER_SOURCE_PER_SLOT);
+    for (source, (not_the_parents, refusal)) in
+        [0xC2u8, 0xD2].into_iter().zip([(past_it, "NonMonotonicSlot"), (before_it, "WrongParent")])
+    {
         assert!(
             matches!(
                 engine.transition_judged(&not_the_parents, &above),
@@ -407,14 +425,27 @@ fn a_run_above_the_count_on_a_state_that_is_not_the_parents_is_remembered_nowher
         );
         engine.recent_states.retain(|(id, _)| *id != parent);
         engine.recent_states.push_back((parent, not_the_parents));
-        for offer in 0..3 {
-            assert_eq!(gossip(&mut engine, above.clone(), 0xC2), Verdict::Ignore, "{refusal}, offer {offer}");
+        for offer in 0..OFFERS_ON_EACH_STATE {
+            assert_eq!(gossip(&mut engine, above.clone(), source), Verdict::Ignore, "{refusal}, offer {offer}");
             runs += 1;
             assert_eq!(judgements_above_the_duty_count() - runs_before, runs, "{refusal}: run at every offer");
             assert!(!engine.blocks.contains_key(&above_id));
             assert_eq!(everything_remembered(&engine), before, "{refusal}: no memory is written");
         }
     }
+    assert_eq!(runs, offers_run_for_one_source_before_the_allowance, "every offer was run, as before");
+
+    // Charged like any run that does not accept: the first source has what
+    // is left of its allowance in this wall slot, and then is not run for.
+    // Nothing is remembered either way.
+    for _ in OFFERS_ON_EACH_STATE..REFUSED_RUNS_ABOVE_THE_COUNT_PER_SOURCE_PER_SLOT {
+        assert_eq!(gossip(&mut engine, above.clone(), 0xC2), Verdict::Ignore);
+        runs += 1;
+        assert_eq!(judgements_above_the_duty_count() - runs_before, runs, "within the allowance: run");
+    }
+    assert_eq!(gossip(&mut engine, above.clone(), 0xC2), Verdict::Ignore);
+    assert_eq!(judgements_above_the_duty_count() - runs_before, runs, "the allowance is spent: not run");
+    assert_eq!(everything_remembered(&engine), before, "and no memory is written");
 
     // The parent's own post-state again (the side-branch validation's).
     engine.recent_states.retain(|(id, _)| *id != parent);

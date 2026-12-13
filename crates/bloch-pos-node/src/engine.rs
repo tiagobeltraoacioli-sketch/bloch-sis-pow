@@ -2259,6 +2259,21 @@ const MAX_JUDGED_PROPOSALS_PER_GENESIS_DUTY: usize = 2;
 /// door does not pay for a block that may be anything.
 const JUDGED_PROPOSAL_MAX_EPOCH_GAP: u64 = 1;
 
+/// Runs of the transition that the block door makes for blocks above the
+/// duty count ([`Engine::admit_above_the_duty_count`]) and that do not
+/// accept the block, allowed to one delivering source in one wall slot. A
+/// source that has spent them is answered `Ignore`, without a run, for
+/// every further such block until the wall slot turns. Outside the
+/// allowance, neither counted nor answered so: a block on this node's head,
+/// and a block from a configured peer ([`Source::Directed`]).
+///
+/// A source spends only its own, so a block the consensus rules accept is
+/// still run when another source, or a configured peer, delivers it. A
+/// source that relays in good faith relays, of one duty, the blocks within
+/// its own count of it; where this node's count of that duty is used up,
+/// those are runs here. The allowance is two duties' worth of them.
+const REFUSED_RUNS_ABOVE_THE_COUNT_PER_SOURCE_PER_SLOT: usize = 2 * MAX_PROPOSALS_PER_GENESIS_DUTY;
+
 /// What is on record for one genesis validator duty under one authority
 /// ([`Engine::proposal_admission_counts`]). Nothing in it is ever given
 /// back; the record goes when finality passes the duty's slot.
@@ -2275,6 +2290,41 @@ struct DutyProposals {
     /// one block above that count was stored on their own place: at most
     /// one entry per identity.
     directed: Vec<Option<[u8; 32]>>,
+}
+
+/// What each delivering source has spent, in one wall slot, of
+/// [`REFUSED_RUNS_ABOVE_THE_COUNT_PER_SOURCE_PER_SLOT`]. Emptied when the
+/// wall slot turns. An entry is written after a run, and a run follows a
+/// proposer-signature verification its source paid for from its lane, so
+/// there are no more entries than the lanes verify in one wall slot.
+/// Sources without a transport identity share one entry.
+#[derive(Default)]
+struct RefusedRunsBySource {
+    wall_slot: Option<u64>,
+    runs: HashMap<Option<[u8; 32]>, usize>,
+}
+
+impl RefusedRunsBySource {
+    fn turn(&mut self, wall_slot: u64) {
+        if self.wall_slot != Some(wall_slot) {
+            self.wall_slot = Some(wall_slot);
+            self.runs.clear();
+        }
+    }
+
+    /// Whether `source` has spent its allowance of `wall_slot`.
+    fn spent(&mut self, wall_slot: u64, source: Option<[u8; 32]>) -> bool {
+        self.turn(wall_slot);
+        self.runs.get(&source).is_some_and(|runs| *runs >= REFUSED_RUNS_ABOVE_THE_COUNT_PER_SOURCE_PER_SLOT)
+    }
+
+    /// One more run for a block `source` delivered in `wall_slot` that did
+    /// not accept the block.
+    fn charge(&mut self, wall_slot: u64, source: Option<[u8; 32]>) {
+        self.turn(wall_slot);
+        let runs = self.runs.entry(source).or_insert(0);
+        *runs = runs.saturating_add(1);
+    }
 }
 
 /// Entries of [`RefusedEnvelopes`]: 72 bytes each, oldest out first.
@@ -4017,6 +4067,10 @@ struct Engine {
     /// door and the orphan pool's way in, for the id of a network block
     /// and for its parent's. A memory of its own, as the two above are.
     refused_blocks: RefusedBlocks,
+    /// What each source has spent, in this wall slot, of its allowance of
+    /// runs above the duty count that did not accept the block
+    /// ([`RefusedRunsBySource`]).
+    refused_runs_above_count: RefusedRunsBySource,
     /// Envelopes turned away at the door, by reason.
     rejected_unsigned: u64,
     rejected_future: u64,
@@ -7903,14 +7957,23 @@ impl Engine {
     ///   ([`RefusedEnvelopes`]): the answer is known. (Nor, for a network
     ///   block, when its id is one no envelope of which passes: the caller
     ///   does not ask.)
+    /// - not when its source has spent, in this wall slot, its allowance of
+    ///   runs that did not accept the block
+    ///   ([`REFUSED_RUNS_ABOVE_THE_COUNT_PER_SOURCE_PER_SLOT`]). A block on
+    ///   the head and a block from a configured peer are outside that
+    ///   allowance: they are run whatever their source has spent, and a
+    ///   run of one is charged to nobody. A block that is not run for the
+    ///   allowance is not stored and nothing is remembered about it: it is
+    ///   run when another source, a configured peer or a later wall slot
+    ///   brings it.
     ///
     /// Each run follows a signature verification its source paid for from
     /// its lane, so there are no more runs per source and wall slot than
-    /// the lane verifies. That, and the two rules above, are the whole
-    /// bound: a run here takes neither the side-branch fold's allowance
-    /// nor the door's own for a long roll, so on a parent that is not the
-    /// head the lanes admit more runs in a wall slot than the fold makes
-    /// for blocks stored within the count.
+    /// the lane verifies; and of the runs that do not accept, on a parent
+    /// that is not the head, no more per source and wall slot than that
+    /// allowance, unless the source is a configured peer. A run here takes
+    /// neither the side-branch fold's allowance nor the door's own for a
+    /// long roll.
     ///
     /// Nothing here is a verdict on the sender: the caller answers `Ignore`
     /// for whatever is not stored.
@@ -7946,9 +8009,23 @@ impl Engine {
             // This envelope was run on this state before and refused.
             return false;
         }
+        // A run that does not accept is charged to the source that brought
+        // the block, unless the block is on the head or a configured peer
+        // brought it. A source that has spent its allowance of such runs is
+        // not run for again in this wall slot.
+        let charged = matches!(src, Source::Gossip(_) | Source::Requested(_))
+            && env.header.parent != *self.head_id().as_bytes();
+        let wall_slot = self.wall_slot();
+        if charged && self.refused_runs_above_count.spent(wall_slot, src.verification_source()) {
+            self.note_not_run_for_source_allowance(&id);
+            return false;
+        }
         #[cfg(test)]
         JUDGEMENTS_ABOVE_THE_DUTY_COUNT.with(|runs| runs.set(runs.get().saturating_add(1)));
         if let Err((failure, _)) = self.transition_judged(&pre, env) {
+            if charged {
+                self.refused_runs_above_count.charge(wall_slot, src.verification_source());
+            }
             match failure {
                 // The verdict on this envelope, on its parent's own
                 // post-state: known from here on. And on every envelope
@@ -12785,6 +12862,7 @@ pub fn run(cfg: Config) -> io::Result<()> {
         refused_envelopes: RefusedEnvelopes::default(),
         refused_on_adoption: RefusedEnvelopes::default(),
         refused_blocks: RefusedBlocks::default(),
+        refused_runs_above_count: RefusedRunsBySource::default(),
         rejected_unsigned: 0,
         rejected_future: 0,
         last_applied_ms: now_ms(),
@@ -16791,6 +16869,7 @@ mod transfer_v2_end_to_end {
             refused_envelopes: RefusedEnvelopes::default(),
             refused_on_adoption: RefusedEnvelopes::default(),
             refused_blocks: RefusedBlocks::default(),
+            refused_runs_above_count: RefusedRunsBySource::default(),
             rejected_unsigned: 0,
             rejected_future: 0,
             last_applied_ms: now_ms(),
@@ -18185,6 +18264,7 @@ mod perf_support {
             refused_envelopes: RefusedEnvelopes::default(),
             refused_on_adoption: RefusedEnvelopes::default(),
             refused_blocks: RefusedBlocks::default(),
+            refused_runs_above_count: RefusedRunsBySource::default(),
             rejected_unsigned: 0,
             rejected_future: 0,
             last_applied_ms: now_ms(),
@@ -20696,6 +20776,7 @@ mod duty_view_anchor {
             refused_envelopes: RefusedEnvelopes::default(),
             refused_on_adoption: RefusedEnvelopes::default(),
             refused_blocks: RefusedBlocks::default(),
+            refused_runs_above_count: RefusedRunsBySource::default(),
             rejected_unsigned: 0,
             rejected_future: 0,
             last_applied_ms: now_ms(),
@@ -21052,6 +21133,7 @@ mod slot_horizon {
             refused_envelopes: RefusedEnvelopes::default(),
             refused_on_adoption: RefusedEnvelopes::default(),
             refused_blocks: RefusedBlocks::default(),
+            refused_runs_above_count: RefusedRunsBySource::default(),
             rejected_unsigned: 0,
             rejected_future: 0,
             slashprot: SlashingProtection::open(&dir).expect("open slashing protection"),
