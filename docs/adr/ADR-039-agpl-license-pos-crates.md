@@ -4,6 +4,7 @@
 
 - **Status:** Accepted and applied (founder decision, 2026-08-11; commit
   `e268838`)
+- **Amended by:** ADR-042 (2026-12-11), which supersedes decision 3 below: `bloch-sis-pow` is now AGPL-3.0-or-later. The rest stands.
 - **Resolves:** `BLOCH-POS-NODE-INTEGRATION.md` §8.4 (the license blocker)
 - **Relates to:** `crates/bloch-crypto` (already AGPL-3.0-or-later),
   `crates/bloch-pos-committee`, `crates/bloch-pos-node`,

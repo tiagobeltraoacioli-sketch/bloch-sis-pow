@@ -140,7 +140,7 @@ info:
     - **Mining (B5f pool seam):** getblocktemplate, submitblock
 
   license:
-    name: MIT OR Apache-2.0
+    name: AGPL-3.0-or-later
   contact:
     name: Bloch community contributors
 

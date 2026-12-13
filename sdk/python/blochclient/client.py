@@ -1,5 +1,5 @@
-# SPDX-License-Identifier: MIT OR Apache-2.0
-# Copyright (c) Bloch community contributors
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Bloch Inc.
 # @generated from docs/openapi.yaml — do not edit by hand.
 #
 # Typed JSON-RPC 2.0 client for Bloch over the single `POST /` endpoint

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! Reference **anchored-notary** — the end-to-end pattern any L2 / finality
 //! gadget / RWA builder can fork.
 //!

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT OR Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 [build-system]
 requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
@@ -9,13 +9,12 @@ version = "0.6.0"
 description = "Community, generated Python client for the Bloch (bloch-sis) JSON-RPC API. SCAFFOLD / unaudited / pre-production."
 readme = "README.md"
 requires-python = ">=3.8"
-license = { text = "MIT OR Apache-2.0" }
-authors = [{ name = "Bloch community contributors" }]
+license = { text = "AGPL-3.0-or-later" }
+authors = [{ name = "Bloch Inc." }]
 keywords = ["bloch", "blockdag", "json-rpc", "blockchain", "sdk"]
 classifiers = [
     "Development Status :: 3 - Alpha",
-    "License :: OSI Approved :: MIT License",
-    "License :: OSI Approved :: Apache Software License",
+    "License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)",
     "Programming Language :: Python :: 3",
     "Typing :: Typed",
 ]

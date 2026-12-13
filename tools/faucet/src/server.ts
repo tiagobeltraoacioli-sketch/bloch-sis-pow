@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // HTTP server: serves the web form and a small JSON API over Node's stdlib http
 // (no framework dependency).
 

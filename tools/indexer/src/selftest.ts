@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Offline self-test for the reorg-safe indexer. Drives the scripted stub chain
 // through a reorg and asserts that address balances, UTXOs, and history are
 // correct AFTER rollback + re-apply — i.e. no state from the orphaned blocks

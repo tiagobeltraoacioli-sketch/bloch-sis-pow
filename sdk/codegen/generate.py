@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT OR Apache-2.0
-# Copyright (c) Bloch community contributors
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Bloch Inc.
 #
 # Bloch SDK code generator.
 #
@@ -41,8 +41,8 @@ SPEC_REL = "docs/openapi.yaml"
 
 PY_BANNER = f"# @generated from {SPEC_REL} — do not edit by hand.\n"
 GO_BANNER = f"// @generated from {SPEC_REL} — do not edit by hand.\n"
-PY_SPDX = "# SPDX-License-Identifier: MIT OR Apache-2.0\n"
-GO_SPDX = "// SPDX-License-Identifier: MIT OR Apache-2.0\n"
+PY_SPDX = "# SPDX-License-Identifier: AGPL-3.0-or-later\n"
+GO_SPDX = "// SPDX-License-Identifier: AGPL-3.0-or-later\n"
 
 # JSON-RPC envelope schemas are handled by the hand-written transport, not
 # emitted as domain models.
@@ -302,7 +302,7 @@ def py_default_literal(param):
 def build_python_models(schemas):
     out = []
     out.append(PY_SPDX)
-    out.append("# Copyright (c) Bloch community contributors\n")
+    out.append("# Copyright (C) 2026 Bloch Inc.\n")
     out.append(PY_BANNER)
     out.append("#\n")
     out.append("# Typed models for the Bloch JSON-RPC surface (TypedDicts + scalar aliases).\n")
@@ -378,7 +378,7 @@ def py_return_type(result):
 def build_python_client(methods):
     out = []
     out.append(PY_SPDX)
-    out.append("# Copyright (c) Bloch community contributors\n")
+    out.append("# Copyright (C) 2026 Bloch Inc.\n")
     out.append(PY_BANNER)
     out.append("#\n")
     out.append("# Typed JSON-RPC 2.0 client for Bloch over the single `POST /` endpoint\n")
@@ -708,7 +708,7 @@ def emit_go_model(name, schema):
 def build_go_models(schemas):
     out = []
     out.append(GO_SPDX)
-    out.append("// Copyright (c) Bloch community contributors\n")
+    out.append("// Copyright (C) 2026 Bloch Inc.\n")
     out.append(GO_BANNER)
     out.append("//\n")
     out.append("// Typed models for the Bloch JSON-RPC surface.\n")
@@ -764,7 +764,7 @@ def go_zero_default(param):
 def build_go_client(methods):
     out = []
     out.append(GO_SPDX)
-    out.append("// Copyright (c) Bloch community contributors\n")
+    out.append("// Copyright (C) 2026 Bloch Inc.\n")
     out.append(GO_BANNER)
     out.append("//\n")
     out.append("// Typed JSON-RPC 2.0 client for Bloch over the single POST / endpoint\n")
@@ -1017,8 +1017,6 @@ def emit_go_return(out, ret, method):
 #  STATIC FILES (scaffold, written deterministically)
 # ════════════════════════════════════════════════════════════════════════════
 from static_assets import (  # noqa: E402
-    LICENSE_MIT,
-    LICENSE_APACHE,
     PY_ERRORS,
     PY_UNITS,
     PY_SIGNER,
@@ -1088,8 +1086,6 @@ def main():
     written.append(write(os.path.join(PY_OUT, "pyproject.toml"), PY_PYPROJECT.replace("@VERSION@", version)))
     written.append(write(os.path.join(PY_OUT, "README.md"), PY_README))
     written.append(write(os.path.join(PY_OUT, ".gitignore"), PY_GITIGNORE))
-    written.append(write(os.path.join(PY_OUT, "LICENSE-MIT"), LICENSE_MIT))
-    written.append(write(os.path.join(PY_OUT, "LICENSE-APACHE"), LICENSE_APACHE))
 
     # ── Go module ──
     written.append(write(os.path.join(GO_OUT, "models.go"), build_go_models(schemas)))
@@ -1103,8 +1099,6 @@ def main():
     written.append(write(os.path.join(GO_OUT, "go.mod"), GO_MOD.replace("@VERSION@", version)))
     written.append(write(os.path.join(GO_OUT, "README.md"), GO_README))
     written.append(write(os.path.join(GO_OUT, ".gitignore"), GO_GITIGNORE))
-    written.append(write(os.path.join(GO_OUT, "LICENSE-MIT"), LICENSE_MIT))
-    written.append(write(os.path.join(GO_OUT, "LICENSE-APACHE"), LICENSE_APACHE))
 
     # ── Codegen README ──
     written.append(write(os.path.join(HERE, "README.md"), CODEGEN_README))

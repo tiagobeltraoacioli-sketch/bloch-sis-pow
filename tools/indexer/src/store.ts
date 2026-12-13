@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Embedded index store (JSON-backed) with a per-block UNDO journal — the
 // mechanism that makes the indexer reorg-safe.
 //

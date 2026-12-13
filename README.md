@@ -349,31 +349,44 @@ proof-of-stake design.
 
 ## License & Copyright
 
-Copyright (C) 2026 Tiago Beltrão de Azevedo Tenório Acioli.
+Copyright (C) 2026 Bloch Inc.
 
 The Bloch **protocol** — its consensus rules and specification — is open;
-anyone may implement it. **This implementation** is the author's copyrighted
-work, licensed to the public under the **GNU Affero General Public License
-v3.0 or later** (`AGPL-3.0-or-later`); see [LICENSE](LICENSE) and
-[AUTHORS](AUTHORS). Any distributed fork — or any use of the software to
-provide a service over a network — must release its complete corresponding
-source under the same license. A commercial license without the AGPL
-obligations is available from the author.
+anyone may implement it. **This implementation** is the copyrighted work of
+Bloch Inc., licensed to the public under the **GNU Affero General Public
+License v3.0 or later** (`AGPL-3.0-or-later`); see [LICENSE](LICENSE),
+[NOTICE](NOTICE) and [AUTHORS](AUTHORS). Whoever distributes the software,
+unchanged or modified, and whoever lets users interact over a network with a
+version they have modified, must offer its complete corresponding source under
+the same license. Other terms are available only from Bloch Inc., in writing.
+
+On 2026-12-11 the first-party components that used to be `MIT OR Apache-2.0`
+— `crates/bloch-sis-pow`, `anchoring/`, `tools/faucet/`, `tools/indexer/`,
+the SDKs under `sdk/` and a number of individual files — moved to
+`AGPL-3.0-or-later` (`docs/adr/ADR-042-bloch-inc-holder-agpl-everywhere.md`).
+Versions published before that date under other terms remain available under
+those terms; the change applies from that commit onward. Embedding the SDKs
+or tools in a product that is not released under the AGPL now needs other
+terms from Bloch Inc.
 
 **Not everything in this repository is AGPL.** `deny.toml`'s license policy
 (enforced in CI, `cargo deny check licenses`) names each exception rather
 than allowing copyleft-vs-permissive to be decided ad hoc; the table below
-is the current list, current as of 2026-09-06 (re-derive it from
-`grep -rn '^license' --include=Cargo.toml .` and the two `tools/*/package.json`
-files if this table and the repository ever disagree — the source files win):
+is the current list, current as of 2026-12-11 (re-derive it from
+`grep -rn '^license' --include=Cargo.toml .` and
+`git grep -n 'SPDX-License-Identifier' | grep -v AGPL-3.0-or-later` if this
+table and the repository ever disagree — the source files win):
 
 | Component | License | Why it is not AGPL |
 |---|---|---|
-| `crates/bloch-sis-pow` | `MIT OR Apache-2.0` | Reference implementation of the proof of work, published as a specification; dies with the Genesis-3 halt (`docs/adr/ADR-039-agpl-license-pos-crates.md`). |
-| `crates/pqcrypto-internals` | `MIT OR Apache-2.0` | A vendored fork of the upstream PQClean-based `pqcrypto` crates, carrying their original permissive license — not this project's own code. |
-| `crates/libp2p-yamux` | `MIT` | A vendored fork of upstream `yamux`/`libp2p-yamux` (purged from the dependency graph to remove a vulnerable version, GHSA-vxx9-2994-q338), carrying the upstream permissive license. |
-| `anchoring/` | `MIT OR Apache-2.0` | Standalone anchoring tooling, not part of the consensus-critical workspace. |
-| `tools/faucet/`, `tools/indexer/` | `MIT OR Apache-2.0` | Genesis-3-era JS/TS tooling that declares its own license independently of the Rust workspace's AGPL policy; whether these should move to AGPL is an open founder/PMO decision (`tools/doc-sweep/check_stale.py`'s `SKIP` list notes the same open question) and this table states the license as it is today, not as it may become. |
-| Everything else under `crates/`, `pool/`, `pool-proxy/`, `legacy/genesis3-node/`, `tools/genesis4-ceremony/` | `AGPL-3.0-or-later` | This project's own consensus, node, wallet, and tooling code. |
+| `crates/pqcrypto-internals` | `MIT OR Apache-2.0` | Third-party code: a vendored fork of the upstream `pqcrypto-internals` crate (with its PQClean C sources), carrying the upstream license — see its own `NOTICE`. |
+| `crates/fips205` | `MIT OR Apache-2.0` | Third-party code: a vendored, hash-pinned copy of the upstream `fips205` crate (SLH-DSA, FIPS 205), carrying the upstream license. |
+| `crates/libp2p-yamux` | `MIT` | Third-party code: a vendored fork of upstream `libp2p-yamux` (purged from the dependency graph to remove a vulnerable version, GHSA-vxx9-2994-q338), carrying the upstream license. |
+| `tools/bloch-devkit/templates/evm/src/Counter.sol` | `MIT` | A starter contract that the devkit copies into a developer's own new project; it follows the shape of the Foundry starter contract and ships inside the published devkit archive. Left as published. |
+| `gips/GIP-0001.md`, `gips/TEMPLATE.md`, `legacy/gips/GIP-0002-stratum.md` | CC0 | Improvement-proposal documents that carry their own public-domain dedication line. The 2026-12-11 decision concerns code and leaves them as they are. |
+| `docs/adr/ADR-023` to `ADR-027` | CC BY 4.0 | Governance records that carry their own release line. Left as they are, for the same reason. |
+| Third-party test vectors, fonts and marks | their own terms | NIST ACVP and Falcon submission vectors (provenance files next to them), the font files under `apps/posternpool-site/brand/fonts/`, and the mark described in `apps/site/THIRD-PARTY-NOTICES.md`. [NOTICE](NOTICE) lists the paths. |
+| `docs/papers/` | not stated here | A working paper published separately under its author's name. [NOTICE](NOTICE) makes no statement about it. |
+| Everything else | `AGPL-3.0-or-later` | Bloch Inc.'s own code and documentation: consensus, node, wallet, pool, SDKs, tools. A file that carries its own identifier line is governed by that line. |
 
-"Bloch", "Bloch Protocol" and "Postern Labs" are trademarks of the author.
+This license grants no right to use the names, logos or marks of the project.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //
 // Sprint 10-beta: Encode OpenStandardMiningChannel.Success (0x11)
 // and OpenMiningChannel.Error (0x12) as SV2 plaintext frames.

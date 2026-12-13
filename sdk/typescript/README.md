@@ -1,6 +1,6 @@
 # @bloch/sdk — TypeScript client for Bloch
 
-A permissively-licensed (**MIT OR Apache-2.0**) community TypeScript client for
+A TypeScript client, licensed **AGPL-3.0-or-later**, for
 the **Bloch** (Bloch-SIS-PoW) JSON-RPC surface: a typed JSON-RPC 2.0 client, the
 core read-method wrappers, address/unit helpers, and a coin-selection +
 transaction-builder **scaffold** for Bloch's UTXO / P2PKH model.
@@ -192,5 +192,8 @@ Any method not yet wrapped (e.g. `getblocktemplate`, `submitblock`,
 
 ## License
 
-Dual-licensed under **MIT OR Apache-2.0**. See `LICENSE-MIT` and
-`LICENSE-APACHE`. Contributions are accepted under the same dual license.
+Licensed under **AGPL-3.0-or-later**. Copyright (C) 2026 Bloch Inc. See
+`LICENSE` and `NOTICE` at the repository root. Versions published before
+2026-12-11 under MIT OR Apache-2.0 remain available under those terms.
+Embedding this SDK in a product that is not released under the AGPL needs
+other terms from Bloch Inc.

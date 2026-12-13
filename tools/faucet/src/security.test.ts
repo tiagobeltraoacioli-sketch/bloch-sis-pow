@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // node:test regression suite for the T-3/T-4/T-5 audit findings.
 // Run: `tsc && node --test dist/security.test.js` (see package.json "test:node").
 

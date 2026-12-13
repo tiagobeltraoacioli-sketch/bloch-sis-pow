@@ -1,0 +1,105 @@
+Bloch Protocol
+==============
+
+Copyright (C) 2026 Bloch Inc.
+
+This repository is the reference implementation of the Bloch Protocol: the
+proof-of-stake node (Genesis-4), the closed proof-of-work node (Genesis-3),
+the consensus and cryptography crates, wallets, pool software, SDKs, tools
+and documentation.
+
+
+License
+-------
+
+Unless stated otherwise below, the contents of this repository are licensed
+under the GNU Affero General Public License, version 3 or (at your option)
+any later version (SPDX: AGPL-3.0-or-later). The full text is in the file
+LICENSE.
+
+A file that carries its own "SPDX-License-Identifier" line, or its own
+license or dedication statement, is governed by that line or statement. A
+file that carries none is covered by this notice.
+
+
+Third-party code and material kept in this tree
+-----------------------------------------------
+
+The paths below hold code or material that did not originate in this
+project. It stays under the license of its origin.
+
+  crates/pqcrypto-internals/        MIT OR Apache-2.0
+      Vendored fork of the upstream pqcrypto-internals crate
+      (rustpq/pqcrypto), with the PQClean C sources that crate carries.
+      See its own NOTICE, LICENSE-MIT and LICENSE-APACHE.
+
+  crates/fips205/                   MIT OR Apache-2.0
+      Vendored copy of the upstream fips205 crate, version 0.4.1
+      (IntegrityChain). See its LICENSE-MIT and LICENSE-APACHE.
+
+  crates/libp2p-yamux/              MIT
+      Vendored fork of the upstream libp2p-yamux crate, version 0.47.0
+      (rust-libp2p).
+
+  crates/bloch-crypto/tests/vectors/
+  audit/pq-conformance/vectors/
+      NIST ACVP test vectors and Falcon round-3 submission vectors. Their
+      provenance is recorded in the *-PROVENANCE.md files of the first
+      directory.
+
+  apps/posternpool-site/brand/fonts/
+      Subset font files of the Fraunces and JetBrains Mono projects, under
+      the licenses of those projects.
+
+  apps/site/assets/postern.svg
+      See apps/site/THIRD-PARTY-NOTICES.md.
+
+Dependencies fetched at build time by Cargo, npm, pip or Go are not part of
+this tree. Each is under its own license.
+
+
+Files that keep other terms
+---------------------------
+
+  tools/bloch-devkit/templates/evm/src/Counter.sol        MIT
+      A starter contract that the devkit copies into a developer's own new
+      project.
+
+  gips/GIP-0001.md
+  gips/TEMPLATE.md
+  legacy/gips/GIP-0002-stratum.md                         CC0
+      Each carries its own public-domain dedication line.
+
+  docs/adr/ADR-023-foundation-genesis-model.md
+  docs/adr/ADR-024-steward-council-bootstrap.md
+  docs/adr/ADR-025-decentralization-metrics.md
+  docs/adr/ADR-026-custody-handover.md
+  docs/adr/ADR-027-founder-commitment-instrument.md       CC BY 4.0
+      Each carries its own release line.
+
+  docs/papers/
+      A working paper published separately under its author's name. This
+      notice makes no statement about it.
+
+
+Earlier versions
+----------------
+
+Parts of this repository were published earlier under other terms (MIT,
+Apache-2.0, or both). Those versions remain available under those terms.
+This notice applies to this version and to later ones. The decision, taken
+on 2026-12-11, is recorded in
+docs/adr/ADR-042-bloch-inc-holder-agpl-everywhere.md.
+
+
+Other terms
+-----------
+
+Terms other than the ones above are available only from Bloch Inc., in
+writing.
+
+
+Names and marks
+---------------
+
+The license grants no right to use the names, logos or marks of the project.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Satoshi encoding for the indexer — the single place amounts cross the border
 // between JSON and memory.
 //

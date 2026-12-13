@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //
 // Bare-metal RV32IM harness: verify ONE SLH-DSA-SHAKE-128s signature (FIPS
 // 205 pure, with the suite-0x0003 context string) and halt. Executed by the

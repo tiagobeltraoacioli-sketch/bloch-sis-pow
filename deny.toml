@@ -334,6 +334,13 @@ allow = ["AGPL-3.0-or-later"]
 name = "bloch-mldsa-clean"
 allow = ["AGPL-3.0-or-later"]
 
+# 2026-12-11 (ADR-042): the proof-of-work reference crate moved from
+# MIT OR Apache-2.0 to AGPL-3.0-or-later with the rest of the first-party
+# code. It is a workspace member on the consensus path (through bloch-crypto).
+[[licenses.exceptions]]
+name = "bloch-sis-pow"
+allow = ["AGPL-3.0-or-later"]
+
 # Genesis-3, proof of work — closed, kept buildable for audit.
 [[licenses.exceptions]]
 name = "bloch"

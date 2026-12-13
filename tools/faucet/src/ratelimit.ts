@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // In-memory rate limiting for the faucet: one drip per address per window, plus
 // a per-IP request cap. State is process-local (not durable across restarts);
 // a production deployment would back this with a shared store. Documented in

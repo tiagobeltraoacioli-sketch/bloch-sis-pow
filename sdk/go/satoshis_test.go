@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
-// Copyright (c) Bloch community contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Bloch Inc.
 // @generated (static asset) by sdk/codegen — do not edit by hand.
 
 package blochclient

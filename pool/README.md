@@ -62,8 +62,8 @@ censorship. This is the opposite of most pool marketing, on purpose:
 
 * **Do not point your hashrate at the biggest pool.** Prefer small
   pools; leave a pool that is approaching a majority.
-* **Run your own.** This code is MIT-licensed reference software
-  precisely so forking and self-hosting is easy.
+* **Run your own.** This code is reference software under AGPL-3.0-or-later;
+  forking and self-hosting are allowed under that licence.
 * **Solo mine when you can.** Every solo miner is a decentralization
   win.
 

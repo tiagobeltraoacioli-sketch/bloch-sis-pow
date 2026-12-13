@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //! The **anchoring convention** — how a 32-byte commitment is embedded in a
 //! historical Genesis-3-shaped reference transaction.
 //!

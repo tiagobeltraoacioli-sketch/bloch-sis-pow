@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: MIT -->
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 # BLOCH Upgrade — Durable Interval-Reachability + Exact GHOSTDAG Coloring
 
 **Status: candidate, UNAUDITED — review + test before any coordinated activation.**

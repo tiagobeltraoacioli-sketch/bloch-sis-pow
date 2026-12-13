@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //
 // Stratum V2 Pool role implementation.
 // GIP-0003: Mining Protocol + Template Distribution Protocol.

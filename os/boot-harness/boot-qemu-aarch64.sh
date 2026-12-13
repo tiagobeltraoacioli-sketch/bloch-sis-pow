@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# SPDX-License-Identifier: MIT OR Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-or-later
 #
 # boot-qemu-aarch64.sh — Rung 1 of the mobile boot ladder: boot the Postern OS
 # Mobile image under qemu-system-aarch64 (TCG, no KVM) and capture the serial

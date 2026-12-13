@@ -1,10 +1,10 @@
-# SPDX-License-Identifier: MIT OR Apache-2.0
-# Copyright (c) Bloch community contributors
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Bloch Inc.
 #
 # blochclient — community Python client for the Bloch JSON-RPC surface.
 #
 # SCAFFOLD / generated / pre-production / UNAUDITED. Bloch is ownerless and
-# neutral; this SDK is permissively-licensed community tooling with no
+# neutral; this SDK is AGPL-3.0-or-later licensed tooling with no
 # privileged access. Base is experimental mainnet-beta (k=4 trivially
 # forgeable, 51%-attackable). BLCH is neutral protocol gas, NOT a security,
 # worthless by design as anything but gas; 17% premine disclosed. Plans, not

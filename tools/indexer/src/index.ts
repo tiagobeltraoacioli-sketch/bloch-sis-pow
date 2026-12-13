@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Entry point: wire config -> transport -> rpc -> store -> indexer + read API.
 
 import { loadConfig } from "./config.js";

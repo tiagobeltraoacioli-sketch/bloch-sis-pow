@@ -150,4 +150,4 @@ with the node. The [RPC cookbook](02-rpc-cookbook.md) and the
 ---
 
 *Ownerless base · plans not promises · unaudited mainnet-beta · BLCH not a
-security. This guide is offered under MIT OR Apache-2.0.*
+security. This guide is licensed under AGPL-3.0-or-later.*

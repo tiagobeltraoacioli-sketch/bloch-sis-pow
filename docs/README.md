@@ -174,8 +174,9 @@ nor the Genesis-3 halt.** That is a gap. The decision lives in
 | ADR-036 | **Retracts the ownerless thesis**; adopts the two-entity foundation. Retracts ADR-033 and ADR-034. |
 | ADR-037 | A carried-over balance that is liquid is also stakeable. |
 | ADR-038 | Warm-up churn rate and the per-epoch churn floor. Applied. |
-| ADR-039 | AGPL-3.0-or-later for the PoS crates; `bloch-sis-pow` stays permissive *because* it dies with the halt. |
+| ADR-039 | AGPL-3.0-or-later for the PoS crates. Its third point, that `bloch-sis-pow` stays permissive, is superseded by ADR-042. |
 | ADR-040 | EVM at L1 (no rollup) and Ustav promoted to a consensus object. Direction only; the authorization gate is open. |
+| ADR-042 | Bloch Inc. is the named copyright holder; every first-party component that used to be permissive (`bloch-sis-pow`, anchoring, faucet, indexer, the SDKs) is AGPL-3.0-or-later. |
 
 ### Retracted or superseded
 

@@ -28,7 +28,9 @@ an RWA anchoring system.
   custody, KYC/AML, jurisdiction). Bloch provides **no compliance layer** and
   does not KYC, freeze, or blacklist. Compliance, if any, is opt-in at your edge.
 
-License: **MIT OR Apache-2.0** (permissive, matching the protocol).
+License: **AGPL-3.0-or-later**. Copyright (C) 2026 Bloch Inc. See `LICENSE` and
+`NOTICE` at the repository root. Versions published before 2026-12-11 under
+MIT OR Apache-2.0 remain available under those terms.
 
 ---
 

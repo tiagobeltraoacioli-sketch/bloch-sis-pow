@@ -67,7 +67,7 @@ change that. In one place:
 
 ## Reference apps
 
-Small, self-contained, permissively-licensed apps live in
+Small, self-contained apps (AGPL-3.0-or-later) live in
 [`../../examples/`](../../examples/):
 
 - `examples/balance-viewer/` — a minimal balance + UTXO viewer (single HTML file).
@@ -92,5 +92,7 @@ no scripting, no smart contracts today.** Building on it today means
 
 ## License
 
-All portal docs and reference apps are offered under **MIT OR Apache-2.0**
-(permissive), matching the protocol. Adopt them freely, including commercially.
+All portal docs and reference apps are licensed under **AGPL-3.0-or-later**
+(Copyright (C) 2026 Bloch Inc.; see `LICENSE` and `NOTICE` at the repository
+root). Copies published before 2026-12-11 under MIT OR Apache-2.0 remain
+available under those terms.

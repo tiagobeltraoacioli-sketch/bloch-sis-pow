@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
-// Copyright (c) Bloch community contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Bloch Inc.
 //
 // Address helpers for Bloch's bech32-style address format.
 //

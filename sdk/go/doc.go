@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
-// Copyright (c) Bloch community contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Bloch Inc.
 
 // Package blochclient is a community, generated Go client for the Bloch
 // (bloch-sis) JSON-RPC 2.0 API.
@@ -7,7 +7,7 @@
 // SCAFFOLD / generated / pre-production / UNAUDITED. It is generated from
 // docs/openapi.yaml by sdk/codegen/generate.py — the spec drives the client;
 // regenerate on any spec change. Bloch is ownerless and neutral; this SDK is
-// permissively-licensed community tooling with no privileged access. The base
+// AGPL-3.0-or-later licensed tooling with no privileged access. The base
 // is experimental mainnet-beta (k=4 trivially forgeable, 51%-attackable). BLCH
 // is neutral protocol gas, NOT a security, worthless by design as anything but
 // gas; a 17% premine is disclosed. Plans, not promises.

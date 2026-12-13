@@ -109,6 +109,8 @@ RETIRED = [
     ("9%/epoch",         "taxa de churn antiga",       "0.25% (25 bps)"),
     # Licenca (2026-08-11): crates PoS relicenciados. Autoridade:
     # Cargo.toml de bloch-pos-committee + migracao spec §16.
+    # 2026-12-11 (ADR-042): the same row now also guards bloch-sis-pow,
+    # anchoring/, the SDKs and the JS tools, which moved to AGPL-3.0-or-later.
     ("MIT OR Apache-2.0","licenca antiga dos crates PoS", "AGPL-3.0-or-later"),
 ]
 
@@ -120,9 +122,14 @@ RETIRED = [
 # RETIRED continua util para pegar um doc que ainda alegue que os crates PoS
 # (bloch-pos-committee etc.) sao MIT/Apache; ela so nao deve disparar numa
 # linha que tambem nomeia um destes componentes conhecidos.
+#
+# 2026-12-11 (ADR-042): bloch-sis-pow, anchoring/, tools/faucet and
+# tools/indexer left this list when they moved to AGPL-3.0-or-later, so a
+# line that still calls one of them MIT/Apache is reported as stale. What
+# remains is third-party code vendored under its upstream licence; fips205
+# (vendored since HF3, same upstream terms) is listed with the other two.
 LICENSE_EXCEPTION_COMPONENTS = (
-    "bloch-sis-pow", "pqcrypto-internals", "libp2p-yamux", "anchoring/",
-    "tools/faucet", "tools/indexer",
+    "pqcrypto-internals", "fips205", "libp2p-yamux",
 )
 
 # Trechos que citam valores antigos DE PROPOSITO, como historico.
@@ -139,12 +146,12 @@ EXEMPT = ("earlier draft", "an earlier version", "was wrong", "superseded",
 # sao os corretos, mais registros datados (releases, portal publico da G3) e
 # analises seladas que citam o valor antigo DE PROPOSITO como objeto de estudo
 # (o selo no topo do documento cobre o que a isencao por linha nao alcanca).
-# `tools/faucet` e `tools/indexer` sao ferramentas da era G3 que declaram a
-# PROPRIA licenca, e ela realmente e MIT/Apache — a regra acima e sobre os crates
-# de PoS. Se essas duas devem seguir para AGPL e decisao de fundador/PMO em
-# aberto (2026-08-11); ate la a declaracao delas e verdadeira, nao stale.
-SKIP = ("tools/faucet/README.md", "tools/indexer/README.md",
-        "TOKENOMICS_V2.md", "TOKENOMICS_V3.md", "CARRYOVER.md", "API.md",
+#
+# 2026-12-11 (ADR-042): tools/faucet/README.md and tools/indexer/README.md
+# were skipped here while their MIT/Apache licence was an open founder
+# question. The question is closed (both are AGPL-3.0-or-later), so the two
+# READMEs are swept like every other document.
+SKIP = ("TOKENOMICS_V2.md", "TOKENOMICS_V3.md", "CARRYOVER.md", "API.md",
         "PROJECT-STATUS.md", "/adr/", "/historical/", "/post-mortems/",
         "/releases/", "/portal/",
         "FLEET-BRIEF-",                  # briefs sao registros DATADOS do dia

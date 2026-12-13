@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: AGPL-3.0-or-later
 //
 // Example: end-to-end mining + verification using a *test-only* relaxed
 // parameter set. This demonstrates the algorithm working end-to-end,

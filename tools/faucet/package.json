@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "description": "Reference testnet-only faucet for Bloch (bloch1t… addresses). SCAFFOLD, unaudited, pre-production. Test BLCH has no value.",
-  "license": "MIT OR Apache-2.0",
+  "license": "AGPL-3.0-or-later",
   "type": "module",
   "engines": {
     "node": ">=18"
