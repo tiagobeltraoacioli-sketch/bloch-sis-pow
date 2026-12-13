@@ -2418,13 +2418,39 @@ fn with_the_shared_room_full_a_heavier_branch_is_fetched_from_a_configured_peer_
 
     // The shared room, filled: eight keys at their share, blocks on genesis
     // that the transition refuses. None of the eight signs a block of B.
+    //
+    // Restated 2026-12-13. The eight keys' blocks are all for one slot on
+    // genesis, whose post-state this node has at hand, and the door now
+    // asks that state who is drawn for the slot before it stores a side
+    // block from gossip: of eight keys at most one is. Until then each of
+    // these blocks was stored from gossip (the expectation kept below as
+    // `stored_from_gossip_before_the_schedule_was_asked`). The fixture
+    // still needs the shared room full of blocks of keys that sign no
+    // block of B, so they are now delivered by a configured peer: that is
+    // not asked, and its deliveries take the shared room while it has a
+    // place, each under its proposer key's share, as before. What this
+    // test states (the steps from "B's first block" on) is unchanged.
     let filling: Vec<u32> =
         (1..VALIDATORS).filter(|index| !proposers_of_b.contains(index)).take(KEYS as usize).collect();
     assert_eq!(filling.len(), KEYS as usize, "fixture: eight keys that sign no block of B");
     println!("fixture: the shared room is filled by the validators {filling:?}");
     let mut wall = 64u64;
     let mut clock = validator_lifecycle::clock_at(wall);
-    let mut delivered_in_slot = 0usize;
+    let stored_from_gossip_before_the_schedule_was_asked = Verdict::Accept;
+    {
+        // From gossip, today: a block for that slot by a key genesis's
+        // state does not draw for it is not stored, and counted as such.
+        let genesis_state = engine.exact_parent_state(&genesis).expect("fixture: genesis's post-state is at hand");
+        let drawn = Engine::drawn_proposer(&genesis_state, BRANCH_SLOTS + 2);
+        let not_drawn = *filling.iter().find(|index| Some(**index) != drawn).expect("fixture: eight keys");
+        let env =
+            unjudged_by(key_of(&signers, not_drawn), not_drawn, &like, genesis, BRANCH_SLOTS + 2, u32::MAX, 0, 0);
+        let before = engine.blocks.unjudged().not_stored_not_scheduled;
+        assert_eq!(gossip(&mut engine, env, 0x3F), Verdict::Ignore);
+        assert_eq!(engine.blocks.unjudged().not_stored_not_scheduled, before + 1);
+        assert_eq!(engine.blocks.unjudged().shared(), Held::default(), "fixture: the shared room is still empty");
+    }
+    let mut delivered_in_slot = 1usize;
     let mut tag = 0u32;
     for index in filling {
         for _ in 0..UNJUDGED_BLOCKS_PER_PROPOSER {
@@ -2438,10 +2464,11 @@ fn with_the_shared_room_full_a_heavier_branch_is_fetched_from_a_configured_peer_
             let env = unjudged_by(key_of(&signers, index), index, &like, genesis, BRANCH_SLOTS + 2, tag, 0, 0);
             let source = 0x40 + (delivered_in_slot / BLOCK_VERIFICATIONS_PER_SOURCE_PER_SLOT) as u8;
             delivered_in_slot += 1;
-            assert_eq!(gossip(&mut engine, env, source), Verdict::Accept, "key {index}");
+            assert_eq!(directed(&mut engine, env, source), stored_from_gossip_before_the_schedule_was_asked, "key {index}");
         }
     }
     assert_eq!(engine.blocks.unjudged().shared().blocks, UNJUDGED_BLOCKS_MAX, "the shared room is full");
+    assert_eq!(engine.blocks.unjudged().from_configured_peers(), Held::default(), "and the room of configured peers empty");
     assert_eq!(*engine.head_id().as_bytes(), a_tip);
     for proposer in &proposers_of_b {
         assert_eq!(
