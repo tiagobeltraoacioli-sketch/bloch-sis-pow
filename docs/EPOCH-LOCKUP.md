@@ -166,9 +166,10 @@ no runtime override.
 `engine::epoch_lockup_door_tests::the_shipped_door_refuses_from_the_armed_epoch`,
 the last block of `tests/epoch_lockup_mainnet.rs` and the RPC tests of
 `rpc/consensus_gates.rs`; moving the epoch means moving all of them. It must
-stay below 32,850 (compile-time assertion). The gate stays on
-`hard_forks::GATES_UNARMED_IN_CANONICAL_HISTORY`, as every gate does after it
-is armed, and is above the release anchor.
+stay below 32,850 (compile-time assertion). The gate stayed on
+`hard_forks::GATES_UNARMED_IN_CANONICAL_HISTORY` after it was armed, as every
+gate does, and left it when the release anchor was re-baked at epoch 10941,
+above it (2026-12-13).
 
 The lead time is days, not the `2 x (R + S + D)` epochs that
 `docs/FLAG-DAY-E10400.md` 1.1 asks of a flag day. That margin protects the

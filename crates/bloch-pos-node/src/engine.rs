@@ -22844,37 +22844,20 @@ mod ingest_admission_tests {
             assert!(!msg.contains("  "), "no runs of spaces in the operator text: {msg}");
         }
         // As shipped: the two gates armed 2026-11-13 at 8620 left the list
-        // when the release anchor was re-baked at epoch 8742, three are
-        // armed at 10400 (docs/FLAG-DAY-E10400.md), and a fourth, the epoch
-        // lockup, at 10440 (docs/EPOCH-LOCKUP.md). Below 10400 the message
-        // is the plain one; from each of the two epochs on, its gates are
-        // named.
-        for epoch in [8_619, 8_620, 8_742, 10_399] {
+        // when the release anchor was re-baked at epoch 8742, and the three
+        // armed at 10400 (docs/FLAG-DAY-E10400.md) and the epoch lockup at
+        // 10440 (docs/EPOCH-LOCKUP.md) left it when the anchor was re-baked
+        // at epoch 10941. No listed gate is armed, so the message is the
+        // plain one at every epoch.
+        for epoch in [8_619, 8_620, 8_742, 10_399, 10_400, 10_439, 10_440, 10_941, M - 1] {
             assert_eq!(replay_failure_message(epoch), plain, "{epoch}");
-        }
-        for epoch in [10_400, 10_439, 10_440, M - 1] {
-            let msg = replay_failure_message(epoch);
-            assert!(msg.starts_with(plain), "{msg}");
-            for gate in [
-                "params::ANCESTRY_SEED_ACTIVATION_EPOCH = 10400",
-                "params::STAKING_TX_METERING_ACTIVATION_EPOCH = 10400",
-                "params::STATIC_KEY_NETWORK_BINDING_ACTIVATION_EPOCH = 10400",
-            ] {
-                assert!(msg.contains(gate), "{epoch}: {msg}");
-            }
-            assert_eq!(
-                msg.contains("params::EPOCH_LOCKUP_ACTIVATION_EPOCH = 10440"),
-                epoch >= 10_440,
-                "{epoch}: {msg}"
-            );
         }
         assert_eq!(
             bloch_pos_committee::hard_forks::gates_armed_at_or_below(
                 bloch_pos_committee::hard_forks::GATES_UNARMED_IN_CANONICAL_HISTORY,
                 M - 1
-            )
-            .len(),
-            4
+            ),
+            []
         );
         // Wiring: the production message is the tested one over the
         // canonical list, and boot replay fails with it.

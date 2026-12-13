@@ -48,16 +48,16 @@ feature, `ws-auto-checkpoint`. Release builds refuse them.
 
 | Item | Value |
 |---|---|
-| Baked epoch E | 8742 (minted 2026-11-19 01:18 UTC, the newest finalized epoch then) |
-| Boundary block | slot 279743, `7f13dd9b095e0574c67703feae3da23f0e55ea3127e6a51e725a5eaaf7e627ff` |
-| State root | `3d7355dd56464a8903ee0d04b4b112aa28fb525980c9c3e78ceca2b71c98aa33` |
-| `issued_at` | 1795051114 |
-| 154-byte file SHA-256 | `211345ae007638e1ebdb5fa980cb25b690d08d828837527703911e77fb8005b6` |
-| ws digest | `2ef30305353651887ae8a7b81b57d9f2428f13935126294709f8afda2919546c` |
-| Fresh installs refused from | wall epoch E + 2016 = 10758, 2026-12-11 10:19 UTC |
+| Baked epoch E | 10941 (minted 2026-12-13 11:54 UTC, the newest finalized epoch then) |
+| Boundary block | slot 350111, `3b6f3f211e9f3e5a60660f71f1fa63910ea4d048958b0094b6a66d1297df30fe` |
+| State root | `003a805be6f9f795d8b688ee786832a06acac925ff3af9b2206a305a5d122449` |
+| `issued_at` | 1797162894 |
+| 154-byte file SHA-256 | `8b6e42f9a39e97e5edfa61d8be1fe1b2d76c3663e4be9f01de1d64b56227f815` |
+| ws digest | `e7cd41957033b29169bc247571ebb52e2225c098f7cc67d4b1857568f73ebf7a` |
+| Fresh installs refused from | wall epoch E + 2016 = 12957, 2027-01-04 20:43 UTC |
 
-The previous anchor (release A2, epoch 7306, minted 2026-11-03) is refused by
-fresh installs from wall epoch 9322, 2026-11-25 11:23 UTC.
+The previous anchor (epoch 8742, minted 2026-11-19) is refused by fresh
+installs from wall epoch 10758, 2026-12-11 10:19 UTC.
  A node that has synced
 once keeps running on its own finality after that date; only new installs,
 and nodes offline for more than 2016 epochs, need a newer anchor.
