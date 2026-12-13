@@ -20,7 +20,10 @@
 //!   the door answers from the entry of its parent, and neither acts on a
 //!   block this node's key did not sign;
 //! - every block the rules accept for a duty without a count is kept, and
-//!   none holds a place in a room once it is validated.
+//!   none holds a place in a room once it is validated;
+//! - the orphan pool's one way in, called directly, holds no network
+//!   envelope on a parent the memory by block id holds, whether or not the
+//!   envelope comes with the proof that its proposer was authenticated.
 
 use super::*;
 use bloch_pos_committee::interfaces::SlashingEvidence;
@@ -535,4 +538,56 @@ fn every_block_the_rules_accept_for_a_duty_without_a_count_is_kept_and_none_hold
     assert_eq!((charged.blocks, charged.bytes), (0, 0), "and none of them holds a place in a room");
     let kept: usize = ids.iter().map(|id| crate::codec::encoded_envelope_len(&t.engine.blocks[id])).sum();
     println!("review: ten blocks the rules accept for one duty without a count: {kept} bytes kept outside the rooms, wall slots of validation: {}", wall - 8);
+}
+
+// ---------------------------------------------------------------------------
+// The orphan pool's way in, called directly.
+// ---------------------------------------------------------------------------
+
+/// The orphan pool's one way in reads the parent of a network envelope in
+/// the memory by block id whether or not the envelope comes with the proof
+/// that its proposer was authenticated. The door answers an authenticated
+/// block on such a parent before it reaches the pool, so no delivery through
+/// the door shows the half of the pool's read that is for an envelope with
+/// a proof; a direct call does. With the proof and without it the envelope
+/// is counted and parked nowhere. With no entry for the parent the same call
+/// parks it and counts nothing, which is what tells the read from any other
+/// reason the pool has to turn an envelope away.
+#[test]
+fn the_orphan_pool_holds_no_network_envelope_on_a_refused_parent_with_or_without_the_proof_of_its_proposer() {
+    let _clock = validator_lifecycle::clock_at(9);
+    let mut t = on_head();
+    let header = refused(&t.engine, &t.next, 0x10);
+    let header_id = id_of(&header);
+    assert_eq!(gossip(&mut t.engine, header.clone(), 0xC1), Verdict::Accept, "fixture: stored, run on the head");
+    assert!(t.engine.refused_blocks.contains(&header_id), "fixture: refused, and an entry");
+
+    let child = on_parent(&t.engine, &t.next, header_id, 9, 0x41);
+    let child_id = id_of(&child);
+    let authority = t
+        .engine
+        .door_authority_admitting(&child)
+        .expect("fixture: the child is signed with the key the door reads for its proposer");
+    let source = Source::Gossip(Some([0xC2; 32]));
+    let counted = answered_from_the_parents_entry(&t.engine);
+
+    // With the proof.
+    let proof = AuthenticatedBlockAdmission::new(&child, &authority);
+    assert!(!t.engine.park_envelope(child_id, child.clone(), source, Some(proof), true), "with the proof: not parked");
+    assert!(held_nowhere(&t.engine, &child_id));
+    assert_eq!(answered_from_the_parents_entry(&t.engine), counted + 1, "and counted");
+
+    // Without it.
+    assert!(!t.engine.park_envelope(child_id, child.clone(), source, None, true), "without the proof: not parked");
+    assert!(held_nowhere(&t.engine, &child_id));
+    assert_eq!(answered_from_the_parents_entry(&t.engine), counted + 2, "and counted");
+
+    // Control: with no entry for the parent the first of the two calls parks
+    // the envelope, and nothing is counted.
+    t.engine.refused_blocks.trim_below(u64::MAX);
+    assert!(!t.engine.refused_blocks.contains(&header_id), "control: the entry is gone");
+    let proof = AuthenticatedBlockAdmission::new(&child, &authority);
+    assert!(t.engine.park_envelope(child_id, child.clone(), source, Some(proof), true), "control: parked");
+    assert_eq!(parked_with_id(&t.engine, &child_id), 1, "control: once");
+    assert_eq!(answered_from_the_parents_entry(&t.engine), counted + 2, "control: not counted");
 }
