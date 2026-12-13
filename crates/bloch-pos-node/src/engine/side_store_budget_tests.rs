@@ -674,6 +674,16 @@ fn the_shared_room_holds_512_blocks_and_one_key_does_not_spend_the_share_of_anot
     }
     assert_eq!(engine.blocks.len(), stored + UNJUDGED_BLOCKS_MAX);
     assert_eq!(engine.blocks.unjudged().shared().blocks, UNJUDGED_BLOCKS_MAX);
+    // Added 2026-12-13, said outright: every block above came from gossip,
+    // so gossip alone fills the shared room, on a parent whose state is not
+    // at hand (there the schedule is not asked). What bounds it is the room
+    // and each key's share of it, asserted above and below, and the gossip
+    // lane: these 1,024 deliveries took four wall slots of it.
+    assert_eq!(engine.blocks.unjudged().from_configured_peers(), Held::default(), "by gossip alone");
+    assert!(engine.exact_parent_state(&parent).is_none(), "the state of the parent is not at hand");
+    assert_eq!(engine.blocks.unjudged().not_stored_not_scheduled, 0, "so the schedule declined none");
+    assert_eq!(wall, 64 + (KEYS as usize * 2 * UNJUDGED_BLOCKS_PER_PROPOSER / BLOCK_VERIFICATIONS_TOTAL_PER_SLOT) as u64 - 1);
+    assert_eq!(wall, 64 + 3, "four wall slots of the gossip lane");
 
     // A key that holds nothing: the shared room has no place left.
     drop(clock);
