@@ -60,6 +60,14 @@
 //! id fixes writes, before the room is asked; the two memories forget in
 //! their own order.)
 //!
+//! And a block from gossip, or one that was requested, whose parent's own
+//! post-state draws another proposer for its slot
+//! ([`Engine::refuses_unscheduled_proposer`]): the transition refuses every
+//! envelope with that id for it, on every node. The question is asked only
+//! when that state is at hand and is of the block's epoch or can be rolled
+//! into it within an allowance; otherwise, and for what a configured peer
+//! delivers, the block has the rooms as described above.
+//!
 //! **What leaves with a refused block.** When the transition refuses a
 //! stored block for something its block id fixes, the blocks stored above
 //! it leave with it ([`Engine::drop_stored_descendants_of_refused`]), and
@@ -95,7 +103,7 @@
 //! be (`codec::MAX_FIELD_LEN`), each with its bookkeeping; both are
 //! asserted below.
 
-use super::{derive, BlockEnvelope, BlockFailure, CommittedState, Engine, KeyLookup, Source};
+use super::{derive, epoch_of, schedule, BlockEnvelope, BlockFailure, CommittedState, Engine, KeyLookup, Source, StateReader};
 use sha3::{Digest, Sha3_256};
 use std::collections::{BTreeSet, HashMap};
 
@@ -272,6 +280,10 @@ pub(super) struct Unjudged {
     /// parent's id is in the memory by block id
     /// ([`Engine::note_not_held_on_refused_parent`]).
     pub(super) not_held_on_refused_parent: u64,
+    /// Authenticated blocks from gossip, or requested, not stored because
+    /// their parent's own post-state draws another proposer for their slot
+    /// ([`Engine::refuses_unscheduled_proposer`]).
+    pub(super) not_stored_not_scheduled: u64,
 }
 
 impl Unjudged {
@@ -476,6 +488,63 @@ impl Engine {
         true
     }
 
+    /// The proposer drawn for `slot` on `rolled`, a state of the slot's
+    /// epoch: the draw the transition makes at its step 4, by the same
+    /// function from the same two readings of the state (the seed of the
+    /// epoch, and the roster the state carries for its own epoch), which is
+    /// also how this node reads its own duty ([`Engine::propose`]).
+    pub(super) fn drawn_proposer(rolled: &CommittedState, slot: u64) -> Option<u32> {
+        schedule::proposer(&Self::seed_for(rolled, epoch_of(slot)), slot, &rolled.active_validators())
+    }
+
+    /// Whether `env` is a block from gossip, or one that was requested, that
+    /// is not stored because its parent's own post-state draws another
+    /// proposer for its slot, or none; counted and logged if so.
+    ///
+    /// A block id fixes the parent, the slot and the proposer index; the
+    /// parent's id fixes the parent's post-state; and the draw is a function
+    /// of that state and the slot. So the transition refuses every envelope
+    /// with this id as it would refuse this one, on every node, and no block
+    /// on it applies. Nothing is written to any memory: asked again, the
+    /// question is answered again.
+    ///
+    /// Asked only when the answer needs no run of the transition: the
+    /// parent's post-state is at hand ([`Engine::exact_parent_state`]) and
+    /// is of the block's epoch, or is rolled into it within an allowance
+    /// ([`Engine::schedule_view`]). When it is not answered the block goes
+    /// on to the rooms, as before.
+    ///
+    /// Not asked of a block on the head, which the head judges at once
+    /// ([`Room::OnTheHead`], decided before this); of this node's own block;
+    /// or of what a configured peer delivers. That last keeps the room of
+    /// configured peers: whatever this rule answers, a block the node
+    /// fetches from a configured peer is stored as it was before the rule.
+    fn refuses_unscheduled_proposer(&mut self, id: &[u8; 32], env: &BlockEnvelope, src: Source) -> bool {
+        match src {
+            Source::Gossip(_) | Source::Requested(_) => {}
+            Source::Directed(_) | Source::Local => return false,
+        }
+        let (parent, slot) = (env.header.parent, env.header.slot);
+        let Some(exact) = self.exact_parent_state(&parent) else {
+            return false;
+        };
+        let Some(rolled) = self.schedule_view(parent, exact, epoch_of(slot)) else {
+            return false;
+        };
+        if Self::drawn_proposer(&rolled, slot) == Some(env.header.proposer_index) {
+            return false;
+        }
+        let counts = self.blocks.unjudged_mut();
+        counts.not_stored_not_scheduled = counts.not_stored_not_scheduled.saturating_add(1);
+        crate::net::rejection_log::emit(crate::net::rejection_log::Class::Block, || eprintln!(
+            "ignore {}: its parent {} draws another proposer than validator {} for slot {slot}",
+            crate::codec::hex8(id),
+            crate::codec::hex8(&parent),
+            env.header.proposer_index,
+        ));
+        true
+    }
+
     /// The room for `env`, which the door authenticated on `judged` under
     /// `authority` and is about to store. `None`: it is not stored (counted
     /// and logged here), and the door answers `Ignore`.
@@ -507,6 +576,9 @@ impl Engine {
                 crate::codec::hex8(&id),
                 crate::codec::hex8(&parent),
             ));
+            return None;
+        }
+        if self.refuses_unscheduled_proposer(&id, env, src) {
             return None;
         }
         match self.place_for_unjudged(bytes, &proposer, src) {
@@ -757,6 +829,7 @@ impl Engine {
         );
         NodeMetrics::set(&NODE.side_blocks_not_stored_refused_id_total, unjudged.not_stored_refused_id);
         NodeMetrics::set(&NODE.blocks_not_held_on_refused_parent_total, unjudged.not_held_on_refused_parent);
+        NodeMetrics::set(&NODE.side_blocks_not_stored_not_scheduled_total, unjudged.not_stored_not_scheduled);
     }
 
     /// Mirror into the node's metrics what the store holds of blocks that

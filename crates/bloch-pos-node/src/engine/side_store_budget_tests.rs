@@ -396,6 +396,7 @@ fn the_ledger_is_mirrored_into_the_node_metrics_series_by_series() {
             NODE.blocks_refused_for_vote_signature_length_total.load(Relaxed),
             NODE.side_blocks_not_stored_refused_id_total.load(Relaxed),
             NODE.blocks_not_held_on_refused_parent_total.load(Relaxed),
+            NODE.side_blocks_not_stored_not_scheduled_total.load(Relaxed),
         ]
     };
     let _clock = validator_lifecycle::clock_at(64);
@@ -418,11 +419,12 @@ fn the_ledger_is_mirrored_into_the_node_metrics_series_by_series() {
     ledger.refused_for_vote_signature_length = 14;
     ledger.not_stored_refused_id = 15;
     ledger.not_held_on_refused_parent = 16;
+    ledger.not_stored_not_scheduled = 17;
     let all = engine.blocks.unjudged().in_all();
     assert_eq!(all.blocks, 3, "fixture: three charges");
 
     engine.mirror_unjudged_metrics();
-    assert_eq!(series(), [3, all.bytes as u64, 2, 11, 12, 13, 14, 15, 16]);
+    assert_eq!(series(), [3, all.bytes as u64, 2, 11, 12, 13, 14, 15, 16, 17]);
 
     // Other values: one charge of the room of configured peers ends, and
     // every count moves.
@@ -434,11 +436,12 @@ fn the_ledger_is_mirrored_into_the_node_metrics_series_by_series() {
     ledger.refused_for_vote_signature_length = 24;
     ledger.not_stored_refused_id = 25;
     ledger.not_held_on_refused_parent = 26;
+    ledger.not_stored_not_scheduled = 27;
     let fewer = engine.blocks.unjudged().in_all();
     assert_eq!((fewer.blocks, fewer.bytes), (2, all.bytes - 1_001), "fixture: two charges");
 
     engine.mirror_unjudged_metrics();
-    assert_eq!(series(), [2, fewer.bytes as u64, 1, 21, 22, 23, 24, 25, 26]);
+    assert_eq!(series(), [2, fewer.bytes as u64, 1, 21, 22, 23, 24, 25, 26, 27]);
 }
 
 // ---------------------------------------------------------------------------

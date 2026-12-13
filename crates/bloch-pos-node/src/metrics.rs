@@ -306,6 +306,10 @@ pub struct NodeMetrics {
     /// their parent's id is in the memory by block id: no block on that
     /// parent can apply.
     pub blocks_not_held_on_refused_parent_total: AtomicU64,
+    /// Authenticated side blocks from gossip, or requested, that the door
+    /// did not store because their parent's own state draws another
+    /// proposer for their slot.
+    pub side_blocks_not_stored_not_scheduled_total: AtomicU64,
     /// Stored blocks beside the canonical chain that passed the state
     /// transition and hold their body: blocks a reorganisation took off the
     /// chain, and side-branch blocks validated without being adopted. A
@@ -414,6 +418,7 @@ impl NodeMetrics {
             blocks_refused_for_vote_signature_length_total: AtomicU64::new(0),
             side_blocks_not_stored_refused_id_total: AtomicU64::new(0),
             blocks_not_held_on_refused_parent_total: AtomicU64::new(0),
+            side_blocks_not_stored_not_scheduled_total: AtomicU64::new(0),
             validated_side_blocks: AtomicU64::new(0),
             validated_side_block_bytes: AtomicU64::new(0),
             net_queue_inflight: AtomicU64::new(0),
@@ -721,6 +726,12 @@ impl NodeMetrics {
             "counter",
             "Blocks neither stored nor parked: the transition refused their parent for something the parent's id fixes",
             self.get(&self.blocks_not_held_on_refused_parent_total),
+        );
+        series(
+            "bloch_pos_side_blocks_not_stored_not_scheduled_total",
+            "counter",
+            "Authenticated side blocks not stored: their parent's own state draws another proposer for their slot",
+            self.get(&self.side_blocks_not_stored_not_scheduled_total),
         );
         series(
             "bloch_pos_validated_side_blocks",
@@ -1353,6 +1364,7 @@ mod tests {
             "bloch_pos_blocks_refused_for_vote_signature_length_total",
             "bloch_pos_side_blocks_not_stored_refused_id_total",
             "bloch_pos_blocks_not_held_on_refused_parent_total",
+            "bloch_pos_side_blocks_not_stored_not_scheduled_total",
             "bloch_pos_validated_side_blocks",
             "bloch_pos_validated_side_block_bytes",
             "bloch_pos_last_applied_unix",

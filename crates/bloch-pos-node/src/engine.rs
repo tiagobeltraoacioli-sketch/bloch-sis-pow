@@ -990,6 +990,16 @@ const DOOR_FREE_ROLL_EPOCHS: u64 = bloch_pos_committee::params::KES_BIND_DELAY_E
 /// past the long-roll allowance.
 const DOOR_SHORT_ROLL_EPOCHS_PER_SLOT: u64 = 4 * DOOR_FREE_ROLL_EPOCHS;
 
+/// Epochs of uncached rolls per wall slot spent on the block door's question
+/// of who is drawn for a side block's slot on its parent's own state
+/// ([`Engine::schedule_view`]): two rolls of the longest distance the
+/// question rolls ([`DOOR_FREE_ROLL_EPOCHS`]), two being what the door's
+/// cache keeps for parents that are not the head. An allowance of its own:
+/// what the door spends to judge a proposer's key is not spent here, nor the
+/// other way round. Past it the question is not answered in that slot, and
+/// the block goes to the rooms unasked.
+const SCHEDULE_ROLL_EPOCHS_PER_SLOT: u64 = 2 * DOOR_FREE_ROLL_EPOCHS;
+
 /// What the KES half of the block door decided before the proposer check
 /// (audit L1-01; reviews RC-01 and RC-02). See `Engine::door_kes_state`.
 enum DoorKes {
@@ -3078,12 +3088,17 @@ mod state_cell {
         /// `(wall slot, epochs)`: the block door's short rolls spent in that
         /// slot (review RC2-01). See `try_spend_door_short_roll`.
         door_short_rolls: std::cell::Cell<(Option<u64>, u64)>,
+        /// `(wall slot, epochs)`: the rolls spent in that slot on the block
+        /// door's schedule question. See `try_spend_schedule_roll`.
+        schedule_rolls: std::cell::Cell<(Option<u64>, u64)>,
         /// See [`StateCell::door_cached`].
         door_rolls: RefCell<Vec<DoorEntry>>,
         /// See [`StateCell::rolled_aside`]: `(generation, epoch, state)`.
         aside: RefCell<Option<(u64, u64, Arc<CommittedState>)>>,
         #[cfg(test)]
         door_rolled: std::cell::Cell<u64>,
+        #[cfg(test)]
+        schedule_rolled: std::cell::Cell<u64>,
     }
 
     impl StateCell {
@@ -3097,10 +3112,13 @@ mod state_cell {
                 long_roll_slot: std::cell::Cell::new(None),
                 door_long_roll_slot: std::cell::Cell::new(None),
                 door_short_rolls: std::cell::Cell::new((None, 0)),
+                schedule_rolls: std::cell::Cell::new((None, 0)),
                 door_rolls: RefCell::new(Vec::new()),
                 aside: RefCell::new(None),
                 #[cfg(test)]
                 door_rolled: std::cell::Cell::new(0),
+                #[cfg(test)]
+                schedule_rolled: std::cell::Cell::new(0),
             }
         }
 
@@ -3337,6 +3355,33 @@ mod state_cell {
             }
             self.door_short_rolls.set((Some(wall_slot), total));
             true
+        }
+
+        /// A roll of `epochs` epochs for the block door's schedule question,
+        /// out of the wall slot's [`super::SCHEDULE_ROLL_EPOCHS_PER_SLOT`].
+        /// `false` (nothing spent) when it does not fit. Node-local work
+        /// scheduling; it never changes what any roll returns.
+        pub(super) fn try_spend_schedule_roll(&self, wall_slot: u64, epochs: u64) -> bool {
+            let (slot, spent) = self.schedule_rolls.get();
+            let spent = if slot == Some(wall_slot) { spent } else { 0 };
+            let total = spent.saturating_add(epochs);
+            if total > super::SCHEDULE_ROLL_EPOCHS_PER_SLOT {
+                return false;
+            }
+            self.schedule_rolls.set((Some(wall_slot), total));
+            true
+        }
+
+        /// Epochs rolled for the block door's schedule question (test
+        /// surface).
+        #[cfg(test)]
+        pub(super) fn schedule_rolled_epochs(&self) -> u64 {
+            self.schedule_rolled.get()
+        }
+
+        pub(super) fn note_schedule_roll(&self, _epochs: u64) {
+            #[cfg(test)]
+            self.schedule_rolled.set(self.schedule_rolled.get().saturating_add(_epochs));
         }
 
         /// A parent post-state rolled to `epoch` that the block door already
@@ -6342,6 +6387,51 @@ impl Engine {
         }
         self.state.door_remember(false, parent, epoch, Arc::clone(&st));
         Ok(st)
+    }
+
+    /// `exact`, the post-state of `parent`, as the transition has it when it
+    /// draws the proposer of a block of `epoch` on that parent: rolled into
+    /// `epoch` by the same `process_epoch` fold as [`Self::door_roll`].
+    /// `parent` is not the head.
+    ///
+    /// `None`: not answered now. The epoch is below the parent's own (no
+    /// block of it applies on that parent, whoever proposes it), or the roll
+    /// is longer than [`DOOR_FREE_ROLL_EPOCHS`], or it does not fit in what
+    /// is left of the wall slot's [`SCHEDULE_ROLL_EPOCHS_PER_SLOT`].
+    ///
+    /// A roll the door has made for this parent and epoch is read from the
+    /// door's cache, and one made here is kept there, so neither is paid
+    /// twice while the cache holds it. The cache is keyed by block id and
+    /// epoch and never goes stale ([`StateCell::door_cached`]). The
+    /// allowance is this question's own. The view is read and handed to no
+    /// run of the transition.
+    fn schedule_view(&self, parent: [u8; 32], exact: Arc<CommittedState>, epoch: u64) -> Option<Arc<CommittedState>> {
+        let exact_epoch = epoch_of(exact.slot());
+        if epoch < exact_epoch {
+            return None;
+        }
+        if epoch == exact_epoch {
+            return Some(exact);
+        }
+        if let Some(hit) = self.state.door_cached(&parent, epoch) {
+            return Some(hit);
+        }
+        let distance = epoch.saturating_sub(exact_epoch);
+        if distance > DOOR_FREE_ROLL_EPOCHS {
+            return None;
+        }
+        if !self.state.try_spend_schedule_roll(self.wall_slot(), distance) {
+            return None;
+        }
+        self.state.note_schedule_roll(distance);
+        let mut st = exact;
+        let mut at = exact_epoch;
+        while at < epoch {
+            st = Arc::new(self.tr.process_epoch(&st).expect("process_epoch is infallible"));
+            at = at.saturating_add(1);
+        }
+        self.state.door_remember(false, parent, epoch, Arc::clone(&st));
+        Some(st)
     }
 
     /// Park a block whose proposer could not be authenticated under
