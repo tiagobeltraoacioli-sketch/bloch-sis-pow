@@ -62,6 +62,29 @@ installs from wall epoch 10758, 2026-12-11 10:19 UTC.
 once keeps running on its own finality after that date; only new installs,
 and nodes offline for more than 2016 epochs, need a newer anchor.
 
+That is a statement about the window, not about a restart. A node that
+already holds the chain is still shown a new anchor: on its first start with
+a binary that carries one it compares the anchor with its own chain, in this
+order, and then stores it.
+
+1. If it holds the anchor block on its own canonical chain, that block's
+   header state root is compared with the baked one. A difference is
+   `WS_STATE_CONFLICT` and the node does not start.
+2. If its own finality has reached epoch E, its finalized root at E is
+   compared with the baked block. A difference prints the `WS_CONFLICT`
+   alarm; the anchor is not adopted and the node runs on its own finality.
+3. Then the anti-rollback rule. An anchor newer than the stored
+   `ws_latest.bin` replaces it (`release-baked checkpoint adopted: epoch <E>
+   ...`). One that is not newer is ignored (`... is not newer than stored
+   ws_latest (epoch <E>); ignored`, which is also what every later start
+   prints). One that names another block at the stored epoch refuses the
+   start (`WS_CONFLICT (release-baked checkpoint)`).
+
+A start refused in step 1 or step 3 returns before anything is stored, and
+the alarm of step 2 stores nothing either: `ws_latest.bin` is then as it
+was, and the previous binary still starts on that data directory (see
+Rollback).
+
 ## Re-baking at a release freeze (for example 11-05)
 
 Run this on the build machine, from a tree of the release commit. The RPCs are
@@ -96,8 +119,45 @@ bloch-pos ws-checkpoint --release-anchor --genesis genesis/mainnet.manifest --rp
 
 3. The tool prints `RELEASE_ANCHOR_HEX = <hex>`. Put that hex into
    `crates/bloch-pos-node/src/ws_release_anchor.rs` as the value of
-   `RELEASE_ANCHOR_HEX`, and commit it alone with the epoch and block root in
-   the message.
+   `RELEASE_ANCHOR_HEX`. Commit it with the epoch and block root in the
+   message, together with what step 3b asks for and with nothing else. When
+   step 3b finds no gate, the hex is the whole commit.
+
+3b. The list of gates the chain was never checked against
+   (`GATES_UNARMED_IN_CANONICAL_HISTORY` in
+   `crates/bloch-pos-committee/src/hard_forks.rs`) is kept in step with the
+   anchor, in the SAME commit as the hex. A build with the new anchor and
+   the old list refuses to start (`weak subjectivity configuration: ...`,
+   exit 2) as soon as a listed gate is armed at or below E, and the tree
+   does not pass its own tests, so the two changes cannot be two commits.
+
+   - Find the listed gates that are armed at or below E: those whose
+     constant in `crates/bloch-pos-committee/src/params.rs` is an epoch, not
+     `u64::MAX`, and is `<= E`. The test of step 4 names them when one is
+     left on the list ("a gate is armed inside anchored history").
+   - Remove exactly those from the list, and add a paragraph to the comment
+     above it ("Removed under that rule when the anchor was re-baked at
+     epoch E: ...") with the epoch each one binds at. A gate armed ABOVE E
+     stays on the list: its rule is not part of the anchored history yet.
+   - Add the same gates to the list the boot-replay failure message keeps
+     for itself (`gates_in_anchored_history` in
+     `crates/bloch-pos-node/src/engine.rs`), so that the operator of a node
+     that comes back with a log an older build wrote still reads which rule
+     applies. That list is message text only.
+   - Restate the tests that pin the lists with the new anchor epoch:
+     `a_gate_armed_into_anchored_history_is_refused` (`hard_forks.rs`),
+     `a_replay_failure_names_a_gate_armed_at_or_below_the_failing_epoch` and
+     the tests of `gates_in_anchored_history` (`engine.rs`).
+   - Update the documents that name the anchor or the gates: the table
+     above, and the flag-day document of each gate that left the list.
+
+   The constants in `params.rs` do not change in this step: a gate keeps
+   the epoch it binds at. Three tests hold the rule from its three sides:
+   a listed gate armed at or below the anchor
+   (`the_compiled_anchor_is_the_hashed_file_and_names_mainnet`), an inert
+   gate that is not listed (`every_inert_gate_in_params_is_listed_as_unarmed`),
+   and a gate armed above the anchor that is not listed
+   (`a_gate_armed_above_the_baked_anchor_is_still_on_the_unarmed_list`).
 
 4. Check the file before building:
 
@@ -115,10 +175,44 @@ cargo test --locked -p bloch-pos-node --bin bloch-pos --features ws-release-anch
    restart on the same data dir must show `… is not newer than stored
    ws_latest (epoch <E>); ignored` and anchor at E again.
 
+   Use an optimized build (`--release`) for this step. A debug build spends
+   about 13 minutes building the genesis state of the mainnet manifest
+   before it reaches the weak-subjectivity lines; an optimized one about a
+   minute and a half. "No flags" means no weak-subjectivity flag and no
+   `--peers`: the mainnet manifest still needs `--genesis` and the
+   `--carryover` snapshot, and `--rpc-port off` keeps the mesh listener on
+   127.0.0.1 the only socket. An empty node also prints `checkpoint epoch
+   <E> state root has no local canonical block evidence yet; it is not
+   locally validated`, as it must: this step shows that the anchor decodes,
+   names this network and is stored. It shows nothing about the two roots.
+
 7. Qualification: boot a node that holds a mainnet chain copy past E with the
    release binary. It must not print `WS_CONFLICT` or `WS_STATE_CONFLICT`.
    This is the only check that compares the baked state root with a block
    the node validated itself.
+
+   The absence of those two words proves nothing by itself: it is also what
+   the log shows when nothing was compared. The state root is compared only
+   if the node holds the anchor block on its own canonical chain, and the
+   block root only if the node's own finality has reached E. A chain copy
+   taken before the anchor's epoch was finalized can give neither. The step
+   has passed when the log holds all three of these:
+
+   1. NO line `checkpoint epoch <E> state root has no local canonical block
+      evidence yet`. Its absence is the proof that the state root was
+      compared.
+   2. `weak subjectivity: anchored at epoch <E> (…), with own finality`, and
+      a finalized epoch at or above E in the line boot replay prints
+      (`replayed N blocks: head slot …, justified e…, finalized e…`). That is
+      the proof that the block root was compared.
+   3. `release-baked checkpoint adopted: epoch <E> block <root>` (on a
+      second start of the same data dir: `… is not newer than stored
+      ws_latest (epoch <E>); ignored`), and neither `WS_CONFLICT` nor
+      `WS_STATE_CONFLICT`.
+
+   If the line of point 1 is present, or the finalized epoch is below E,
+   the run says nothing about the bytes: repeat it on a chain copy that
+   reaches past the anchor.
 
 Anyone with a synced node can re-derive the same bytes. A single endpoint is
 refused by default; `--allow-single-rpc` is the explicit override for this
@@ -135,7 +229,9 @@ after its baked epoch. Keeping fresh installs possible therefore needs a
 release (or an anchor-only point release: one changed `.rs` file, a new
 source digest and a new signing target) at least every ~3 weeks, or the
 signed-checkpoint path (`docs/WS-CHECKPOINT-OWNER-RUNBOOK.md`) as a fallback.
-Running nodes never need either.
+Running nodes never need either to keep running. (A node that is restarted
+into a binary with a newer anchor compares it with its own chain and stores
+it: see "Validity of the baked anchor".)
 
 ## Rollback
 
