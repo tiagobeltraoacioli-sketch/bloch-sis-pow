@@ -24,6 +24,15 @@ with the argv it has today (`--transport devnet --mesh-security offer`).
   the connections the released node does, and sends the same bytes. What an
   operator sees that is new: the `bloch_pos_mesh_*` metrics, and the
   `is PLAIN` log line for a peer that did not complete the handshake.
+- One refusal was added to the handshake after that release, in every mode
+  that runs it: a responder refuses an ML-KEM encapsulation key that is not
+  in canonical form (a coefficient not below q = 3329; the input check of
+  FIPS 203 section 7.2). A conforming key generator never produces such a
+  key, so no released node is refused for it; what the node sends did not
+  change. Tests: `the_responder_refuses_a_key_with_a_coefficient_not_below_q_before_any_reply`,
+  `nist_acvp_encapsulation_key_check_vectors_get_nists_verdict` and
+  `honest_keys_pass_the_modulus_check_and_released_nodes_connect_in_both_roles`
+  (`mesh_pq.rs`).
 - `mesh_identity.bin` and the data dir are untouched by this change, in both
   directions of a binary swap.
 
