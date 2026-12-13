@@ -2564,6 +2564,34 @@ fn with_the_shared_room_full_a_heavier_branch_is_fetched_from_a_configured_peer_
 /// stored blocks, small and large, and side-branch validation running in
 /// between. After every delivery the ledger is the store and every room is
 /// within its size.
+///
+/// Restated 2026-12-13: what the hour comes to is asserted. It was printed,
+/// and asserted only as "some stored, some not, no room met at least once"
+/// (kept below), so a change that moved the figures did not show. One had:
+/// since the door asks the schedule where the state of a parent is at hand,
+/// 64 of the 1,536 deliveries are not stored for that and never come to a
+/// room. Before, they did, and the most held at one time was about 500
+/// blocks (two runs: 499, 503) where it is now about 460.
+///
+/// The fixture's signatures are randomised, and with them the ids of its
+/// blocks and the order validation takes them in, so most figures move a
+/// little from run to run. Six runs with the schedule asked: 459 to 482
+/// find no room, 439 to 468 are held at most, 293 to 299 leave with a
+/// refused ancestor. What is asserted:
+///
+/// - exactly: the deliveries; that every delivery is stored, or finds no
+///   room, or is of a proposer the schedule does not draw (a new reason not
+///   to store one of these blocks breaks this); and the 64. Those are the
+///   deliveries of the first form by one key for one slot on the block
+///   below the head, from gossip, every second wall slot: the first form is
+///   always on a canonical block, so nothing random decides them;
+/// - by a floor well below what was seen: the blocks that find no room, the
+///   most held at one time, and those that leave with a refused ancestor.
+///
+/// A delivery of the second form is on a canonical block only when its
+/// key's last stored block has left the store, and the schedule may then
+/// decline it too; none did in those runs. Such a one is counted apart and
+/// asserted only to be on a parent whose state is at hand.
 #[test]
 fn the_rooms_stay_within_their_sizes_through_an_hour_of_deliveries_without_finality() {
     const KEYS: u32 = 6;
@@ -2572,6 +2600,14 @@ fn the_rooms_stay_within_their_sizes_through_an_hour_of_deliveries_without_final
     let tip = *engine.head_id().as_bytes();
     let canonical: Vec<[u8; 32]> = engine.chain[..3].iter().map(|(_, id)| *id.as_bytes()).collect();
     assert!(engine.finalized_floor_slot().is_none(), "fixture: no epoch is final");
+    let below_the_head = canonical[2];
+    assert!(engine.exact_parent_state(&below_the_head).is_some(), "fixture: the state of the block below the head is at hand");
+    assert!(
+        canonical[..2].iter().all(|id| engine.exact_parent_state(id).is_none()),
+        "fixture: and of no canonical block below that"
+    );
+    // Deliveries the schedule declined, by form: (first, second).
+    let mut not_drawn = (0u64, 0u64);
 
     let mut tag = 0u32;
     let mut last_stored: Vec<Option<([u8; 32], u64)>> = vec![None; KEYS as usize];
@@ -2597,6 +2633,7 @@ fn the_rooms_stay_within_their_sizes_through_an_hour_of_deliveries_without_final
                 let env = unjudged_by(key_of(&signers, index), index, &like, parent, slot, tag, votes, fill);
                 let id = id_of(&env);
                 let peer = [0xC0 + (index % 3) as u8; 32];
+                let not_scheduled_before = engine.blocks.unjudged().not_stored_not_scheduled;
                 let verdict = match (tag + index) % 4 {
                     0 => engine.ingest_from_judged(env, Source::Directed(Some(peer))),
                     1 => engine.ingest_from_judged(env, Source::Requested(Some(peer))),
@@ -2605,6 +2642,15 @@ fn the_rooms_stay_within_their_sizes_through_an_hour_of_deliveries_without_final
                 assert_ne!(verdict, Verdict::Reject, "wall slot {wall}, key {index}");
                 let stored = engine.blocks.contains_key(&id);
                 assert_eq!(stored, engine.blocks.unjudged().charge_of(&id).is_some(), "stored is charged");
+                if engine.blocks.unjudged().not_stored_not_scheduled != not_scheduled_before {
+                    assert!(!stored && verdict == Verdict::Ignore, "wall slot {wall}, key {index}");
+                    assert_eq!(parent, below_the_head, "asked only where the state of the parent is at hand");
+                    assert_ne!((tag + index) % 4, 0, "and not of a block a configured peer delivers");
+                    match form {
+                        0 => not_drawn.0 += 1,
+                        _ => not_drawn.1 += 1,
+                    }
+                }
                 if stored {
                     assert_eq!(verdict, Verdict::Accept);
                     accepted += 1;
@@ -2625,16 +2671,35 @@ fn the_rooms_stay_within_their_sizes_through_an_hour_of_deliveries_without_final
         assert_the_ledger_is_the_store(&engine, &[]);
         assert_eq!(*engine.head_id().as_bytes(), tip, "wall slot {wall}");
     }
+    let no_room = not_stored_for_room(&engine);
+    let removed = engine.blocks.unjudged().removed_with_refused_ancestor;
     println!(
         "{WALL_SLOTS} wall slots, {KEYS} keys: {accepted} stored, {ignored} not stored; \
-         at most {peak_blocks} blocks and {peak} bytes held; {} not stored for room, {} removed with a refused ancestor",
-        not_stored_for_room(&engine),
-        engine.blocks.unjudged().removed_with_refused_ancestor,
+         at most {peak_blocks} blocks and {peak} bytes held; {no_room} not stored for room, \
+         {} and {} not stored for the schedule (first form, second form), {removed} removed with a refused ancestor",
+        not_drawn.0, not_drawn.1,
     );
     assert!(accepted > 0 && ignored > 0, "both happened");
-    assert!(not_stored_for_room(&engine) > 0);
+    assert!(no_room > 0);
     assert!(peak <= UNJUDGED_BYTES_IN_ALL && peak_blocks <= UNJUDGED_BLOCKS_IN_ALL);
     assert!(engine.finalized_floor_slot().is_none(), "no epoch became final");
+
+    // What the hour comes to. Exactly:
+    let delivered = accepted + ignored;
+    assert_eq!(delivered as u64, WALL_SLOTS * u64::from(KEYS) * 2);
+    assert_eq!(delivered, 1_536);
+    assert_eq!(not_drawn.0, WALL_SLOTS / 2, "one delivery of the first form every second wall slot");
+    assert_eq!(not_drawn.0, 64);
+    assert_eq!(engine.blocks.unjudged().not_stored_not_scheduled, not_drawn.0 + not_drawn.1);
+    assert_eq!(
+        accepted as u64 + no_room + not_drawn.0 + not_drawn.1,
+        delivered as u64,
+        "every delivery is stored, or finds no room, or is of a proposer that is not drawn"
+    );
+    // By a floor:
+    assert!(no_room >= 350, "the rooms are met through the hour: {no_room}");
+    assert!(peak_blocks >= 350, "and are near full at their fullest: {peak_blocks}");
+    assert!(removed >= 200, "blocks leave with a refused ancestor through the hour: {removed}");
 }
 
 #[path = "side_store_followup_tests.rs"]
