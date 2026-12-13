@@ -34,9 +34,9 @@
 //! block is marked after the same full transition, run on a state folded from
 //! its fork point, so the rule above is unchanged.
 
-use super::side_store_budget::{Charge, Unjudged};
+use super::side_store_budget::{retained_bytes, Charge, Held, Unjudged};
 use super::{Attestation, BlockEnvelope, BlockTree, FcStore, LatestMessage};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Deref;
 
 type Root = [u8; 32];
@@ -62,6 +62,13 @@ pub(super) struct BlockInventory {
     /// which implies validated), so the set is bounded by the unfinalized
     /// window and never grows with the chain.
     validated: HashSet<Root>,
+    /// Bumped on every change to `validated`. Two equal readings mean the
+    /// set did not change in between.
+    validated_generation: u64,
+    /// The last answer of [`BlockInventory::validated_beside`], with what it
+    /// was computed for: the generation above, the head, and the size of
+    /// the canonical set.
+    validated_beside_memo: Option<((u64, Root, usize), Held)>,
     /// Bumped whenever a block is stored or removed. Lets the engine skip a
     /// rescan of the stored side branches when nothing was stored since.
     revision: u64,
@@ -128,7 +135,9 @@ impl BlockInventory {
             return false;
         }
         let Some(block) = self.blocks.get(id) else { return false };
-        self.validated.insert(*id);
+        if self.validated.insert(*id) {
+            self.validated_generation = self.validated_generation.saturating_add(1);
+        }
         self.unjudged.release(id);
         if block.body.attestations.is_empty() {
             return false;
@@ -173,6 +182,38 @@ impl BlockInventory {
     /// A counter that changes whenever a block is stored or removed.
     pub(super) fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// The stored blocks that passed the state transition, still hold their
+    /// body and are not in `canonical`: how many there are, and what they
+    /// weigh ([`retained_bytes`], which is what a block is charged while it
+    /// is unjudged). They are the blocks a reorg took off the canonical
+    /// chain and the side-branch blocks validated without being adopted.
+    ///
+    /// `canonical` must be the id set of the chain that ends in `head`. A
+    /// chain is fixed by the id of its last block, so for the same `head`
+    /// and an unchanged set of validated blocks the answer is the one given
+    /// before, and it is read from a memo. Otherwise one pass over the
+    /// validated blocks, which the unfinalized window bounds.
+    pub(super) fn validated_beside(&mut self, canonical: &BTreeSet<Root>, head: &Root) -> Held {
+        let key = (self.validated_generation, *head, canonical.len());
+        if let Some((seen, held)) = &self.validated_beside_memo {
+            if *seen == key {
+                return *held;
+            }
+        }
+        let mut held = Held::default();
+        for id in &self.validated {
+            if canonical.contains(id) {
+                continue;
+            }
+            if let Some(block) = self.blocks.get(id) {
+                held.blocks = held.blocks.saturating_add(1);
+                held.bytes = held.bytes.saturating_add(retained_bytes(block));
+            }
+        }
+        self.validated_beside_memo = Some((key, held));
+        held
     }
 
     /// The charges of the stored blocks that have not passed the state
@@ -229,7 +270,9 @@ impl BlockInventory {
         if !self.hollow.insert(*id) {
             return false;
         }
-        self.validated.remove(id);
+        if self.validated.remove(id) {
+            self.validated_generation = self.validated_generation.saturating_add(1);
+        }
         block.proposer_sig = Vec::new();
         block.body.transactions = Vec::new();
         block.body.attestations = Vec::new();
@@ -244,7 +287,9 @@ impl BlockInventory {
     pub(super) fn remove(&mut self, id: &Root) -> Option<BlockEnvelope> {
         let block = self.blocks.remove(id)?;
         self.hollow.remove(id);
-        self.validated.remove(id);
+        if self.validated.remove(id) {
+            self.validated_generation = self.validated_generation.saturating_add(1);
+        }
         self.unjudged.release(id);
         self.revision = self.revision.saturating_add(1);
         let parent = block.header.parent;
@@ -272,6 +317,7 @@ impl BlockInventory {
         self.vote_generation = self.vote_generation.saturating_add(1);
         self.hollow.clear();
         self.validated.clear();
+        self.validated_generation = self.validated_generation.saturating_add(1);
         self.unjudged = Unjudged::default();
         self.revision = self.revision.saturating_add(1);
     }

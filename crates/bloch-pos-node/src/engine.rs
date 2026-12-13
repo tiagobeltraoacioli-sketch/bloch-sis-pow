@@ -13417,6 +13417,9 @@ pub fn run(cfg: Config) -> io::Result<()> {
             // Stored side blocks the transition has not judged, and what the
             // block door did not store (`side_store_budget`).
             engine.mirror_unjudged_metrics();
+            // What it holds of blocks that passed the transition and are
+            // beside the chain: the rooms above do not count those.
+            engine.mirror_validated_side_metrics();
             // R3 M-5: the slot-progress signal `/health` corroborates the
             // heartbeat with. `genesis_unix`/`slot_secs` are effectively
             // constants of this manifest; setting them every turn costs one

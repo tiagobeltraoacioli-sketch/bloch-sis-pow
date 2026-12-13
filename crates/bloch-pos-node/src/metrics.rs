@@ -306,6 +306,15 @@ pub struct NodeMetrics {
     /// their parent's id is in the memory by block id: no block on that
     /// parent can apply.
     pub blocks_not_held_on_refused_parent_total: AtomicU64,
+    /// Stored blocks beside the canonical chain that passed the state
+    /// transition and hold their body: blocks a reorganisation took off the
+    /// chain, and side-branch blocks validated without being adopted. A
+    /// validated block holds no place in the rooms above; it stays stored
+    /// until the finalized floor passes its slot.
+    pub validated_side_blocks: AtomicU64,
+    /// What those blocks weigh, in bytes: encoded length and bookkeeping,
+    /// counted as for a block the transition has not judged.
+    pub validated_side_block_bytes: AtomicU64,
     /// Network events reserved in the engine queue budget and not yet handled
     /// (`net::QueueBudget`, external audit 2026-09-07 O06). Bounded by
     /// `net::ENGINE_QUEUE_CAP`; sustained at the cap means the engine is not
@@ -405,6 +414,8 @@ impl NodeMetrics {
             blocks_refused_for_vote_signature_length_total: AtomicU64::new(0),
             side_blocks_not_stored_refused_id_total: AtomicU64::new(0),
             blocks_not_held_on_refused_parent_total: AtomicU64::new(0),
+            validated_side_blocks: AtomicU64::new(0),
+            validated_side_block_bytes: AtomicU64::new(0),
             net_queue_inflight: AtomicU64::new(0),
             net_queue_bytes: AtomicU64::new(0),
             net_shed_blocks_total: AtomicU64::new(0),
@@ -710,6 +721,18 @@ impl NodeMetrics {
             "counter",
             "Blocks neither stored nor parked: the transition refused their parent for something the parent's id fixes",
             self.get(&self.blocks_not_held_on_refused_parent_total),
+        );
+        series(
+            "bloch_pos_validated_side_blocks",
+            "gauge",
+            "Stored blocks beside the canonical chain that passed the state transition and hold their body",
+            self.get(&self.validated_side_blocks),
+        );
+        series(
+            "bloch_pos_validated_side_block_bytes",
+            "gauge",
+            "Bytes of the validated blocks beside the canonical chain: encoded length and bookkeeping",
+            self.get(&self.validated_side_block_bytes),
         );
         series(
             "bloch_pos_net_queue_inflight",
@@ -1330,6 +1353,8 @@ mod tests {
             "bloch_pos_blocks_refused_for_vote_signature_length_total",
             "bloch_pos_side_blocks_not_stored_refused_id_total",
             "bloch_pos_blocks_not_held_on_refused_parent_total",
+            "bloch_pos_validated_side_blocks",
+            "bloch_pos_validated_side_block_bytes",
             "bloch_pos_last_applied_unix",
             "bloch_pos_net_queue_inflight",
             "bloch_pos_net_queue_bytes",

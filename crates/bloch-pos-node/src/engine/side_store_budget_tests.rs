@@ -2603,3 +2603,6 @@ fn the_rooms_stay_within_their_sizes_through_an_hour_of_deliveries_without_final
     assert!(peak <= UNJUDGED_BYTES_IN_ALL && peak_blocks <= UNJUDGED_BLOCKS_IN_ALL);
     assert!(engine.finalized_floor_slot().is_none(), "no epoch became final");
 }
+
+#[path = "side_store_followup_tests.rs"]
+mod followup;

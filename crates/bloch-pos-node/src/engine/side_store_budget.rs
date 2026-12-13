@@ -758,4 +758,18 @@ impl Engine {
         NodeMetrics::set(&NODE.side_blocks_not_stored_refused_id_total, unjudged.not_stored_refused_id);
         NodeMetrics::set(&NODE.blocks_not_held_on_refused_parent_total, unjudged.not_held_on_refused_parent);
     }
+
+    /// Mirror into the node's metrics what the store holds of blocks that
+    /// passed the transition and are beside the canonical chain
+    /// ([`super::block_inventory::BlockInventory::validated_beside`]): what
+    /// the rooms above no longer count once a block is validated. Once per
+    /// turn of the slot loop; read from a memo unless a block was
+    /// validated, released or removed, or the head moved.
+    pub(super) fn mirror_validated_side_metrics(&mut self) {
+        use crate::metrics::{NodeMetrics, NODE};
+        let head = *self.head_id().as_bytes();
+        let held = self.blocks.validated_beside(&self.canonical, &head);
+        NodeMetrics::set(&NODE.validated_side_blocks, held.blocks as u64);
+        NodeMetrics::set(&NODE.validated_side_block_bytes, held.bytes as u64);
+    }
 }
