@@ -1067,11 +1067,11 @@ pub mod rehearsal {
     /// Test-only: treat [`super::STAKING_TX_METERING_ACTIVATION_EPOCH`] as
     /// already bound.
     ///
-    /// Its own switch for the `dust_gate_forced_open` reason: the gate's
-    /// inert value keeps staking transactions FREE and
-    /// `MAX_TRANSACTIONS_PER_BLOCK` unconsulted (today's fleet configuration),
-    /// so an unadorned `cargo test` must exercise exactly that, and tests of
-    /// the post-flag-day metering opt in.
+    /// Its own switch for the `dust_gate_forced_open` reason: below the
+    /// gate's epoch (10,400 in a shipped build) staking transactions are
+    /// FREE and `MAX_TRANSACTIONS_PER_BLOCK` is not consulted. A fixture of
+    /// an unadorned `cargo test` below that epoch therefore exercises
+    /// exactly that, and tests of the metering in force from it opt in.
     pub fn staking_tx_metering_gate_forced_open() -> bool {
         STAKING_TX_METERING_GATE_OPEN_TL.with(|c| c.get())
     }
@@ -2207,15 +2207,16 @@ pub(crate) mod hf3_slh_rehearsal {
     }
 }
 
-/// Candidate consensus ceiling on transaction count, consulted only when
-/// [`STAKING_TX_METERING_ACTIVATION_EPOCH`] is armed.
+/// Consensus ceiling on transaction count, in force from
+/// [`STAKING_TX_METERING_ACTIVATION_EPOCH`] on (10,400 in a shipped build)
+/// and not consulted below it.
 ///
 /// The reference producer already stops at 256 transactions and its mempool
-/// holds at most 4,096. Matching the latter gives the candidate 16x headroom
+/// holds at most 4,096. Matching the latter gives the ceiling 16x headroom
 /// over an honest proposal while placing an implementation-independent bound
 /// on per-transaction dispatch and state-map work. This number is not a claim
-/// about historical non-reference producers, which is why the rule is not
-/// active without a coordinated protocol decision and replay qualification.
+/// about historical non-reference producers, which is why the rule begins at
+/// a gate epoch and says nothing of the blocks below it.
 pub const MAX_TRANSACTIONS_PER_BLOCK: usize = 4_096;
 
 /// ADR-041 lifecycle release epoch for withdrawals (tag 0x0D).

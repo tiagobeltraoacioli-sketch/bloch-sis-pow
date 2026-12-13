@@ -10027,7 +10027,7 @@ mod tests {
         assert_eq!(
             t.compute_post_state(&s, &env, &[], &over),
             Err(TransitionError::BodyRootMismatch),
-            "production gate is inert: the new count candidate must not change today's verdict"
+            "below the metering gate's epoch the count ceiling is not consulted: the verdict is the body root's"
         );
 
         let _gate = crate::params::rehearsal::staking_tx_metering_gate_open_guard();
