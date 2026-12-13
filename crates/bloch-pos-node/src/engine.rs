@@ -524,8 +524,210 @@ fn now_ms() -> u64 {
 /// against, armed at an epoch the chain had already passed, fails exactly
 /// here, on every restart. Name it, so the operator is not left with a
 /// corrupt-disk diagnosis for a release mistake.
+///
+/// After what the gates not yet in anchored history give, the message names
+/// the gates that are ([`gates_in_anchored_history`]): text for the
+/// operator of a node that comes back with a log an older build wrote.
 fn replay_failure_message(epoch: u64) -> String {
-    replay_failure_message_for(bloch_pos_committee::hard_forks::GATES_UNARMED_IN_CANONICAL_HISTORY, epoch)
+    let mut msg =
+        replay_failure_message_for(bloch_pos_committee::hard_forks::GATES_UNARMED_IN_CANONICAL_HISTORY, epoch);
+    if let Some(sentence) = gates_in_anchored_history::sentence(epoch) {
+        msg.push_str(&sentence);
+    }
+    msg
+}
+
+/// The gates the canonical chain has been under since the epochs they are
+/// armed at, kept for ONE sentence of the boot-replay failure message.
+///
+/// `hard_forks::GATES_UNARMED_IN_CANONICAL_HISTORY` has two readers with
+/// opposite needs. The start check of a build with a release-baked
+/// checkpoint must forget a gate once the checkpoint is above it, so the
+/// gate leaves that list when the checkpoint is re-baked. The failure
+/// message is better if it does not forget: a node that ran a build without
+/// the rule across the gate's epoch, and is upgraded afterwards, fails boot
+/// replay at the first block the rule refuses, and its operator should read
+/// which rule that can be and what to do about it, not only that replay
+/// failed.
+///
+/// Message text only. The list is private to this module and the module
+/// hands out a `String`, so no rule, check or refusal can read it. A gate
+/// enters it in the commit that takes it off the list above
+/// (docs/WS-RELEASE-ANCHOR.md, the step for that list).
+mod gates_in_anchored_history {
+    use bloch_pos_committee::params;
+
+    macro_rules! anchored {
+        ($name:ident) => {
+            (concat!("params::", stringify!($name)), params::$name)
+        };
+    }
+
+    /// `(name, the epoch this build arms it at)`, in the order they bound:
+    /// two at 8620 (off the list above since the anchor of epoch 8742),
+    /// three at 10400 and one at 10440 (off it since the anchor of epoch
+    /// 10941).
+    const GATES: &[(&str, u64)] = &[
+        anchored!(ATTESTATION_SLOT_EPOCH_BINDING_ACTIVATION_EPOCH),
+        anchored!(KES_FIRST_KEY_FLOOR_ACTIVATION_EPOCH),
+        anchored!(ANCESTRY_SEED_ACTIVATION_EPOCH),
+        anchored!(STAKING_TX_METERING_ACTIVATION_EPOCH),
+        anchored!(STATIC_KEY_NETWORK_BINDING_ACTIVATION_EPOCH),
+        anchored!(EPOCH_LOCKUP_ACTIVATION_EPOCH),
+    ];
+
+    /// What the failure message adds for a replay that stopped at a block
+    /// of `epoch`: the gates of the list armed at or below it, and what to
+    /// do if the log was written without one of them. `None` below every
+    /// gate. The log may have failed for another reason, and the text says
+    /// so.
+    pub(super) fn sentence(epoch: u64) -> Option<String> {
+        let named: Vec<String> = GATES
+            .iter()
+            .filter(|(_, at)| *at != u64::MAX && *at <= epoch)
+            .map(|(name, at)| format!("{name} = {at}"))
+            .collect();
+        if named.is_empty() {
+            return None;
+        }
+        Some(format!(
+            ". The failing block is in epoch {epoch}. The canonical chain has applied {} since \
+             the epochs given, and so does this build. If this log was written at or past one of \
+             those epochs by a build without the rule (a node upgraded after the flag day), it \
+             can hold blocks the chain does not have: keep this build, set the log aside from \
+             the failing block on, and resync from peers that run it. Otherwise look for another \
+             cause",
+            named.join(", ")
+        ))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use bloch_pos_committee::hard_forks::GATES_UNARMED_IN_CANONICAL_HISTORY;
+
+        const PLAIN: &str = "durable block log failed consensus replay; refusing to serve a partial head";
+
+        fn names_in(text: &str) -> Vec<&'static str> {
+            GATES.iter().map(|(name, _)| *name).filter(|name| text.contains(&format!("{name} = "))).collect()
+        }
+
+        /// Below every gate of the list the message is the plain one. From
+        /// a gate's own epoch on, the message names it with the epoch it is
+        /// armed at and gives the one remedy that applies to a rule the
+        /// chain is already under: set the log aside and resync. It does
+        /// not give the remedy of a gate armed in the past (a new release),
+        /// and it says the cause may be another.
+        #[test]
+        fn a_replay_failure_names_the_gates_in_anchored_history_at_or_below_the_failing_epoch() {
+            let lowest = GATES.iter().map(|(_, at)| *at).min().expect("the list is not empty");
+            if lowest > 0 {
+                assert_eq!(sentence(lowest - 1), None);
+                assert_eq!(super::super::replay_failure_message(lowest - 1), PLAIN);
+            }
+            for (name, at) in GATES {
+                for epoch in [*at, at.saturating_add(1), u64::MAX - 1] {
+                    let whole = super::super::replay_failure_message(epoch);
+                    let added = sentence(epoch).expect("at or past a gate of the list");
+                    assert_eq!(whole, format!("{PLAIN}{added}"), "as shipped the list above adds nothing");
+                    assert!(added.contains(&format!("{name} = {at}")), "{added}");
+                    assert!(added.contains(&format!("The failing block is in epoch {epoch}.")), "{added}");
+                    assert!(added.contains("set the log aside from the failing block on"), "{added}");
+                    assert!(added.contains("resync from peers that run it"), "{added}");
+                    assert!(added.contains("Otherwise look for another cause"), "{added}");
+                    assert!(!added.contains("re-released"), "no new release helps here: {added}");
+                    assert!(!added.contains("  "), "no runs of spaces in the operator text: {added}");
+                }
+                if *at > 0 {
+                    let below = sentence(*at - 1).unwrap_or_default();
+                    assert!(!below.contains(&format!("{name} = ")), "one epoch below it, {name} is not named");
+                }
+            }
+        }
+
+        /// The epochs of the shipped build, by name: which gates the
+        /// message names at each boundary.
+        #[cfg(not(feature = "flag-day-e10400-rehearsal"))]
+        #[test]
+        fn the_gates_named_at_the_epochs_of_the_shipped_build() {
+            let at_8620 = [
+                "params::ATTESTATION_SLOT_EPOCH_BINDING_ACTIVATION_EPOCH",
+                "params::KES_FIRST_KEY_FLOOR_ACTIVATION_EPOCH",
+            ];
+            let at_10400 = [
+                "params::ANCESTRY_SEED_ACTIVATION_EPOCH",
+                "params::STAKING_TX_METERING_ACTIVATION_EPOCH",
+                "params::STATIC_KEY_NETWORK_BINDING_ACTIVATION_EPOCH",
+            ];
+            let at_10440 = ["params::EPOCH_LOCKUP_ACTIVATION_EPOCH"];
+            assert_eq!(sentence(8_619), None);
+            for epoch in [8_620, 8_742, 10_399] {
+                assert_eq!(names_in(&sentence(epoch).expect("named")), at_8620, "{epoch}");
+            }
+            for epoch in [10_400, 10_439] {
+                assert_eq!(names_in(&sentence(epoch).expect("named")), [&at_8620[..], &at_10400[..]].concat(), "{epoch}");
+            }
+            for epoch in [10_440, 10_941, u64::MAX - 1] {
+                let all = [&at_8620[..], &at_10400[..], &at_10440[..]].concat();
+                assert_eq!(names_in(&sentence(epoch).expect("named")), all, "{epoch}");
+            }
+            let text = sentence(10_440).expect("named");
+            for pair in [
+                "ATTESTATION_SLOT_EPOCH_BINDING_ACTIVATION_EPOCH = 8620",
+                "KES_FIRST_KEY_FLOOR_ACTIVATION_EPOCH = 8620",
+                "ANCESTRY_SEED_ACTIVATION_EPOCH = 10400",
+                "STAKING_TX_METERING_ACTIVATION_EPOCH = 10400",
+                "STATIC_KEY_NETWORK_BINDING_ACTIVATION_EPOCH = 10400",
+                "EPOCH_LOCKUP_ACTIVATION_EPOCH = 10440",
+            ] {
+                assert!(text.contains(pair), "{pair}: {text}");
+            }
+        }
+
+        /// What the list is: every gate on it is armed, at or below the
+        /// epoch of the release-baked checkpoint (it is in anchored
+        /// history), and not on the list of gates the chain was never
+        /// checked against. A gate is on one of the two lists, never both.
+        #[test]
+        fn every_gate_of_the_messages_list_is_armed_in_anchored_history_and_off_the_other_list() {
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let text = std::fs::read_to_string(root.join(crate::ws_boot::RELEASE_ANCHOR_SOURCE)).expect("anchor source file");
+            let start = text.find("RELEASE_ANCHOR_HEX: &str = \"").expect("hex constant") + "RELEASE_ANCHOR_HEX: &str = \"".len();
+            let hex = &text[start..start + text[start..].find('"').expect("closing quote")];
+            let anchor = crate::ws_boot::decode_release_anchor_hex(hex).expect("valid anchor file");
+            assert!(anchor.is_some() || GATES.is_empty(), "gates in anchored history, and no anchor");
+            for (n, (name, at)) in GATES.iter().enumerate() {
+                assert_ne!(*at, u64::MAX, "{name} is not armed");
+                let anchored_at = anchor.as_ref().map_or(0, |cp| cp.epoch);
+                assert!(*at <= anchored_at, "{name} = {at} is above the baked anchor's epoch {anchored_at}");
+                assert!(
+                    GATES_UNARMED_IN_CANONICAL_HISTORY.iter().all(|(listed, _)| listed != name),
+                    "{name} is on both lists"
+                );
+                assert!(GATES[n + 1..].iter().all(|(other, _)| other != name), "{name} is listed twice");
+            }
+        }
+
+        /// The list is read for the text of one message. In this file the
+        /// module is opened once and named in one other place, where the
+        /// message is built; nothing outside the module can name the list
+        /// itself, which is private to it. (The names are put together
+        /// here so that this test does not count its own text.)
+        #[test]
+        fn the_list_is_read_for_the_failure_message_and_for_nothing_else() {
+            let source = include_str!("engine.rs");
+            let code: String =
+                source.lines().filter(|line| !line.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+            let module = ["gates_in", "anchored_history"].join("_");
+            assert_eq!(code.matches(&format!("mod {module} {{")).count(), 1, "defined once");
+            assert_eq!(code.matches(&format!("{module}::")).count(), 1, "one reader");
+            let reader = format!(
+                "    if let Some(sentence) = {module}::sentence(epoch) {{\n        msg.push_str(&sentence);\n    }}\n    msg\n}}\n"
+            );
+            assert!(code.contains(&reader), "the one reader is the message");
+            assert!(code.contains("\n    const GATES: &[(&str, u64)] = &[\n"), "private to the module");
+        }
+    }
 }
 
 /// [`replay_failure_message`] over an explicit gate list, so the message can
@@ -22849,8 +23051,23 @@ mod ingest_admission_tests {
         // 10440 (docs/EPOCH-LOCKUP.md) left it when the anchor was re-baked
         // at epoch 10941. No listed gate is armed, so the message is the
         // plain one at every epoch.
+        //
+        // Restated 2026-12-13, when the message was given a second part
+        // that names the gates in anchored history from a list of its own
+        // (`gates_in_anchored_history`, tested there). What this loop pins
+        // is the part that reads the canonical list, and that part is the
+        // plain text at every epoch, as before. The expectation the loop
+        // had until then, that the WHOLE message is the plain text, is
+        // kept by name: it still holds below the first gate that has left
+        // the list (8620) and no longer from there on, which is the change.
+        let unarmed = bloch_pos_committee::hard_forks::GATES_UNARMED_IN_CANONICAL_HISTORY;
         for epoch in [8_619, 8_620, 8_742, 10_399, 10_400, 10_439, 10_440, 10_941, M - 1] {
-            assert_eq!(replay_failure_message(epoch), plain, "{epoch}");
+            assert_eq!(replay_failure_message_for(unarmed, epoch), plain, "{epoch}");
+            let whole_message_is_the_plain_one = replay_failure_message(epoch) == plain;
+            if !cfg!(feature = "flag-day-e10400-rehearsal") {
+                assert_eq!(whole_message_is_the_plain_one, epoch < 8_620, "{epoch}");
+            }
+            assert!(replay_failure_message(epoch).starts_with(plain), "{epoch}");
         }
         assert_eq!(
             bloch_pos_committee::hard_forks::gates_armed_at_or_below(
@@ -22860,10 +23077,14 @@ mod ingest_admission_tests {
             []
         );
         // Wiring: the production message is the tested one over the
-        // canonical list, and boot replay fails with it.
+        // canonical list, and boot replay fails with it. (Restated with
+        // the loop above: the call is now the first statement of the
+        // production message and no longer the whole of it. Until then the
+        // line read `    replay_failure_message_for(<the canonical list>,
+        // epoch)` with nothing before or after it.)
         let source = include_str!("engine.rs");
         assert!(source.contains(
-            "    replay_failure_message_for(bloch_pos_committee::hard_forks::GATES_UNARMED_IN_CANONICAL_HISTORY, epoch)\n"
+            "    let mut msg =\n        replay_failure_message_for(bloch_pos_committee::hard_forks::GATES_UNARMED_IN_CANONICAL_HISTORY, epoch);\n"
         ));
         let replay = source.find("if !engine.ingest_replay(env) || engine.state.head() != expected_id {").expect("boot replay");
         let arm = &source[replay..];
