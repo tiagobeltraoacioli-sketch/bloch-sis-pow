@@ -12,7 +12,9 @@
 //!   submission that is refused is logged within the bounds of the node's
 //!   other refusal diagnostics;
 //! - a side block from gossip is stored only if its parent's own state,
-//!   when it is at hand, draws its proposer for its slot.
+//!   when it is at hand, draws its proposer for its slot;
+//! - a validator's own block, back from gossip in every state this node can
+//!   hold it in, and the two watches of the node's own key.
 
 use super::*;
 
@@ -581,4 +583,320 @@ fn two_headers_of_one_duty_that_are_not_stored_for_the_schedule_are_still_report
     assert_eq!(not_stored_not_scheduled(&engine), 2, "fixture: neither was stored, for the schedule");
     assert!(!engine.blocks.contains_key(&id_of(&first)) && !engine.blocks.contains_key(&id_of(&second)));
     assert_eq!(pairs_reported(), vec![(as_reported(&first), as_reported(&second))]);
+}
+
+// ---------------------------------------------------------------------------
+// A validator's own block, back from gossip.
+// ---------------------------------------------------------------------------
+
+/// The slot of the block the fixture's validator produced.
+const OWN_SLOT: u64 = 3;
+
+/// A validator with its keystore and its signing record, and the block it
+/// produced for [`OWN_SLOT`] with `propose`: `own`, the head, on `parent`.
+/// `rewrapped` is that block's header and body under a second signature of
+/// the same key (one block id, two envelopes). `rival` is a block the
+/// consensus rules accept on the same parent for a later slot, by another
+/// validator, which this node does not hold.
+struct OwnBlock {
+    engine: Engine,
+    _dir: perf_support::TestDir,
+    index: u32,
+    parent: [u8; 32],
+    own: BlockEnvelope,
+    rewrapped: BlockEnvelope,
+    rival: BlockEnvelope,
+}
+
+fn a_validator_and_the_block_it_produced() -> OwnBlock {
+    let (mut engine, dir, others) = perf_support::proposing_engine_n(&[], 4);
+    let mut signers = signers(&mut engine, &dir, others);
+    for slot in 1..OWN_SLOT {
+        as_each(&mut engine, &mut signers, &|e| e.propose(slot));
+    }
+    assert_eq!(engine.chain.len() as u64, OWN_SLOT, "fixture: genesis and a block in each slot before the validator's");
+    let parent = *engine.head_id().as_bytes();
+    let (index, rival_slot) = {
+        let on_parent = engine.state.arc();
+        let drawn = |slot: u64| Engine::drawn_proposer(&on_parent, slot).expect("fixture: a proposer is drawn");
+        let index = drawn(OWN_SLOT);
+        let rival_slot = (OWN_SLOT + 1..SLOTS_PER_EPOCH)
+            .find(|slot| drawn(*slot) != index)
+            .expect("fixture: another validator is drawn for a later slot of the epoch");
+        (index, rival_slot)
+    };
+
+    // The rival first: produced on the parent, handed back and taken out of
+    // the store.
+    as_each(&mut engine, &mut signers, &|e| e.propose(rival_slot));
+    let rival = engine.blocks.get(engine.head_id().as_bytes()).cloned().expect("the head is stored");
+    assert_eq!((rival.header.parent, rival.header.slot), (parent, rival_slot), "fixture: the rival");
+    assert_ne!(rival.header.proposer_index, index, "fixture: by another validator");
+    assert!(engine.do_reorg(parent, Vec::new()), "fixture: the rival is handed back");
+    engine.blocks.remove(&id_of(&rival)).expect("the rival was stored");
+
+    // Then the validator's own block, which stays the head.
+    as_each(&mut engine, &mut signers, &|e| e.propose(OWN_SLOT));
+    let own = engine.blocks.get(engine.head_id().as_bytes()).cloned().expect("the head is stored");
+    assert_eq!(
+        (own.header.proposer_index, own.header.slot, own.header.parent),
+        (index, OWN_SLOT, parent),
+        "fixture: the validator drawn for the slot produced the head"
+    );
+
+    // From here on this node is that validator: its keystore, and the
+    // signing record that `propose` wrote the slot into.
+    let signer = signers.get_mut(index as usize).expect("fixture: every keystore");
+    std::mem::swap(&mut engine.keys, &mut signer.0);
+    std::mem::swap(&mut engine.slashprot, &mut signer.1);
+    assert_eq!(engine.duty_index(&engine.state), Some(index), "fixture: the node's duties are that validator's");
+    assert_eq!(engine.slashprot.watermarks().proposal_slot, Some(OWN_SLOT), "fixture: the record holds the slot");
+    assert!(engine.live, "fixture: a live node");
+
+    let mut rewrapped = own.clone();
+    rewrapped.proposer_sig = engine
+        .keys
+        .as_ref()
+        .expect("fixture: the keystore")
+        .sign_for_epoch(epoch_of(OWN_SLOT), &own.header.proposal_signing_root());
+    assert_eq!(id_of(&rewrapped), id_of(&own), "fixture: one block id");
+    assert_ne!(rewrapped.proposer_sig, own.proposer_sig, "fixture: two envelopes");
+    OwnBlock { engine, _dir: dir, index, parent, own, rewrapped, rival }
+}
+
+/// Where this node holds the block it produced when the block comes back.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kept {
+    /// It is the head.
+    TheHead,
+    /// The head left it for the rival: a stored block beside the chain that
+    /// the transition has judged.
+    BesideTheChain,
+    /// The head left it for the rival and the store does not hold it: what
+    /// a node that signed a block and did not keep it knows of it is its
+    /// signing record.
+    NotHeldBesideTheChain,
+    /// The head is its parent and the store does not hold it.
+    NotHeldOnTheHead,
+    /// As [`Kept::NotHeldBesideTheChain`], and its id is an entry of the
+    /// memory by block id. No run of a block this node produced with
+    /// `propose` writes that entry; it is written here by hand.
+    ItsIdRemembered,
+    /// As [`Kept::NotHeldBesideTheChain`], and the envelope the node
+    /// produced is an entry of the memory of envelopes the head refused.
+    /// Written by hand, as above.
+    ItsEnvelopeRemembered,
+}
+
+/// The observation window of the node when the block comes back.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Window {
+    /// None was ever opened.
+    Never,
+    /// One closed in the slot the node produced the block in: it has done
+    /// its duties since.
+    Closed,
+    /// One opened in the wall slot the block comes back in, which is later
+    /// than the block's: the node started again after it produced it.
+    OpenedInALaterSlot,
+}
+
+/// The fixture with its block held as `held`, at the rival's wall slot,
+/// with the observation window as `window`.
+fn own_block_kept(held: Kept, window: Window) -> (OwnBlock, impl Drop) {
+    let mut t = a_validator_and_the_block_it_produced();
+    let wall = t.rival.header.slot;
+    let clock = validator_lifecycle::clock_at(wall);
+    let id = id_of(&t.own);
+    let to_the_rival = |t: &mut OwnBlock| {
+        // Stored, as the door stores it, and adopted, as the head adopts a
+        // heavier stored branch: the other validators vote for it.
+        t.engine.blocks.insert(id_of(&t.rival), t.rival.clone());
+        assert!(t.engine.do_reorg(t.parent, vec![t.rival.clone()]), "fixture: the head adopts the rival");
+        for validator in (0..4u32).filter(|validator| *validator != t.index) {
+            let vote = forkchoice_tests::attest(validator, t.rival.header.slot, id_of(&t.rival));
+            t.engine.pool.insert((vote.validator, vote.data.signing_root()), vote);
+        }
+        assert_eq!(*t.engine.head_id().as_bytes(), id_of(&t.rival));
+        assert_eq!(t.engine.forkchoice_head(), id_of(&t.rival), "fixture: the pool votes hold the head on the rival");
+    };
+    match held {
+        Kept::TheHead => {
+            assert_eq!(*t.engine.head_id().as_bytes(), id);
+        }
+        Kept::BesideTheChain => {
+            to_the_rival(&mut t);
+            assert!(!t.engine.canonical.contains(&id) && t.engine.blocks.is_validated(&id), "fixture: beside the chain");
+        }
+        Kept::NotHeldBesideTheChain | Kept::ItsIdRemembered | Kept::ItsEnvelopeRemembered => {
+            to_the_rival(&mut t);
+            t.engine.blocks.remove(&id).expect("fixture: the block was stored");
+            match held {
+                Kept::ItsIdRemembered => t.engine.refused_blocks.remember(id, OWN_SLOT),
+                Kept::ItsEnvelopeRemembered => {
+                    t.engine.refused_on_adoption.remember(id, &t.own.proposer_sig, OWN_SLOT);
+                }
+                _ => {}
+            }
+        }
+        Kept::NotHeldOnTheHead => {
+            assert!(t.engine.do_reorg(t.parent, Vec::new()), "fixture: the block is handed back");
+            t.engine.blocks.remove(&id).expect("fixture: the block was stored");
+            assert_eq!(*t.engine.head_id().as_bytes(), t.parent);
+        }
+    }
+    t.engine.wall_slot = wall;
+    match window {
+        Window::Never => assert!(t.engine.doppelganger_observe_until.is_none(), "fixture: no window"),
+        Window::Closed => t.engine.doppelganger_observe_until = Some(OWN_SLOT),
+        Window::OpenedInALaterSlot => t.engine.start_doppelganger_observation(wall),
+    }
+    assert!(wall > OWN_SLOT, "fixture: the wall slot is later than the block's");
+    assert!(!t.engine.doppelganger_halted, "fixture: duties are not stopped");
+    (t, clock)
+}
+
+/// Whether the node's duties are stopped, and where its signing record
+/// stands: what the two watches of its own key write.
+fn stopped_and_record(engine: &Engine) -> (bool, crate::slashprot::Watermarks) {
+    (engine.doppelganger_halted, engine.slashprot.watermarks())
+}
+
+/// Both watches of the node's own key, asked about a block of `index` for
+/// [`OWN_SLOT`] as the door asks them about a block from the network.
+fn ask_both_watches(engine: &mut Engine, index: u32) {
+    engine.note_own_signature(index, crate::slashprot::Published::Proposal { slot: OWN_SLOT }, true);
+    engine.note_possible_doppelganger(index, OWN_SLOT);
+}
+
+/// The block the node produced comes back from gossip, held as `held`: the
+/// envelope it produced and then the re-wrapped one, and in the other
+/// order, under each observation window. Neither watch of the node's own
+/// key acts: its duties are not stopped and its signing record stands where
+/// it stood. `answers` are the door's answers to the two deliveries of each
+/// order (the produced one first; the re-wrapped one first).
+///
+/// The watches do not depend on the door for that. Asked about the block
+/// directly, as the door asks them about a block it shows them, neither
+/// acts: the record covers the slot the node signed, and the block is of a
+/// slot from before any window the node is in.
+fn comes_back_and_no_watch_of_the_nodes_key_acts(held: Kept, answers: [[Verdict; 2]; 2]) {
+    for window in [Window::Never, Window::Closed, Window::OpenedInALaterSlot] {
+        for (rewrapped_first, answers) in [false, true].into_iter().zip(answers) {
+            let (mut t, _clock) = own_block_kept(held, window);
+            let before = stopped_and_record(&t.engine);
+            let order =
+                if rewrapped_first { [t.rewrapped.clone(), t.own.clone()] } else { [t.own.clone(), t.rewrapped.clone()] };
+            for (n, (env, answer)) in order.into_iter().zip(answers).enumerate() {
+                let case = format!("{held:?}, {window:?}, re-wrapped first: {rewrapped_first}, delivery {n}");
+                assert_eq!(gossip(&mut t.engine, env, 0xE0 + n as u8), answer, "{case}");
+                assert_eq!(stopped_and_record(&t.engine), before, "{case}: no watch acted");
+            }
+            ask_both_watches(&mut t.engine, t.index);
+            assert_eq!(stopped_and_record(&t.engine), before, "{held:?}, {window:?}: asked directly, no watch acts");
+            if window != Window::OpenedInALaterSlot {
+                assert!(!t.engine.doppelganger_blocks_duties(t.engine.wall_slot), "{held:?}, {window:?}: duties go on");
+            }
+        }
+    }
+}
+
+/// The block is the head. Both envelopes are answered as already known.
+#[test]
+fn a_validators_own_block_that_is_its_head_comes_back_and_no_watch_of_its_key_acts() {
+    comes_back_and_no_watch_of_the_nodes_key_acts(Kept::TheHead, [[Verdict::Ignore; 2]; 2]);
+}
+
+/// The head left the block for another: it is a stored block beside the
+/// chain that the transition has judged. Both envelopes are answered as
+/// already known.
+#[test]
+fn a_validators_own_block_the_head_left_comes_back_and_no_watch_of_its_key_acts() {
+    comes_back_and_no_watch_of_the_nodes_key_acts(Kept::BesideTheChain, [[Verdict::Ignore; 2]; 2]);
+}
+
+/// The store does not hold the block and the head is on another branch. The
+/// first envelope to come is stored beside the chain, and shown to the
+/// watches as every stored block is; the second finds its id stored.
+#[test]
+fn a_validators_own_block_it_does_not_hold_comes_back_beside_the_chain_and_no_watch_of_its_key_acts() {
+    comes_back_and_no_watch_of_the_nodes_key_acts(
+        Kept::NotHeldBesideTheChain,
+        [[Verdict::Accept, Verdict::Ignore]; 2],
+    );
+}
+
+/// The store does not hold the block and the head is its parent. The first
+/// envelope to come is stored and adopted; the second is already known.
+#[test]
+fn a_validators_own_block_it_does_not_hold_comes_back_on_the_head_and_no_watch_of_its_key_acts() {
+    comes_back_and_no_watch_of_the_nodes_key_acts(Kept::NotHeldOnTheHead, [[Verdict::Accept, Verdict::Ignore]; 2]);
+}
+
+/// The block's id is an entry of the memory by block id: both envelopes are
+/// answered from the entry, not stored, and shown to the watches.
+#[test]
+fn a_validators_own_block_whose_id_is_remembered_comes_back_and_no_watch_of_its_key_acts() {
+    {
+        let (mut t, _clock) = own_block_kept(Kept::ItsIdRemembered, Window::Never);
+        let answered = answered_from_the_memory_by_block_id(&t.engine);
+        assert_eq!(gossip(&mut t.engine, t.own.clone(), 0xE0), Verdict::Ignore);
+        assert_eq!(gossip(&mut t.engine, t.rewrapped.clone(), 0xE1), Verdict::Ignore);
+        assert_eq!(answered_from_the_memory_by_block_id(&t.engine), answered + 2, "fixture: both are answered from the entry");
+        assert!(!t.engine.blocks.contains_key(&id_of(&t.own)));
+    }
+    comes_back_and_no_watch_of_the_nodes_key_acts(Kept::ItsIdRemembered, [[Verdict::Ignore; 2]; 2]);
+}
+
+/// The envelope the node produced is an entry of the memory of envelopes
+/// the head refused: it is answered from the entry and shown to the
+/// watches. The re-wrapped envelope is not that entry's: it is stored, and
+/// shown to the watches as every stored block is.
+#[test]
+fn a_validators_own_block_whose_envelope_is_remembered_comes_back_and_no_watch_of_its_key_acts() {
+    comes_back_and_no_watch_of_the_nodes_key_acts(
+        Kept::ItsEnvelopeRemembered,
+        [[Verdict::Ignore, Verdict::Accept], [Verdict::Accept, Verdict::Ignore]],
+    );
+}
+
+/// Where the second watch draws its line, as it stands. A block of the
+/// node's key for the very slot its observation window opened in is taken
+/// as a sighting, whatever the signing record covers: of a signature for
+/// the slot it started in, a node cannot tell whether its own key made it
+/// before the start or another holder of the key since. Shown such a block
+/// (the door stores it beside the chain, or answers it from the memory by
+/// block id), the node stops its duties and its record stays where it is.
+/// A node that produced a block, started again within that same slot and
+/// does not hold the block is in this case with a block of its own.
+///
+/// Held as the head, or beside the chain and judged, the same block is
+/// answered as already known and shown to no watch: duties are not
+/// stopped.
+#[test]
+fn a_block_of_the_nodes_key_for_the_slot_its_observation_window_opened_in_is_a_sighting_unless_the_node_holds_it() {
+    let opened_in_the_blocks_slot = |held: Kept| {
+        let (mut t, clock) = own_block_kept(held, Window::Never);
+        let wall = t.engine.wall_slot;
+        t.engine.start_doppelganger_observation(OWN_SLOT);
+        t.engine.wall_slot = wall;
+        assert!(t.engine.doppelganger_blocks_duties(wall) && !t.engine.doppelganger_halted, "fixture: inside the window");
+        assert_eq!(t.engine.slashprot.watermarks().proposal_slot, Some(OWN_SLOT), "fixture: the record covers the slot");
+        (t, clock)
+    };
+    for (held, answer) in [(Kept::NotHeldBesideTheChain, Verdict::Accept), (Kept::ItsIdRemembered, Verdict::Ignore)] {
+        let (mut t, _clock) = opened_in_the_blocks_slot(held);
+        let record = t.engine.slashprot.watermarks();
+        assert_eq!(gossip(&mut t.engine, t.own.clone(), 0xE0), answer, "{held:?}");
+        assert!(t.engine.doppelganger_halted, "{held:?}: shown to the watch, and duties stop");
+        assert_eq!(t.engine.slashprot.watermarks(), record, "{held:?}: the record is where it was");
+    }
+    for held in [Kept::TheHead, Kept::BesideTheChain] {
+        let (mut t, _clock) = opened_in_the_blocks_slot(held);
+        let before = stopped_and_record(&t.engine);
+        for (n, env) in [t.own.clone(), t.rewrapped.clone()].into_iter().enumerate() {
+            assert_eq!(gossip(&mut t.engine, env, 0xE0 + n as u8), Verdict::Ignore, "{held:?}: already known");
+        }
+        assert_eq!(stopped_and_record(&t.engine), before, "{held:?}: shown to no watch");
+    }
 }
