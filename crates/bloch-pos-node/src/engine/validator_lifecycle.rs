@@ -530,14 +530,20 @@ impl Engine {
             }
         }
         let offender = pre.offender;
-        if self.mempool.values().any(|tx| {
-            matches!(tx, PosTransaction::SlashingEvidence(e) if evidence_offender(e) == offender)
-        }) {
+        if self.evidence_pending_against(offender) {
             return Err(Refusal::StateDependent(
                 "slashing evidence against this validator is already pending",
             ));
         }
         Ok(())
+    }
+
+    /// Whether slashing evidence against `offender` waits in this node's
+    /// pool. One pass over the pool.
+    pub(super) fn evidence_pending_against(&self, offender: u32) -> bool {
+        self.mempool.values().any(|tx| {
+            matches!(tx, PosTransaction::SlashingEvidence(e) if evidence_offender(e) == offender)
+        })
     }
 
     /// Reserve funded inputs against every pending spend and reserve the
@@ -617,9 +623,12 @@ impl Engine {
         EQUIVOCATIONS_REPORTED.with(|reported| reported.borrow_mut().push(evidence.clone()));
         match self.on_transaction(PosTransaction::SlashingEvidence(evidence)) {
             Ok(_) => eprintln!("{}", Self::evidence_admitted_log(offender)),
-            Err(reason) => {
+            // A message offered again is refused again, as often as it is
+            // offered. Why is said within the bounds the node's other
+            // refusal diagnostics have, not once per offer.
+            Err(reason) => crate::net::rejection_log::emit(crate::net::rejection_log::Class::Transaction, || {
                 eprintln!("slashing evidence against v{offender} not submitted: {reason:?}")
-            }
+            }),
         }
     }
 
@@ -636,6 +645,18 @@ impl Engine {
         };
         if let Some(first) = self.observed_proposals.get(&key) {
             if first.header != next.header {
+                // A pair for this duty. While evidence against this
+                // proposer waits in this node's pool, admission refuses
+                // another for the same offender, after it has verified both
+                // signatures of the pair (`precheck_slashing_evidence`, its
+                // last step). That answer is read here first: a further
+                // header for the duty, or one offered again, then costs a
+                // pass over the pool, and no verification, no count and no
+                // log line. Once that evidence has left the pool, a pair
+                // is reported as before.
+                if self.evidence_pending_against(env.header.proposer_index) {
+                    return;
+                }
                 self.report_equivocation(SlashingEvidence::ProposerEquivocation {
                     first: first.clone(),
                     second: next,

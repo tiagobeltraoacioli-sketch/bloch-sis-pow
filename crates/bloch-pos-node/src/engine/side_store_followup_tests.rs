@@ -6,7 +6,11 @@
 //!   transition has judged valid, which the rooms do not count;
 //! - a block the door answers from the memory by block id is shown to the
 //!   watches a stored block is shown to: which of them act on it, and on
-//!   which block none does.
+//!   which block none does;
+//! - the proposer watch does not report a further header for a duty while
+//!   evidence against the proposer waits in this node's pool, and a
+//!   submission that is refused is logged within the bounds of the node's
+//!   other refusal diagnostics.
 
 use super::*;
 
@@ -203,4 +207,103 @@ fn a_block_above_the_duty_count_answered_from_the_memory_by_block_id_is_shown_to
     assert_eq!(gossip(&mut t.engine, within[0].clone(), 0xC3), Verdict::Ignore);
     assert_eq!(answered_from_the_memory_by_block_id(&t.engine), answered + 2);
     assert!(t.engine.doppelganger_halted, "within the count: shown, and duties stop");
+}
+
+// ---------------------------------------------------------------------------
+// The proposer watch, and a header for a duty it has reported.
+// ---------------------------------------------------------------------------
+
+fn as_reported(env: &BlockEnvelope) -> ProposalEnvelope {
+    ProposalEnvelope { header: env.header.clone(), proposer_sig: env.proposer_sig.clone() }
+}
+
+/// The pairs the proposer watch reported on this thread since the last call.
+fn pairs_reported() -> Vec<(ProposalEnvelope, ProposalEnvelope)> {
+    validator_lifecycle::take_reported_equivocations()
+        .into_iter()
+        .map(|evidence| match evidence {
+            bloch_pos_committee::interfaces::SlashingEvidence::ProposerEquivocation { first, second } => (first, second),
+            other => panic!("the proposer watch reports proposals: {other:?}"),
+        })
+        .collect()
+}
+
+/// The proposer watch holds the first header it saw for a duty and reports
+/// every other header for it as a pair with the first. While evidence
+/// against the proposer waits in this node's pool, it reports nothing for
+/// that proposer: not a further header, not one offered again. Admission
+/// would refuse either submission (one pending evidence for an offender),
+/// so nothing that would have been admitted is withheld. With nothing
+/// pending, before and after, each such header is reported, and one offered
+/// again is reported again.
+///
+/// The watch is behind an epoch gate the fixture's head is below; it is
+/// opened here for the test. The evidence is put into the pool directly:
+/// below that epoch admission takes none.
+#[test]
+fn while_evidence_against_a_proposer_waits_in_the_pool_a_further_header_for_its_duty_is_not_reported() {
+    use bloch_pos_committee::interfaces::SlashingEvidence;
+    let _watch = validator_lifecycle::proposer_watch_open();
+    let _clock = validator_lifecycle::clock_at(9);
+    let mut t = on_head();
+    outside_the_genesis_set(&mut t.engine);
+    let headers: Vec<BlockEnvelope> = (0..4u16).map(|n| refused_at(&t.engine, &t.next, t.parent, 9, 0x61 + n, 0)).collect();
+    let pair = |n: usize| (as_reported(&headers[0]), as_reported(&headers[n]));
+    let _ = pairs_reported();
+
+    // Nothing pending: the second header is reported with the first, and
+    // again when it is offered again.
+    assert_eq!(gossip(&mut t.engine, headers[0].clone(), 0xC1), Verdict::Accept);
+    assert!(pairs_reported().is_empty(), "one header for the duty is no pair");
+    assert_eq!(gossip(&mut t.engine, headers[1].clone(), 0xC1), Verdict::Accept);
+    assert_eq!(pairs_reported(), vec![pair(1)]);
+    assert_eq!(gossip(&mut t.engine, headers[1].clone(), 0xC2), Verdict::Ignore);
+    assert_eq!(pairs_reported(), vec![pair(1)], "nothing pending: reported again");
+    assert!(t.engine.mempool.is_empty(), "fixture: below the epoch gate admission takes no evidence");
+
+    // Evidence against the proposer waits in the pool.
+    let (first, second) = pair(1);
+    let evidence = PosTransaction::SlashingEvidence(SlashingEvidence::ProposerEquivocation { first, second });
+    let key = evidence.canonical_bytes();
+    t.engine.mempool.insert(key.clone(), evidence);
+    assert!(t.engine.evidence_pending_against(headers[0].header.proposer_index));
+    assert!(!t.engine.evidence_pending_against(headers[0].header.proposer_index + 1), "of this proposer only");
+    assert_eq!(gossip(&mut t.engine, headers[2].clone(), 0xC3), Verdict::Accept);
+    assert_eq!(gossip(&mut t.engine, headers[1].clone(), 0xC3), Verdict::Ignore);
+    assert_eq!(gossip(&mut t.engine, headers[2].clone(), 0xC4), Verdict::Ignore);
+    assert!(pairs_reported().is_empty(), "a further header, and each offered again: not reported");
+
+    // The evidence has left the pool: a pair is reported as before.
+    t.engine.mempool.remove(&key);
+    assert_eq!(gossip(&mut t.engine, headers[3].clone(), 0xC5), Verdict::Accept);
+    assert_eq!(pairs_reported(), vec![pair(3)]);
+    assert_eq!(gossip(&mut t.engine, headers[2].clone(), 0xC5), Verdict::Ignore);
+    assert_eq!(pairs_reported(), vec![pair(2)], "and the header that was not reported while it waited");
+}
+
+/// A submission of evidence that admission refuses is logged through the
+/// node's bounded refusal diagnostics: of twenty refused submissions made
+/// at once, more than can fall into two of its windows are not printed, and
+/// the diagnostics count them. (The count is the node's, for every class of
+/// diagnostic; this test makes no other.)
+#[test]
+fn a_refused_submission_of_evidence_is_logged_within_the_bounds_of_the_refusal_diagnostics() {
+    use bloch_pos_committee::interfaces::SlashingEvidence;
+    let _clock = validator_lifecycle::clock_at(9);
+    let mut t = on_head();
+    let first = refused_at(&t.engine, &t.next, t.parent, 9, 0x71, 0);
+    let second = refused_at(&t.engine, &t.next, t.parent, 9, 0x72, 0);
+    let not_printed = crate::net::rejection_log::suppressed_total();
+    for _ in 0..20 {
+        t.engine.report_equivocation(SlashingEvidence::ProposerEquivocation {
+            first: as_reported(&first),
+            second: as_reported(&second),
+        });
+    }
+    assert!(t.engine.mempool.is_empty(), "fixture: every submission was refused");
+    assert_eq!(validator_lifecycle::take_reported_equivocations().len(), 20);
+    assert!(
+        crate::net::rejection_log::suppressed_total() >= not_printed + 4,
+        "at most eight lines a window: of twenty at once, at least four are not printed"
+    );
 }
