@@ -7227,9 +7227,25 @@ impl Engine {
             return (Verdict::Ignore, None);
         }
         if refused_on_adoption || refused_by_id {
-            // Not stored. The equivocation watch is shown the header, as
-            // it is for every block that reaches this point.
+            // Not stored. Shown to the watches all the same, as a block
+            // that finds no room is, just below: the equivocation watch and
+            // the two watches of this node's own key. This envelope is
+            // authenticated, within the count of its duty and of a slot
+            // that has come, which is when a block that is stored is shown
+            // to them. That another envelope with its id was shown when it
+            // was stored does not answer for this one: the watches of this
+            // node's key read the head's registry, this node's keystore and
+            // its observation window, and each of those can have been
+            // otherwise then.
             self.observe_proposer_equivocation(&env);
+            self.note_own_signature(
+                proposer_index,
+                crate::slashprot::Published::Proposal { slot: proposer_slot },
+                src.bounded_by_wall_clock(),
+            );
+            if src.bounded_by_wall_clock() {
+                self.note_possible_doppelganger(proposer_index, proposer_slot);
+            }
             return (Verdict::Ignore, None);
         }
         // The transition has not judged this block. It is stored if there is

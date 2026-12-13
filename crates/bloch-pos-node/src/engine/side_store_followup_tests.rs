@@ -3,7 +3,10 @@
 //! What follows the room for unjudged side blocks (`side_store_budget`):
 //!
 //! - two series for the stored blocks beside the canonical chain that the
-//!   transition has judged valid, which the rooms do not count.
+//!   transition has judged valid, which the rooms do not count;
+//! - a block the door answers from the memory by block id is shown to the
+//!   watches a stored block is shown to: which of them act on it, and on
+//!   which block none does.
 
 use super::*;
 
@@ -88,4 +91,116 @@ fn the_validated_blocks_beside_the_chain_are_mirrored_into_two_series_of_their_o
     engine.blocks.remove(&given_back[1]).expect("stored");
     engine.mirror_validated_side_metrics();
     assert_eq!(series(), (0, 0));
+}
+
+// ---------------------------------------------------------------------------
+// The watches, and a block the door answers from the memory by block id.
+// ---------------------------------------------------------------------------
+
+fn answered_from_the_memory_by_block_id(engine: &Engine) -> u64 {
+    engine.blocks.unjudged().not_stored_refused_id
+}
+
+/// The door answers a block whose id the memory by block id holds `Ignore`
+/// and does not store it. It shows such a block, within the count of its
+/// duty, to the watch of this node's signing record, as it shows a block it
+/// stores: a block signed with this node's key for a slot above the record
+/// raises the record and stops the node's duties.
+///
+/// So that what the watch does with the block offered AGAIN can be told
+/// from what it did when the block was first stored, the block is first
+/// stored (and run on the head, refused, and remembered by its id) while
+/// the node holds no keystore: then no watch of its own key can act.
+#[test]
+fn a_block_answered_from_the_memory_by_block_id_is_shown_to_the_watch_of_this_nodes_signing_record() {
+    use crate::slashprot::Published;
+    let _clock = validator_lifecycle::clock_at(9);
+    let mut t = on_head();
+    let block = refused_at(&t.engine, &t.next, t.parent, 9, 0x41, 0);
+    let id = id_of(&block);
+    assert!(t.engine.slashprot.is_uncovered(Published::Proposal { slot: 9 }), "fixture: a record below slot 9");
+    let record = t.engine.slashprot.watermarks();
+
+    let keystore = t.engine.keys.take();
+    assert_eq!(gossip(&mut t.engine, block.clone(), 0xC1), Verdict::Accept, "fixture: stored, run on the head");
+    assert!(t.engine.refused_blocks.contains(&id), "fixture: refused, and an entry");
+    assert!(!t.engine.blocks.contains_key(&id), "fixture: removed");
+    assert!(!t.engine.doppelganger_halted, "fixture: without a keystore no watch of the node's key acts");
+    assert_eq!(t.engine.slashprot.watermarks(), record);
+    t.engine.keys = keystore;
+
+    let answered = answered_from_the_memory_by_block_id(&t.engine);
+    assert_eq!(gossip(&mut t.engine, block.clone(), 0xC2), Verdict::Ignore);
+    assert_eq!(answered_from_the_memory_by_block_id(&t.engine), answered + 1, "answered from the entry");
+    assert!(!t.engine.blocks.contains_key(&id) && parked_with_id(&t.engine, &id) == 0, "held nowhere");
+    assert!(t.engine.doppelganger_halted && t.engine.doppelganger_blocks_duties(10), "duties stop");
+    assert_eq!(t.engine.slashprot.watermarks().proposal_slot, Some(9), "and the record covers the slot");
+}
+
+/// The same block is shown to the other watch of this node's own key: inside
+/// the observation window after a start, a block signed with this node's
+/// key for a slot the signing record covers leaves the record where it is
+/// and stops the node's duties.
+#[test]
+fn a_block_answered_from_the_memory_by_block_id_is_shown_to_the_watch_of_the_observation_window() {
+    use crate::slashprot::Published;
+    let _clock = validator_lifecycle::clock_at(8);
+    let mut t = on_head();
+    let block = refused(&t.engine, &t.next, 0x10);
+    let (id, slot) = (id_of(&block), block.header.slot);
+
+    let keystore = t.engine.keys.take();
+    assert_eq!(gossip(&mut t.engine, block.clone(), 0xC1), Verdict::Accept, "fixture: stored, run on the head");
+    assert!(t.engine.refused_blocks.contains(&id), "fixture: refused, and an entry");
+    assert!(!t.engine.doppelganger_halted);
+    t.engine.keys = keystore;
+    t.engine.start_doppelganger_observation(slot);
+    assert!(!t.engine.slashprot.is_uncovered(Published::Proposal { slot }), "fixture: the record covers the slot");
+    let record = t.engine.slashprot.watermarks();
+
+    let answered = answered_from_the_memory_by_block_id(&t.engine);
+    assert_eq!(gossip(&mut t.engine, block.clone(), 0xC2), Verdict::Ignore);
+    assert_eq!(answered_from_the_memory_by_block_id(&t.engine), answered + 1, "answered from the entry");
+    assert!(!t.engine.blocks.contains_key(&id) && parked_with_id(&t.engine, &id) == 0, "held nowhere");
+    assert!(t.engine.doppelganger_halted, "duties stop");
+    assert_eq!(t.engine.slashprot.watermarks(), record, "and the record is where it was");
+}
+
+/// What is not shown. A block above the count of its duty whose id the
+/// memory by block id holds is shown to no watch, as a block above the
+/// count is shown to none when it is first offered: the record stays where
+/// it is and the node's duties go on. A block of the same duty within the
+/// count, offered again, is shown.
+#[test]
+fn a_block_above_the_duty_count_answered_from_the_memory_by_block_id_is_shown_to_no_watch() {
+    let _clock = validator_lifecycle::clock_at(9);
+    let mut t = on_head();
+    let within: Vec<BlockEnvelope> = (0..2u16).map(|n| refused_at(&t.engine, &t.next, t.parent, 9, 0x51 + n, 0)).collect();
+    let above = refused_at(&t.engine, &t.next, t.parent, 9, 0x53, 0);
+    let record = t.engine.slashprot.watermarks();
+
+    // First offered while the node holds no keystore: two within the count,
+    // stored and refused by the head; the third above it, run by the door
+    // and refused. Each id is an entry.
+    let keystore = t.engine.keys.take();
+    for env in &within {
+        assert_eq!(gossip(&mut t.engine, env.clone(), 0xC1), Verdict::Accept);
+    }
+    assert_eq!(on_record(&t.engine, &above).admitted, MAX_PROPOSALS_PER_GENESIS_DUTY, "fixture: the count is taken");
+    assert_eq!(gossip(&mut t.engine, above.clone(), 0xC1), Verdict::Ignore);
+    for env in within.iter().chain([&above]) {
+        assert!(t.engine.refused_blocks.contains(&id_of(env)), "fixture: refused, and an entry");
+        assert!(!t.engine.blocks.contains_key(&id_of(env)));
+    }
+    t.engine.keys = keystore;
+
+    let answered = answered_from_the_memory_by_block_id(&t.engine);
+    assert_eq!(gossip(&mut t.engine, above.clone(), 0xC2), Verdict::Ignore);
+    assert_eq!(answered_from_the_memory_by_block_id(&t.engine), answered + 1, "answered from the entry");
+    assert!(!t.engine.doppelganger_halted, "above the count: no watch acted");
+    assert_eq!(t.engine.slashprot.watermarks(), record, "and the record is where it was");
+
+    assert_eq!(gossip(&mut t.engine, within[0].clone(), 0xC3), Verdict::Ignore);
+    assert_eq!(answered_from_the_memory_by_block_id(&t.engine), answered + 2);
+    assert!(t.engine.doppelganger_halted, "within the count: shown, and duties stop");
 }
