@@ -947,18 +947,50 @@ not what shipped, and this document must not claim otherwise.** As built
   `unlock_epoch` field that is encoded in the manifest and hashed into the
   allocation's txid — every node agrees on the *number*;
 - **no consensus path reads that field to authorise or refuse a spend.**
-  `unlock_epoch` appears nowhere in `bloch-pos-committee`, the crate that
-  authorises spends, and the shipped `genesis-mainnet` path writes `0` for
+  `bloch-pos-committee`, the crate that authorises spends, never sees the
+  manifest field, and the shipped `genesis-mainnet` path writes `0` for
   every bucket. This is pinned by the node's `vesting_is_not_enforced` test.
+  (Until 2026-12-03 this bullet said the identifier appeared nowhere in that
+  crate. It now appears in the epoch lockup of §8.3, which reads its own
+  schedule and names no allocation; the test allows it there and nowhere
+  else.)
 
 Every allocation is therefore **liquid from slot 0**; the §7 schedules bind as
 published policy kept by whoever holds the keys (the Foundation for its four
 buckets, the founder for the grant) — a public commitment verified by watching
 the chain, not a rule the chain enforces. Enforcing them later would be a
-consensus change, and coins already liquid cannot be re-locked by a rule
-adopted after the fact. The §4 concentration analysis and the §7A gates must
-be read accordingly: "locked" in those tables means *scheduled*, not
-*unspendable*.
+consensus change. An earlier revision added that coins already liquid cannot
+be re-locked by a rule adopted after the fact; §8.3 is such a rule, and what
+remains true is its limit: it reaches only outputs still unspent when it
+binds. The §4 concentration analysis and the §7A gates must be read
+accordingly: "locked" in those tables means *scheduled*, not *unspendable*.
+
+### 8.3 Epoch lockup — legacy outpoints and two listed keys (armed at epoch 10,440)
+
+Owner decisions 2026-12-03 and 2026-12-04, **armed at epoch 10,440**
+(`params::EPOCH_LOCKUP_ACTIVATION_EPOCH`, 2026-12-07 21:31:19 UTC; nothing
+below is in force before that epoch). Reference: `docs/EPOCH-LOCKUP.md`,
+`crates/bloch-pos-committee/src/lockup.rs`.
+
+From that epoch, consensus refuses as a transaction input, on mainnet only:
+
+- every output carried over from the Genesis-3 terminal snapshot (§2–§3) that
+  is still unspent, until epoch 32,850 (2027-08-13 21:31:19 UTC, twelve
+  months after Genesis-4 epoch 0);
+- every output owned by one listed key holding a team allocation, until epoch
+  65,790 (2028-08-13 21:31:19 UTC, twenty-four months after epoch 0);
+- every output owned by a second listed key, a wallet of the founder
+  (`bloch1q21431f0b5eaa0a0ac7ed19ffcbaccdac15796072299aece0`,
+  8,219,999,998.99997833 BLCH at slot 323,202), until epoch 32,850, the
+  cliff of the legacy coins. Its outputs were created on Genesis-4, so the
+  first item does not reach them; the founder asked for the same cliff.
+
+Genesis-4 restarted the chain from block 1 and carried the Genesis-3 balances
+over multiplied by 100/21; the twelve-month cliff on those balances is the
+counterpart of that multiplication, and it binds every legacy holder, the
+founder included. The rule is a cliff and not a schedule, it names no genesis
+allocation of §8.2, and it does not follow value: an output moved before the
+activation epoch is outside it.
 
 ---
 

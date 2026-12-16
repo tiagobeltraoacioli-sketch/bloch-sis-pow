@@ -1358,6 +1358,96 @@ fn a_bind_crossing_block_on_a_deeper_side_branch_is_admitted_once_the_fold_reach
     assert_eq!(engine.state.door_cached(&h1, bind).expect("cached by (H1, 8622)").kes_enforced_from(), Some(bind));
 }
 
+/// **Two envelopes, one block id, end to end at mainnet numbers.**
+///
+/// The RC2-03 fixture. B, the first block of 8622 on H1, is signed with the
+/// KES leaf, which is what the transition requires on H1's post-state rolled
+/// into 8622. Its twin is the same header and body under the proposer's
+/// STATIC signature: the block id is the hash of the header alone, so both
+/// envelopes have B's id. The node's head is H2 and holds the post-state of
+/// neither H1 nor A1, so its door judges a block on H1 on the head, which
+/// has not seen the bind and names the static key. The twin passes that
+/// door and is stored; B fails it.
+///
+/// Whoever holds the proposer's static key can make the twin. Before the
+/// fix it cost B its place: B arriving while the twin was stored was
+/// answered "already known" and forgotten; the fold then ran the twin
+/// through the transition, removed it and remembered B's ID as failed, so B,
+/// stored again later, was never validated and every block offered on it
+/// was dropped at the door. Now B is parked like any block whose proposer
+/// the head cannot judge, takes the place when the twin fails, is validated,
+/// and a block offered on it is judged.
+///
+/// `cargo test --release -p bloch-pos-node --bin bloch-pos -- --ignored static_twin`.
+#[test]
+#[ignore = "several minutes: drives a real chain to epoch 8622"]
+fn a_static_twin_of_a_bind_crossing_block_cannot_cost_it_its_place() {
+    use bloch_pos_committee::params::{KES_ACTIVATION_EPOCH, KES_BIND_DELAY_EPOCHS};
+    let bind = KES_ACTIVATION_EPOCH + KES_BIND_DELAY_EPOCHS;
+    let (mut engine, _dir, [a1, h1, h2, b], env_b, sb) = deeper_siblings_fixture();
+    engine.live = true;
+    let static_signed = |env: &BlockEnvelope, engine: &Engine| {
+        let mut twin = env.clone();
+        twin.proposer_sig = engine.keys.as_ref().unwrap().sign_for_epoch(bind, &twin.header.proposal_signing_root());
+        twin
+    };
+    let twin = static_signed(&env_b, &engine);
+    assert_eq!(*twin.block_id().as_bytes(), b, "fixture: one id");
+    assert_ne!(twin.proposer_sig, env_b.proposer_sig, "fixture: two envelopes");
+
+    // The twin, then B, by gossip.
+    {
+        let _w = wall_at(&mut engine, sb);
+        let (verdict, landed) = engine.ingest_one(twin.clone(), Source::Gossip(Some([0x61; 32])));
+        assert_eq!(verdict, Verdict::Accept, "fixture: the static twin passes the door on the head H2");
+        assert_eq!(landed.map(|(id, _)| id), Some(b));
+        let (verdict, landed) = engine.ingest_one(env_b.clone(), Source::Gossip(Some([0x62; 32])));
+        assert_eq!(verdict, Verdict::Ignore);
+        assert!(landed.is_none());
+    }
+    assert!(engine.blocks.get(&b).is_some_and(|env| env.proposer_sig == twin.proposer_sig), "fixture: the twin is stored");
+    assert!(
+        engine.orphans.iter().any(|(id, held, ..)| *id == b && held.proposer_sig == env_b.proposer_sig),
+        "B is parked for its proposer's authority while its twin is stored, not answered as already known"
+    );
+
+    // The fold validates A1 and H1 and refuses the twin; B takes the place
+    // and is validated in turn, without being offered again.
+    let mut slot = sb;
+    while !engine.blocks.is_validated(&b) {
+        assert!(slot < sb + 32, "B is stored and validated within a few slots");
+        let _w = wall_at(&mut engine, slot);
+        for _ in 0..4 {
+            engine.validate_side_branch_turn(slot);
+            while engine.release_orphan_turn() {}
+        }
+        slot += 1;
+    }
+    assert!(engine.blocks.is_validated(&a1) && engine.blocks.is_validated(&h1));
+    assert!(
+        engine.blocks.get(&b).is_some_and(|env| env.proposer_sig == env_b.proposer_sig),
+        "the stored envelope is the one the transition accepts"
+    );
+    assert_eq!(*engine.head_id().as_bytes(), h2, "a stalled head: validation adopted nothing");
+
+    // A block offered on B, really signed by its proposer, is judged.
+    let mut child = env_b.clone();
+    child.header.parent = b;
+    child.header.slot = sb + 1;
+    let child = static_signed(&child, &engine);
+    let _w = wall_at(&mut engine, slot);
+    let fallback = engine.proposer_authority_state(&b);
+    let verdict = engine.door_kes_state(&child, Source::Gossip(Some([0x63; 32])), None, fallback);
+    assert!(
+        matches!(verdict, DoorKes::Judge { .. } | DoorKes::JudgeWantingParentState { .. }),
+        "a block on B is judged, not dropped for its parent's id"
+    );
+    // The twin was refused for its proposer signature: the memory by block
+    // id was not written, for B's id or for any other.
+    assert!(!engine.refused_blocks.contains(&b));
+    assert_eq!(engine.refused_blocks.len(), 0);
+}
+
 /// The fixture of the RC2-03 and RC3-01 end-to-end tests: on a registered
 /// chain stopped in 8618 at P, the sibling branches P→A1→H1 and P→A2→H2 in
 /// 8619, and B on H1 in 8622 (the first epoch the bind governs, signed with

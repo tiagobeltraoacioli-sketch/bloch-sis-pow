@@ -1067,11 +1067,11 @@ pub mod rehearsal {
     /// Test-only: treat [`super::STAKING_TX_METERING_ACTIVATION_EPOCH`] as
     /// already bound.
     ///
-    /// Its own switch for the `dust_gate_forced_open` reason: the gate's
-    /// inert value keeps staking transactions FREE and
-    /// `MAX_TRANSACTIONS_PER_BLOCK` unconsulted (today's fleet configuration),
-    /// so an unadorned `cargo test` must exercise exactly that, and tests of
-    /// the post-flag-day metering opt in.
+    /// Its own switch for the `dust_gate_forced_open` reason: below the
+    /// gate's epoch (10,400 in a shipped build) staking transactions are
+    /// FREE and `MAX_TRANSACTIONS_PER_BLOCK` is not consulted. A fixture of
+    /// an unadorned `cargo test` below that epoch therefore exercises
+    /// exactly that, and tests of the metering in force from it opt in.
     pub fn staking_tx_metering_gate_forced_open() -> bool {
         STAKING_TX_METERING_GATE_OPEN_TL.with(|c| c.get())
     }
@@ -2207,15 +2207,16 @@ pub(crate) mod hf3_slh_rehearsal {
     }
 }
 
-/// Candidate consensus ceiling on transaction count, consulted only when
-/// [`STAKING_TX_METERING_ACTIVATION_EPOCH`] is armed.
+/// Consensus ceiling on transaction count, in force from
+/// [`STAKING_TX_METERING_ACTIVATION_EPOCH`] on (10,400 in a shipped build)
+/// and not consulted below it.
 ///
 /// The reference producer already stops at 256 transactions and its mempool
-/// holds at most 4,096. Matching the latter gives the candidate 16x headroom
+/// holds at most 4,096. Matching the latter gives the ceiling 16x headroom
 /// over an honest proposal while placing an implementation-independent bound
 /// on per-transaction dispatch and state-map work. This number is not a claim
-/// about historical non-reference producers, which is why the rule is not
-/// active without a coordinated protocol decision and replay qualification.
+/// about historical non-reference producers, which is why the rule begins at
+/// a gate epoch and says nothing of the blocks below it.
 pub const MAX_TRANSACTIONS_PER_BLOCK: usize = 4_096;
 
 /// ADR-041 lifecycle release epoch for withdrawals (tag 0x0D).
@@ -4280,6 +4281,68 @@ pub(crate) mod credential_rotation_limit_rehearsal {
         struct Restore(bool);
         impl Drop for Restore { fn drop(&mut self) { ENABLED.with(|v| v.set(self.0)); } }
         Restore(ENABLED.with(|v| v.replace(true)))
+    }
+}
+
+/// Epoch lockup (owner decision 2026-12-03): from this epoch, the outputs
+/// the network's lockup schedule names are refused as inputs until their
+/// unlock epoch.
+///
+/// On the Genesis-4 mainnet the schedule (`lockup::MAINNET`) names the
+/// Genesis-3 carryover outpoints that are still unspent (cliff at epoch
+/// 32,850, twelve months after epoch 0) and every output of two listed keys
+/// (a team allocation of 500,000,000 BLCH, cliff at epoch 65,790,
+/// twenty-four months after epoch 0; a wallet of the founder, listed at the
+/// founder's own request, cliff at epoch 32,850). No other network has a
+/// schedule, so the gate does nothing there. The rule, its limits and the
+/// fail-closed behaviour of the legacy outpoint set are in `lockup.rs`.
+///
+/// It tightens which transactions are valid and changes no committed state:
+/// below the gate, and for every output the schedule does not name, each
+/// transaction class decides exactly as before. Blocks already on the chain
+/// were not checked against it and spend what it forbids, so it must be
+/// armed at a FUTURE epoch only; there is no runtime override. It reverses the
+/// shipped position that every output is liquid from slot 0
+/// (`bloch-pos-node` `GenesisAllocation`), which is why it is a separate,
+/// explicit owner decision and not part of any scheduled hard fork: arming
+/// it stops holders from moving coins they can move today.
+///
+/// ARMED at 10440 (owner decision 2026-12-04: the lockup takes effect on
+/// 7 December 2026). Epoch 10,440 begins 2026-12-07 21:31:19 UTC: 116 days
+/// after epoch 0, and 40 epochs after the flag day of epoch 10,400
+/// ([`FLAG_DAY_E10400`]), so each boundary can be read on its own.
+///
+/// The lead time is shorter than the flag-day runbook asks of a rule that
+/// splits the network (`docs/FLAG-DAY-E10400.md` 1.1). This rule only
+/// narrows what is valid: a node that does not carry it keeps following the
+/// chain. What must hold before the epoch is that more than two thirds of
+/// the stake runs a binary that carries it (`docs/EPOCH-LOCKUP.md` 6).
+/// `the_shipped_gate_binds_at_epoch_10440` (`lockup.rs`) pins the value
+/// and that it follows the flag day. That relation is a test and not a
+/// compile-time assertion on purpose: the release qualification builds this
+/// crate with this one constant moved to an early epoch inside copied
+/// history (`scripts/hf-release/qualify.sh`, forced step), and such a build
+/// must compile.
+pub const EPOCH_LOCKUP_ACTIVATION_EPOCH: u64 = 10_440;
+
+pub(crate) fn epoch_lockup_active(epoch: u64) -> bool {
+    #[cfg(test)]
+    if let Some(from) = epoch_lockup_rehearsal::epoch() {
+        return epoch >= from;
+    }
+    epoch_gate_active(epoch, EPOCH_LOCKUP_ACTIVATION_EPOCH)
+}
+
+#[cfg(test)]
+pub(crate) mod epoch_lockup_rehearsal {
+    use std::cell::Cell;
+    thread_local! { static EPOCH: Cell<Option<u64>> = const { Cell::new(None) }; }
+    pub fn epoch() -> Option<u64> { EPOCH.with(Cell::get) }
+    /// Armed from `epoch`, so a test can build state below the gate first.
+    pub fn open_at(epoch: u64) -> impl Drop {
+        struct Restore(Option<u64>);
+        impl Drop for Restore { fn drop(&mut self) { EPOCH.with(|v| v.set(self.0)); } }
+        Restore(EPOCH.with(|v| v.replace(Some(epoch))))
     }
 }
 

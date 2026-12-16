@@ -287,6 +287,9 @@ gates are still listed in `GATES_UNARMED_IN_CANONICAL_HISTORY`
 (`check_gates_above_anchored_history` refuses it). Remove them from that list
 in the commit that re-bakes the anchor above them.
 
+Done on 2026-12-13: the anchor was re-baked at epoch 10941 and the three gates
+left the list in that commit (`docs/WS-RELEASE-ANCHOR.md`).
+
 ## 7. Fill in at the tag, BEFORE tagging
 
 | field | value |

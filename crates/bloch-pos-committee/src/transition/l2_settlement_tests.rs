@@ -4179,5 +4179,10 @@ mod l2_tests {
         include!("audit_20261123_l1x01_tests.rs");
         include!("audit_20261123_l1x03_tests.rs");
         include!("audit_20261123_l2n01_switch_tests.rs");
+        /// Epoch lockup: the L2 transaction classes, over the same fixtures.
+        mod epoch_lockup {
+            use super::*;
+            include!("epoch_lockup_l2_tests.rs");
+        }
     }
 }

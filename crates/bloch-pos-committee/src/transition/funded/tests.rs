@@ -875,3 +875,47 @@ fn growth_cap_does_not_delay_minimum_bond_onboarding_at_live_weight() {
     assert!(small >= staking::MIN_DEPOSIT_SAT);
     assert_eq!(staking::growth_admissions(0, small, &[staking::MIN_DEPOSIT_SAT; 4]), 4);
 }
+
+/// Epoch lockup (`crate::lockup`): a funded deposit cannot bond locked coins.
+/// Bonded value comes back through the withdrawal credentials as a new
+/// output, so this path would otherwise carry it out of the lock.
+#[test]
+fn a_funded_deposit_cannot_bond_locked_coins() {
+    use crate::lockup::{self, ScriptLockup};
+    run(|| {
+        let tx = deposit(29);
+        let (_, state, _) = fixture(std::slice::from_ref(&tx));
+        let funding: [u8; 32] = Sha3_256::digest(&tx.funding_pubkey).into();
+        let refused = Err(TxReject::FundedDeposit(FundedDepositReject::LockedInput));
+        let verdict = |state: &CommittedState| {
+            let mut st = state.clone();
+            let out = apply(&mut st, &tx).map(|_| ());
+            if out.is_err() {
+                assert_eq!(&st, state, "a refused deposit leaves the state untouched");
+            }
+            out
+        };
+        // The funding key is listed.
+        {
+            let _schedule = lockup::rehearsal::open(
+                [0x91; 32],
+                None,
+                false,
+                vec![ScriptLockup { key_hash20: funding[..20].try_into().unwrap(), unlock_epoch: state.epoch + 1 }],
+            );
+            assert_eq!(verdict(&state), Ok(()), "scheduled, gate inert");
+            let _gate = crate::params::epoch_lockup_rehearsal::open_at(state.epoch);
+            assert_eq!(verdict(&state), refused);
+        }
+        // The funding outpoint is a legacy outpoint.
+        {
+            let _schedule = lockup::rehearsal::open([0x91; 32], Some((state.epoch + 1, vec![([29; 32], 0)])), true, vec![]);
+            let _gate = crate::params::epoch_lockup_rehearsal::open_at(state.epoch);
+            assert_eq!(verdict(&state), refused);
+        }
+        // At the cliff the same deposit is admitted.
+        let _schedule = lockup::rehearsal::open([0x91; 32], Some((state.epoch, vec![([29; 32], 0)])), true, vec![]);
+        let _gate = crate::params::epoch_lockup_rehearsal::open_at(0);
+        assert_eq!(verdict(&state), Ok(()));
+    });
+}

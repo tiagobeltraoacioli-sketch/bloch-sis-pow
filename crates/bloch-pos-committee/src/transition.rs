@@ -3719,9 +3719,10 @@ impl CommittedState {
     /// Is **staking-transaction metering** (R7 M1 / TX-10) active in `epoch`?
     /// One reader for both the charge every staking variant reads and the
     /// transaction-count ceiling. `epoch` is the judged block's committed
-    /// epoch, never a clock. Ships inert — the parameter is `u64::MAX` — and
-    /// the rehearsal switch keeps both candidate rules testable before a
-    /// coordinated protocol decision arms them.
+    /// epoch, never a clock. Armed: the parameter is
+    /// [`crate::params::STAKING_TX_METERING_ACTIVATION_EPOCH`] (10,400 in a
+    /// shipped build), and both rules are in force from that epoch on. The
+    /// rehearsal switch opens the gate in tests whatever the epoch.
     fn staking_tx_metering_active(epoch: u64) -> bool {
         #[cfg(test)]
         let forced = crate::params::rehearsal::staking_tx_metering_gate_forced_open();
@@ -4839,6 +4840,11 @@ impl CommittedState {
             if !owns(&key_hash, &entry.script_hash) {
                 return Err(TransferReject::ScriptMismatch);
             }
+            // Epoch lockup (inert below its gate): after ownership, so a
+            // stranger's attempt on a locked output reads as what it is.
+            if self.input_locked(entry) {
+                return Err(TransferReject::LockedInput);
+            }
             spent_value += entry.value as u128;
         }
 
@@ -5139,6 +5145,10 @@ impl CommittedState {
             // (precomputed) hash against one hybrid verification.
             if !owns(key_hash, &entry.script_hash) {
                 return Err(TransferReject::ScriptMismatch);
+            }
+            // Epoch lockup (inert below its gate), as in the V1 format.
+            if self.input_locked(entry) {
+                return Err(TransferReject::LockedInput);
             }
             key_used[i.key_index as usize] = true;
             spent_value += entry.value as u128;
@@ -5469,6 +5479,30 @@ impl CommittedState {
     /// rules attached.
     pub fn utxo(&self, txid: &[u8; 32], vout: u32) -> Option<&crate::state_root::EutxoEntry> {
         self.eutxos.get(&(*txid, vout))
+    }
+
+    /// Epoch lockup (`crate::lockup`, INERT below
+    /// `params::EPOCH_LOCKUP_ACTIVATION_EPOCH`): `entry` may not be spent in
+    /// this state's epoch. Every transaction class that consumes an output
+    /// asks this once per input, where it looks the output up; a class that
+    /// did not ask would be a way around the cliff.
+    pub(crate) fn input_locked(&self, entry: &crate::state_root::EutxoEntry) -> bool {
+        crate::lockup::spend_refused(
+            self.admission_network_domain,
+            self.epoch,
+            &entry.txid,
+            entry.vout,
+            &entry.script_hash,
+        )
+        .is_some()
+    }
+
+    /// The epoch lockup on an unspent output, as the schedule of this
+    /// state's network names it: `None` for an output it does not name.
+    /// Read-only projection for wallets and the RPC; whether the lock is in
+    /// force is `params::EPOCH_LOCKUP_ACTIVATION_EPOCH`.
+    pub fn utxo_lock(&self, entry: &crate::state_root::EutxoEntry) -> Option<crate::lockup::Lock> {
+        crate::lockup::lock_of(self.admission_network_domain, &entry.txid, entry.vout, &entry.script_hash)
     }
 
     /// Every unspent output, in outpoint order (the order the state root
@@ -6648,11 +6682,12 @@ impl<V: SignatureVerifier> Transition<V> {
             return Err(TransitionError::Proposal(ProposalReject::WrongVersion));
         }
 
-        // TX-10 candidate: cap dispatch/state work by transaction COUNT as
-        // well as by gas and bytes. This intentionally runs before canonical
+        // TX-10: cap dispatch/state work by transaction COUNT as well as by
+        // gas and bytes. This intentionally runs before canonical
         // serialization and body-root hashing, the first work proportional
-        // to transaction count. The gate is inert in production, preserving
-        // every historical verdict until a coordinated activation is chosen.
+        // to transaction count. In force from
+        // `STAKING_TX_METERING_ACTIVATION_EPOCH` on (10,400 in a shipped
+        // build); a block of an earlier epoch is judged as it always was.
         if CommittedState::staking_tx_metering_active(block_epoch)
             && transactions.len() > crate::params::MAX_TRANSACTIONS_PER_BLOCK
         {
@@ -7743,6 +7778,10 @@ mod tests {
     mod pq_migration {
         use super::*;
         include!("transition/pq_migration/tests.rs");
+    }
+    mod epoch_lockup {
+        use super::*;
+        include!("transition/epoch_lockup_tests.rs");
     }
     use crate::header::BlockHeaderV4;
 
@@ -9968,10 +10007,11 @@ mod tests {
         assert_eq!(at.priority_fee_sat, 0);
     }
 
-    /// TX-10: the count ceiling is a rehearsable consensus candidate, not a
-    /// silently-live tightening. Below the gate an oversized body reaches the
-    /// pre-existing body-root verdict; with the gate forced open it is refused
-    /// before body serialization. Exactly the ceiling is not over it.
+    /// TX-10: the count ceiling is in force from the metering gate's epoch
+    /// on (10,400 in a shipped build) and rehearsable below it. Below the
+    /// gate an oversized body reaches the pre-existing body-root verdict;
+    /// with the gate forced open it is refused before body serialization.
+    /// Exactly the ceiling is not over it.
     #[test]
     fn transaction_count_cap_is_inert_until_the_metering_gate_opens() {
         let tx = PosTransaction::Delegate {
@@ -9987,7 +10027,7 @@ mod tests {
         assert_eq!(
             t.compute_post_state(&s, &env, &[], &over),
             Err(TransitionError::BodyRootMismatch),
-            "production gate is inert: the new count candidate must not change today's verdict"
+            "below the metering gate's epoch the count ceiling is not consulted: the verdict is the body root's"
         );
 
         let _gate = crate::params::rehearsal::staking_tx_metering_gate_open_guard();

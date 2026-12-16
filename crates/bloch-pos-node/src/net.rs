@@ -1495,7 +1495,8 @@ fn decode_and_send_from_ip(
 
 /// [`decode_and_send_from_ip`]; `configured` marks blocks read from a
 /// connection this node dialled, so the engine verifies them under the
-/// allowance reserved for sync and operator-configured peers.
+/// allowance reserved for sync and operator-configured peers, and knows
+/// them as a configured peer's blocks.
 fn decode_and_send_from_peer(
     events: &Sender<EngineEvent>,
     budget: &QueueBudget,
@@ -1569,6 +1570,7 @@ fn admit_frame_with_proof(
     if configured {
         if let NetEvent::Block(_, origin) = &mut event {
             origin.mark_directed_block();
+            origin.mark_configured_peer();
         }
     }
     // Audit L1C-60: a block remembers the connection it was read from, so a
@@ -4430,6 +4432,26 @@ mod tests {
             assert_eq!(origin.directed_block(), directed);
         }
         assert!(!Origin::none().directed_block());
+    }
+
+    /// On the mesh a block is directed exactly when it is a configured
+    /// peer's block: both are stated for a connection this node dialled,
+    /// and neither for an inbound one.
+    #[test]
+    fn only_dialled_connections_mark_blocks_as_a_configured_peers() {
+        let (tx, rx) = mpsc::channel::<EngineEvent>();
+        let budget = QueueBudget::with_caps(4, 1 << 20);
+        let ip = "192.0.2.47".parse().unwrap();
+        let frame = block_frame(&sync_test_block());
+        assert!(decode_and_send_from_ip(&tx, &budget, ip, &frame));
+        assert!(decode_and_send_from_peer(&tx, &budget, ip, &frame, true));
+        for configured in [false, true] {
+            let EngineEvent::Net(NetEvent::Block(_, origin)) = rx.recv().unwrap() else {
+                panic!("block event")
+            };
+            assert_eq!(origin.configured_peer(), configured);
+            assert_eq!(origin.directed_block(), origin.configured_peer());
+        }
     }
 
     #[test]

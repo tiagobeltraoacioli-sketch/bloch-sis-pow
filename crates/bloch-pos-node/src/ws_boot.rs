@@ -3178,6 +3178,108 @@ mod tests {
         }
     }
 
+    /// The third direction of the maintenance rule of
+    /// `hard_forks::GATES_UNARMED_IN_CANONICAL_HISTORY`: a gate may be off
+    /// that list only when the baked anchor is at or above the epoch the gate
+    /// is armed at. The test above refuses a LISTED gate armed at or below the
+    /// anchor, and `every_inert_gate_in_params_is_listed_as_unarmed` wants
+    /// every INERT gate listed. Neither looks at a gate that is armed above
+    /// the anchor and not listed, which is what taking a gate off the list one
+    /// re-bake too early leaves behind, and what arming a gate that was never
+    /// on it leaves behind. Such a gate has escaped both readers of the list:
+    /// a failed boot replay does not name it, and the re-bake that later
+    /// carries the anchor past it is not stopped by the anchor check, so
+    /// nobody is asked whether the chain reached that epoch under the rule.
+    ///
+    /// Read from the text of `params.rs`, as the completeness test reads it:
+    /// a `pub const <NAME>_EPOCH: u64 = <literal>;` at the start of a line. A
+    /// constant set from another constant is not followed.
+    #[test]
+    fn a_gate_armed_above_the_baked_anchor_is_still_on_the_unarmed_list() {
+        use bloch_pos_committee::hard_forks::{UnarmedGate, GATES_UNARMED_IN_CANONICAL_HISTORY};
+
+        /// The `*_EPOCH` constants of `params_src` with a literal value above
+        /// `anchor_epoch` that `listed` does not name, in file order.
+        fn armed_above_and_unlisted(params_src: &str, listed: &[UnarmedGate], anchor_epoch: u64) -> Vec<(String, u64)> {
+            let mut found = Vec::new();
+            for line in params_src.lines() {
+                let Some(rest) = line.strip_prefix("pub const ") else { continue };
+                let name: String =
+                    rest.chars().take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_').collect();
+                let Some(value) = rest[name.len()..].strip_prefix(": u64 = ").and_then(|v| v.strip_suffix(';')) else {
+                    continue;
+                };
+                let literal = value.chars().all(|c| c.is_ascii_digit() || c == '_') && value.chars().any(|c| c.is_ascii_digit());
+                if !name.ends_with("_EPOCH") || !literal {
+                    continue;
+                }
+                let epoch: u64 = value.replace('_', "").parse().expect("a literal epoch");
+                let full = format!("params::{name}");
+                if epoch > anchor_epoch && listed.iter().all(|(listed_name, _)| *listed_name != full) {
+                    found.push((full, epoch));
+                }
+            }
+            found
+        }
+        let gate = |name: &str, epoch: u64| (name.to_string(), epoch);
+
+        // The reading, on a made-up file: inert, at the anchor, above it,
+        // set from another constant, a plain number, not a gate name, not at
+        // the start of a line, not a u64.
+        let made_up = "pub const A_EPOCH: u64 = u64::MAX;\n\
+                       pub const B_EPOCH: u64 = 10_941;\n\
+                       pub const C_EPOCH: u64 = 10_942;\n\
+                       pub const D_EPOCH: u64 = C_EPOCH;\n\
+                       pub const E_EPOCH: u64 = 12000;\n\
+                       pub const F_EPOCHS: u64 = 99_999;\n    \
+                       pub const G_EPOCH: u64 = 99_999;\n\
+                       pub const H_EPOCH: u8 = 200;\n";
+        assert_eq!(
+            armed_above_and_unlisted(made_up, &[], 10_941),
+            [gate("params::C_EPOCH", 10_942), gate("params::E_EPOCH", 12_000)]
+        );
+        assert_eq!(
+            armed_above_and_unlisted(made_up, &[("params::C_EPOCH", 10_942)], 10_941),
+            [gate("params::E_EPOCH", 12_000)]
+        );
+        assert_eq!(armed_above_and_unlisted(made_up, &[], 10_940).len(), 3);
+        assert!(armed_above_and_unlisted(made_up, &[], 12_000).is_empty());
+
+        // The real file. One epoch below the flag day of 2026-12-07 the
+        // reading reports the four gates that left the list when the anchor
+        // was re-baked at epoch 10941, with the epochs they bind at: the list
+        // as it stands would be wrong for an anchor below them.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let params = fs::read_to_string(root.join("crates/bloch-pos-committee/src/params.rs")).expect("params.rs");
+        assert_eq!(
+            armed_above_and_unlisted(&params, GATES_UNARMED_IN_CANONICAL_HISTORY, 10_399),
+            [
+                gate("params::ANCESTRY_SEED_ACTIVATION_EPOCH", 10_400),
+                gate("params::STAKING_TX_METERING_ACTIVATION_EPOCH", 10_400),
+                gate("params::STATIC_KEY_NETWORK_BINDING_ACTIVATION_EPOCH", 10_400),
+                gate("params::EPOCH_LOCKUP_ACTIVATION_EPOCH", 10_440),
+            ]
+        );
+        assert_eq!(
+            armed_above_and_unlisted(&params, GATES_UNARMED_IN_CANONICAL_HISTORY, 10_439),
+            [gate("params::EPOCH_LOCKUP_ACTIVATION_EPOCH", 10_440)]
+        );
+
+        // As baked: nothing is armed above the anchor of this tree and
+        // missing from the list.
+        let text = fs::read_to_string(root.join(RELEASE_ANCHOR_SOURCE)).expect("anchor source file");
+        let start = text.find("RELEASE_ANCHOR_HEX: &str = \"").expect("hex constant") + "RELEASE_ANCHOR_HEX: &str = \"".len();
+        let hex = &text[start..start + text[start..].find('"').expect("closing quote")];
+        if let Some(cp) = decode_release_anchor_hex(hex).expect("valid anchor file") {
+            let unlisted = armed_above_and_unlisted(&params, GATES_UNARMED_IN_CANONICAL_HISTORY, cp.epoch);
+            assert!(
+                unlisted.is_empty(),
+                "armed above the baked anchor (epoch {}) and missing from GATES_UNARMED_IN_CANONICAL_HISTORY: {unlisted:?}",
+                cp.epoch
+            );
+        }
+    }
+
     /// R242: a ws-release-anchor build without ws-auto-checkpoint refuses the
     /// unsigned operator inputs (owner decision: unit-tested only).
     #[test]

@@ -105,6 +105,14 @@ pub const HARD_FORK_GATES: &[HardForkGate] = &[
 /// that changes how users deposit, transfer or withdraw). The lattice
 /// emergency freezes lattice-key spends by design; it exists only for a
 /// public break of both lattice families and needs its own decision.
+///
+/// `params::EPOCH_LOCKUP_ACTIVATION_EPOCH` (the epoch lockup, `lockup.rs`)
+/// is under the same scope: it refuses transfers of listed outputs. It is
+/// not one of the hard-fork 1-3 gates this file schedules, so it is not
+/// listed here; it is armed at epoch 10,440 by the owner decisions of
+/// 2026-12-03 and 2026-12-04, in a release made for it
+/// (`docs/EPOCH-LOCKUP.md` section 6), never as a passenger of another
+/// release.
 pub const NEVER_IN_A_SCHEDULED_RELEASE: &[&str] = &["params::LATTICE_EMERGENCY_ACTIVATION_EPOCH"];
 
 /// Gates the next release may arm (owner decision 2026-10-25: HF1, HF2 and
@@ -392,8 +400,15 @@ macro_rules! unarmed {
 /// `KES_FIRST_KEY_FLOOR_ACTIVATION_EPOCH`, both armed at 8620. Mainnet has
 /// produced and finalized its blocks under them since then, and the release
 /// qualification replays that history with both in force.
+///
+/// Removed under that rule when the anchor was re-baked at epoch 10941:
+/// `ANCESTRY_SEED_ACTIVATION_EPOCH`, `STAKING_TX_METERING_ACTIVATION_EPOCH`
+/// and `STATIC_KEY_NETWORK_BINDING_ACTIVATION_EPOCH`, armed at 10400
+/// (docs/FLAG-DAY-E10400.md), and `EPOCH_LOCKUP_ACTIVATION_EPOCH`, armed at
+/// 10440 (docs/EPOCH-LOCKUP.md). Mainnet has produced and finalized its
+/// blocks under the four since those epochs, and the release qualification
+/// replays that history with all of them in force.
 pub const GATES_UNARMED_IN_CANONICAL_HISTORY: &[UnarmedGate] = &[
-    unarmed!(params::ANCESTRY_SEED_ACTIVATION_EPOCH),
     unarmed!(params::DEPOSIT_ACTIVATION_EPOCH),
     unarmed!(params::FEE_STAKE_DECOUPLE_ACTIVATION_EPOCH),
     unarmed!(params::SLASHING_ECONOMICS_V2_ACTIVATION_EPOCH),
@@ -403,10 +418,8 @@ pub const GATES_UNARMED_IN_CANONICAL_HISTORY: &[UnarmedGate] = &[
     unarmed!(params::REWARDS_V2_ACTIVATION_EPOCH),
     unarmed!(params::FORKCHOICE_EQUIVOCATION_HORIZON_ACTIVATION_EPOCH),
     unarmed!(params::FORKCHOICE_SLOT_TIEBREAK_ACTIVATION_EPOCH),
-    unarmed!(params::STAKING_TX_METERING_ACTIVATION_EPOCH),
     unarmed!(params::SIGHASH_NETWORK_BINDING_ACTIVATION_EPOCH),
     unarmed!(params::VALIDATOR_NETWORK_BINDING_ACTIVATION_EPOCH),
-    unarmed!(params::STATIC_KEY_NETWORK_BINDING_ACTIVATION_EPOCH),
     unarmed!(params::FUNDED_DELEGATION_BOUND_ACTIVATION_EPOCH),
     unarmed!(params::FUNDED_DELEGATION_GROWTH_CAP_ACTIVATION_EPOCH),
     unarmed!(params::FUNDED_VALIDATOR_CANCELLATION_ACTIVATION_EPOCH),
@@ -602,30 +615,32 @@ mod tests {
         // Inert gates never trip, whatever the anchor.
         assert!(check_gates_above_anchored_history(&[("params::A_EPOCH", M)], M).is_ok());
         // As shipped: the two gates armed at 8620 left the list when the
-        // release anchor was re-baked at epoch 8742 (the list's maintenance
-        // rule). Three listed gates are armed at 10400 (the 2026-12-07 flag
-        // day, docs/FLAG-DAY-E10400.md): above the 8742 anchor, so it passes,
-        // and an anchor re-baked at or past 10400 before they leave the list
-        // is refused.
-        assert!(check_gates_above_anchored_history(GATES_UNARMED_IN_CANONICAL_HISTORY, 8_742).is_ok());
-        assert!(check_gates_above_anchored_history(GATES_UNARMED_IN_CANONICAL_HISTORY, 10_399).is_ok());
-        assert!(check_gates_above_anchored_history(GATES_UNARMED_IN_CANONICAL_HISTORY, 10_400).is_err());
-        assert_eq!(gates_armed_at_or_below(GATES_UNARMED_IN_CANONICAL_HISTORY, 10_399), []);
-        assert_eq!(
-            gates_armed_at_or_below(GATES_UNARMED_IN_CANONICAL_HISTORY, M - 1),
-            [
-                ("params::ANCESTRY_SEED_ACTIVATION_EPOCH", 10_400),
-                ("params::STAKING_TX_METERING_ACTIVATION_EPOCH", 10_400),
-                ("params::STATIC_KEY_NETWORK_BINDING_ACTIVATION_EPOCH", 10_400),
-            ]
-        );
-        for gone in ["params::ATTESTATION_SLOT_EPOCH_BINDING_ACTIVATION_EPOCH", "params::KES_FIRST_KEY_FLOOR_ACTIVATION_EPOCH"] {
+        // release anchor was re-baked at epoch 8742, and the four armed at
+        // 10400 (the 2026-12-07 flag day, docs/FLAG-DAY-E10400.md) and at
+        // 10440 (the epoch lockup, docs/EPOCH-LOCKUP.md) left it when the
+        // anchor was re-baked at epoch 10941 (the list's maintenance rule).
+        // No listed gate is armed, so any anchor passes.
+        assert!(check_gates_above_anchored_history(GATES_UNARMED_IN_CANONICAL_HISTORY, 10_941).is_ok());
+        assert_eq!(gates_armed_at_or_below(GATES_UNARMED_IN_CANONICAL_HISTORY, M - 1), []);
+        for gone in [
+            "params::ATTESTATION_SLOT_EPOCH_BINDING_ACTIVATION_EPOCH",
+            "params::KES_FIRST_KEY_FLOOR_ACTIVATION_EPOCH",
+            "params::ANCESTRY_SEED_ACTIVATION_EPOCH",
+            "params::STAKING_TX_METERING_ACTIVATION_EPOCH",
+            "params::STATIC_KEY_NETWORK_BINDING_ACTIVATION_EPOCH",
+            "params::EPOCH_LOCKUP_ACTIVATION_EPOCH",
+        ] {
             assert!(GATES_UNARMED_IN_CANONICAL_HISTORY.iter().all(|(name, _)| *name != gone), "{gone}");
         }
         // The rule itself still refuses them below the epoch they were armed at.
         let armed_8620: &[UnarmedGate] = &[("params::KES_FIRST_KEY_FLOOR_ACTIVATION_EPOCH", 8_620)];
         assert!(check_gates_above_anchored_history(armed_8620, 8_619).is_ok());
         assert!(check_gates_above_anchored_history(armed_8620, 8_742).is_err());
+        let armed_at_the_flag_day: &[UnarmedGate] =
+            &[("params::ANCESTRY_SEED_ACTIVATION_EPOCH", 10_400), ("params::EPOCH_LOCKUP_ACTIVATION_EPOCH", 10_440)];
+        assert!(check_gates_above_anchored_history(armed_at_the_flag_day, 10_399).is_ok());
+        assert_eq!(gates_armed_at_or_below(armed_at_the_flag_day, 10_439).len(), 1);
+        assert!(check_gates_above_anchored_history(armed_at_the_flag_day, 10_941).is_err());
     }
 
     /// The list is complete: every `*_EPOCH` gate that `params.rs` ships at

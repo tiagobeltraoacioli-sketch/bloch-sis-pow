@@ -76,6 +76,18 @@ pub fn opening_ledger(
     if manifest.carryover.is_some() {
         manifest.ingest_carryover(carryover_path)?;
     }
+    // Epoch lockup (`bloch_pos_committee::lockup`): the linked transition
+    // refuses every carried-form spend once its gate binds unless the
+    // carried outpoints are in place, and the replay would halt on the
+    // first such block. Same check as the node's boot.
+    match genesis::epoch_lockup_boot_check(
+        manifest.install_epoch_lockup(),
+        bloch_pos_committee::params::EPOCH_LOCKUP_ACTIVATION_EPOCH,
+    ) {
+        Ok(Some(line)) => eprintln!("{line}"),
+        Ok(None) => {}
+        Err(why) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, why)),
+    }
     let genesis_id = *manifest.genesis_id().as_bytes();
     let outputs = manifest
         .opening_balances()

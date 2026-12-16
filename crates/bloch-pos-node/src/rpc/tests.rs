@@ -238,6 +238,32 @@ fn test_transfer(inputs: u32, tx_bytes: u64, tip: u128) -> PosTransaction {
     }
 }
 
+/// Epoch lockup, as shipped (armed at epoch 10,440), on a network without a
+/// schedule: `getchaininfo` names the gate, and the output rows of
+/// `getutxos` / `gettxout` are exactly what they were.
+#[test]
+fn the_epoch_lockup_is_reported_and_changes_no_output_row_the_schedule_does_not_name() {
+    let st = state_with_balances();
+    let head = st.head();
+    let v = chain_info_json(&st, &head, st.state_root(), 0, Some(0), 12, 2, 3, 0, "devnet", (Some(0), None));
+    let lockup = v.get("epoch_lockup").expect("getchaininfo.epoch_lockup");
+    assert_eq!(lockup.get("activation_epoch").and_then(Json::as_u64), Some(10_440));
+    assert_eq!(lockup.get("active"), Some(&Json::Bool(false)));
+    assert_eq!(lockup.get("legacy"), Some(&Json::Null));
+    assert_eq!(lockup.get("scripts"), Some(&Json::Arr(vec![])));
+
+    let rows = utxos_json(&st, &[0xAB; 32], 10);
+    let Some(Json::Arr(rows)) = rows.get("utxos") else { panic!("utxos") };
+    assert_eq!(rows.len(), 3);
+    for row in rows {
+        let Json::Obj(fields) = row else { panic!("row") };
+        assert_eq!(fields.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["txid", "vout", "value_sat", "script_hash"]);
+    }
+    let one = txout_json(&st, &[0x33; 32], 7);
+    let Some(Json::Obj(fields)) = one.get("utxo") else { panic!("utxo") };
+    assert_eq!(fields.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["txid", "vout", "value_sat", "script_hash"]);
+}
+
 #[test]
 fn getchaininfo_reports_slot_epoch_head_root_and_both_checkpoints() {
     let st = state_with_balances();

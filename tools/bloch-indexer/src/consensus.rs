@@ -105,6 +105,11 @@ gates!(
     ACTIVATION_QUEUE_V2_ACTIVATION_EPOCH,
     DUTY_ROSTER_RECOVERY_ACTIVATION_EPOCH,
     KES_FIRST_KEY_FLOOR_ACTIVATION_EPOCH,
+    // Epoch lockup (inert): a validity rule only (listed outputs are refused
+    // as inputs before their unlock epoch); no new kind, no ledger effect.
+    // The replay takes it from the linked transition, which needs the
+    // carried outpoints in place: `opening_ledger` installs them.
+    EPOCH_LOCKUP_ACTIVATION_EPOCH,
     // Hard forks 1-3 (crates/bloch-pos-committee/src/hard_forks.rs).
     HF1_CLAIM_FINALITY_EPOCH,
     HF1_FROZEN_FINALITY_SET_EPOCH,

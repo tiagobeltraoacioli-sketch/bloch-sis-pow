@@ -47,6 +47,51 @@ pub(super) fn native_slashing_admission_active(wall_epoch: u64) -> bool {
     params::native_slashing_active(wall_epoch)
 }
 
+#[cfg(test)]
+thread_local! {
+    static PROPOSER_WATCH_FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static EQUIVOCATIONS_REPORTED: std::cell::RefCell<Vec<SlashingEvidence>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static EQUIVOCATION_SIGHTINGS_COUNTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Test-only: how many sightings this thread has counted into
+/// `bloch_pos_equivocations_observed_total` (the series itself is one for
+/// the process, and other tests move it).
+#[cfg(test)]
+pub(super) fn equivocation_sightings_counted() -> u64 {
+    EQUIVOCATION_SIGHTINGS_COUNTED.with(|counted| counted.get())
+}
+
+/// Test-only: open the proposer equivocation watch for this thread until
+/// the guard drops (also on unwind), whatever epoch the head is in.
+#[cfg(test)]
+pub(super) fn proposer_watch_open() -> impl Drop {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PROPOSER_WATCH_FORCED.with(|c| c.set(self.0));
+        }
+    }
+    Restore(PROPOSER_WATCH_FORCED.with(|c| c.replace(true)))
+}
+
+/// Test-only: the evidence [`Engine::report_equivocation`] was handed on
+/// this thread since the last call, in order.
+#[cfg(test)]
+pub(super) fn take_reported_equivocations() -> Vec<SlashingEvidence> {
+    EQUIVOCATIONS_REPORTED.with(|reported| std::mem::take(&mut *reported.borrow_mut()))
+}
+
+/// Is the proposer equivocation watch open at the head's epoch?
+fn proposer_watch_active(head_epoch: u64) -> bool {
+    #[cfg(test)]
+    if PROPOSER_WATCH_FORCED.with(|c| c.get()) {
+        return true;
+    }
+    params::epoch_gate_active(head_epoch, params::SLASHING_EVIDENCE_ACTIVATION_EPOCH)
+}
+
 fn evidence_offender(evidence: &SlashingEvidence) -> u32 {
     match evidence {
         SlashingEvidence::AttestationOffence { first, .. } => first.validator,
@@ -494,14 +539,20 @@ impl Engine {
             }
         }
         let offender = pre.offender;
-        if self.mempool.values().any(|tx| {
-            matches!(tx, PosTransaction::SlashingEvidence(e) if evidence_offender(e) == offender)
-        }) {
+        if self.evidence_pending_against(offender) {
             return Err(Refusal::StateDependent(
                 "slashing evidence against this validator is already pending",
             ));
         }
         Ok(())
+    }
+
+    /// Whether slashing evidence against `offender` waits in this node's
+    /// pool. One pass over the pool.
+    pub(super) fn evidence_pending_against(&self, offender: u32) -> bool {
+        self.mempool.values().any(|tx| {
+            matches!(tx, PosTransaction::SlashingEvidence(e) if evidence_offender(e) == offender)
+        })
     }
 
     /// Reserve funded inputs against every pending spend and reserve the
@@ -571,27 +622,40 @@ impl Engine {
         )
     }
 
+    /// One sighting of two conflicting signed messages of one validator,
+    /// counted into `bloch_pos_equivocations_observed_total`. The series
+    /// says how often this node saw such a pair, whether or not it then
+    /// submitted evidence of it (see
+    /// [`Self::observe_proposer_equivocation`]).
+    fn count_equivocation_sighting() {
+        crate::metrics::NodeMetrics::inc(&crate::metrics::NODE.equivocations_observed_total);
+        #[cfg(test)]
+        EQUIVOCATION_SIGHTINGS_COUNTED.with(|counted| counted.set(counted.get() + 1));
+    }
+
     pub(super) fn report_equivocation(&mut self, evidence: SlashingEvidence) {
         let offender = match &evidence {
             SlashingEvidence::AttestationOffence { first, .. } => first.validator,
             SlashingEvidence::ProposerEquivocation { first, .. } => first.header.proposer_index,
         };
-        crate::metrics::NodeMetrics::inc(&crate::metrics::NODE.equivocations_observed_total);
+        Self::count_equivocation_sighting();
+        #[cfg(test)]
+        EQUIVOCATIONS_REPORTED.with(|reported| reported.borrow_mut().push(evidence.clone()));
         match self.on_transaction(PosTransaction::SlashingEvidence(evidence)) {
             Ok(_) => eprintln!("{}", Self::evidence_admitted_log(offender)),
-            Err(reason) => {
+            // A message offered again is refused again, as often as it is
+            // offered. Why is said within the bounds the node's other
+            // refusal diagnostics have, not once per offer.
+            Err(reason) => crate::net::rejection_log::emit(crate::net::rejection_log::Class::Transaction, || {
                 eprintln!("slashing evidence against v{offender} not submitted: {reason:?}")
-            }
+            }),
         }
     }
 
     /// Called after proposer authentication. At most one header per slot/key
     /// in a bounded recent window; invalid signatures never allocate here.
     pub(super) fn observe_proposer_equivocation(&mut self, env: &BlockEnvelope) {
-        if !params::epoch_gate_active(
-            epoch_of(self.state.slot()),
-            params::SLASHING_EVIDENCE_ACTIVATION_EPOCH,
-        ) {
+        if !proposer_watch_active(epoch_of(self.state.slot())) {
             return;
         }
         let key = (env.header.slot, env.header.proposer_index);
@@ -601,6 +665,24 @@ impl Engine {
         };
         if let Some(first) = self.observed_proposals.get(&key) {
             if first.header != next.header {
+                // A pair for this duty. While evidence against this
+                // proposer waits in this node's pool, admission refuses
+                // another for the same offender, after it has verified both
+                // signatures of the pair (`precheck_slashing_evidence`, its
+                // last step). That answer is read here first: a further
+                // header for the duty, or one offered again, then costs a
+                // pass over the pool, and no verification and no log line.
+                // Once that evidence has left the pool, a pair is reported
+                // as before.
+                //
+                // The sighting is counted all the same, as it is where the
+                // pair is reported: a node that already holds evidence
+                // against the proposer has still seen the pair, and the
+                // series is what its operator is alerted by.
+                if self.evidence_pending_against(env.header.proposer_index) {
+                    Self::count_equivocation_sighting();
+                    return;
+                }
                 self.report_equivocation(SlashingEvidence::ProposerEquivocation {
                     first: first.clone(),
                     second: next,

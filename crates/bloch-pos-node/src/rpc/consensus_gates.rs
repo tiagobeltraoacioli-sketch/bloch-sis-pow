@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! `getchaininfo.signature_suites` and `getchaininfo.hard_forks`: what this
-//! binary's activation gates say, read straight from the consensus crate.
+//! `getchaininfo.signature_suites`, `getchaininfo.hard_forks` and
+//! `getchaininfo.epoch_lockup`: what this binary's activation gates say, read
+//! straight from the consensus crate.
 //!
 //! Node-only and additive. Nothing here decides a rule; every value is a
 //! projection of a constant or predicate that already decides one:
@@ -21,7 +22,9 @@
 //! differ only while the node is behind.
 
 use bloch_pos_committee::hard_forks::{HardForkGate, HARD_FORK_GATES};
+use bloch_pos_committee::lockup;
 use bloch_pos_committee::params::{self, epoch_gate_active};
+use bloch_pos_committee::state_root::EutxoEntry;
 
 use super::Json;
 
@@ -137,6 +140,85 @@ pub(super) fn signature_suites_json(head_epoch: u64, wall_epoch: u64) -> Json {
         head_epoch,
         wall_epoch,
     )
+}
+
+/// `getchaininfo.epoch_lockup`: the epoch lockup
+/// (`bloch_pos_committee::lockup`) as this binary enforces it on the network
+/// of the head state. `activation_epoch` is `null` while the gate is inert;
+/// `legacy` is `null` and `scripts` empty on a network without a schedule.
+/// `legacy.set_installed` is whether the carried outpoints are in place (the
+/// node installs them at boot; without them every carried-form spend is
+/// refused once the gate binds).
+pub(super) fn epoch_lockup_json_from(gate_epoch: u64, network: Option<[u8; 32]>, head_epoch: u64) -> Json {
+    let schedule = lockup::schedule_for(network);
+    let legacy = schedule.and_then(|s| s.legacy).map_or(Json::Null, |l| {
+        Json::obj(vec![
+            ("unlock_epoch", Json::u(l.unlock_epoch)),
+            ("outpoints", Json::u(l.outpoint_count)),
+            ("set_installed", Json::Bool(lockup::legacy_outpoints_ready(network))),
+        ])
+    });
+    let scripts = schedule.map_or(&[][..], |s| s.scripts);
+    Json::obj(vec![
+        ("activation_epoch", activation(gate_epoch)),
+        ("active", Json::Bool(epoch_gate_active(head_epoch, gate_epoch))),
+        ("legacy", legacy),
+        (
+            "scripts",
+            Json::Arr(
+                scripts
+                    .iter()
+                    .map(|l| {
+                        Json::obj(vec![
+                            ("key_hash", Json::s(l.key_hash20.iter().map(|b| format!("{b:02x}")).collect::<String>())),
+                            ("unlock_epoch", Json::u(l.unlock_epoch)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+    ])
+}
+
+/// `epoch_lockup` for this binary.
+pub(super) fn epoch_lockup_json(network: Option<[u8; 32]>, head_epoch: u64) -> Json {
+    epoch_lockup_json_from(params::EPOCH_LOCKUP_ACTIVATION_EPOCH, network, head_epoch)
+}
+
+/// The `lockup` member of an unspent-output row (`gettxout`, `getutxos`):
+/// present only for an output the schedule names, and only from the head
+/// epoch at which the gate is active. Below that epoch, and with the gate
+/// inert, every answer is byte for byte what it was.
+///
+/// Why not from the moment a binary is armed: a release that arms the gate is
+/// rolled out node by node, and a row that differed between an upgraded node
+/// and one not yet upgraded would be read as a disagreement about the chain
+/// by anything that compares two nodes. The public RPC edge does exactly
+/// that for `getutxos` and `gettxout` (it serves a row only when its two
+/// archival nodes return the same bytes), so the member would have turned
+/// every query for a named output into an error for the length of the
+/// rollout. Below the activation epoch nothing is locked, so nothing is
+/// withheld by leaving the member out.
+///
+/// `locked` is the consensus verdict for a block of the head epoch.
+pub(super) fn utxo_lockup_json_from(
+    gate_epoch: u64,
+    network: Option<[u8; 32]>,
+    head_epoch: u64,
+    e: &EutxoEntry,
+) -> Option<Json> {
+    if !epoch_gate_active(head_epoch, gate_epoch) {
+        return None;
+    }
+    let unlock_epoch = lockup::unlock_epoch_of(network, &e.txid, e.vout, &e.script_hash)?;
+    let locked =
+        lockup::spend_refused_under(gate_epoch, network, head_epoch, &e.txid, e.vout, &e.script_hash).is_some();
+    Some(Json::obj(vec![("unlock_epoch", Json::u(unlock_epoch)), ("locked", Json::Bool(locked))]))
+}
+
+/// `lockup` of an output row for this binary.
+pub(super) fn utxo_lockup_json(network: Option<[u8; 32]>, head_epoch: u64, e: &EutxoEntry) -> Option<Json> {
+    utxo_lockup_json_from(params::EPOCH_LOCKUP_ACTIVATION_EPOCH, network, head_epoch, e)
 }
 
 #[cfg(test)]
@@ -327,5 +409,111 @@ mod tests {
         let v = signature_suites_json_from(&g, 7_000, 7_000);
         assert_eq!(field(suite_at(&v, "0x0001"), "spend_allowed"), &Json::Bool(false));
         assert_eq!(field(suite_at(&v, "0x0003"), "spend_allowed"), &Json::Bool(true));
+    }
+
+    fn carried(key_hash20: [u8; 20]) -> [u8; 32] {
+        let mut script = [0u8; 32];
+        script[..20].copy_from_slice(&key_hash20);
+        script
+    }
+
+    #[test]
+    fn epoch_lockup_reports_the_mainnet_schedule_and_the_gate() {
+        let mainnet = Some(lockup::MAINNET_NETWORK);
+        // As shipped: armed at epoch 10,440.
+        let v = epoch_lockup_json(mainnet, 10_439);
+        assert_eq!(field(&v, "activation_epoch"), &Json::u(10_440));
+        assert_eq!(field(&v, "active"), &Json::Bool(false));
+        let v = epoch_lockup_json(mainnet, 10_440);
+        assert_eq!(field(&v, "active"), &Json::Bool(true));
+        // An inert gate reads as no epoch at all.
+        let v = epoch_lockup_json_from(u64::MAX, mainnet, 10_440);
+        assert_eq!(field(&v, "activation_epoch"), &Json::Null);
+        assert_eq!(field(&v, "active"), &Json::Bool(false));
+        // Armed, before and from the gate.
+        let v = epoch_lockup_json_from(12_000, mainnet, 11_999);
+        assert_eq!(field(&v, "activation_epoch"), &Json::u(12_000));
+        assert_eq!(field(&v, "active"), &Json::Bool(false));
+        let v = epoch_lockup_json_from(12_000, mainnet, 12_000);
+        assert_eq!(field(&v, "active"), &Json::Bool(true));
+        let legacy = field(&v, "legacy");
+        assert_eq!(field(legacy, "unlock_epoch"), &Json::u(32_850));
+        assert_eq!(field(legacy, "outpoints"), &Json::u(452_726));
+        // No unit test of this binary installs the mainnet set.
+        assert_eq!(field(legacy, "set_installed"), &Json::Bool(false));
+        let scripts = suites(field(&v, "scripts"));
+        assert_eq!(scripts.len(), lockup::MAINNET.scripts.len());
+        assert_eq!(field(&scripts[0], "key_hash"), &Json::s("dedb18711a1383fa11cd43624c4ee5653ef688b1"));
+        assert_eq!(field(&scripts[0], "unlock_epoch"), &Json::u(65_790));
+        assert_eq!(scripts.len(), 2);
+        assert_eq!(field(&scripts[1], "key_hash"), &Json::s("21431f0b5eaa0a0ac7ed19ffcbaccdac15796072"));
+        assert_eq!(field(&scripts[1], "unlock_epoch"), &Json::u(32_850));
+    }
+
+    #[test]
+    fn epoch_lockup_on_a_network_without_a_schedule_is_empty() {
+        for network in [None, Some([0x77; 32])] {
+            let v = epoch_lockup_json_from(12_000, network, 12_000);
+            assert_eq!(field(&v, "activation_epoch"), &Json::u(12_000));
+            assert_eq!(field(&v, "legacy"), &Json::Null);
+            assert!(suites(field(&v, "scripts")).is_empty());
+        }
+    }
+
+    #[test]
+    fn an_output_row_carries_its_lockup_only_from_the_activation_epoch() {
+        let mainnet = Some(lockup::MAINNET_NETWORK);
+        let team = EutxoEntry {
+            txid: [0x41; 32],
+            vout: 0,
+            value: 1,
+            script_hash: carried(lockup::MAINNET.scripts[0].key_hash20),
+        };
+        let free = EutxoEntry { txid: [0x42; 32], vout: 0, value: 1, script_hash: [0x5C; 32] };
+        // An inert gate: no member at all, so every answer is unchanged.
+        for head in [0, 12_000, 65_790, u64::MAX] {
+            assert_eq!(utxo_lockup_json_from(u64::MAX, mainnet, head, &team), None, "head epoch {head}");
+        }
+        // As shipped (armed at epoch 10,440). Below the activation epoch the
+        // armed binary answers as a binary without the rule does: no member.
+        for head in [0, 10_100, 10_400, 10_439] {
+            assert_eq!(utxo_lockup_json(mainnet, head, &team), None, "head epoch {head}");
+        }
+        // From it: the member, and the verdict.
+        for (head, locked) in [(10_440, true), (10_441, true), (65_789, true), (65_790, false)] {
+            let v = utxo_lockup_json(mainnet, head, &team).expect("a listed key under the shipped gate");
+            assert_eq!(field(&v, "unlock_epoch"), &Json::u(65_790));
+            assert_eq!(field(&v, "locked"), &Json::Bool(locked), "head epoch {head}");
+        }
+        // Armed elsewhere: nothing below the gate, then the schedule's epoch
+        // and the verdict at the head epoch.
+        assert_eq!(utxo_lockup_json_from(12_000, mainnet, 11_999, &team), None);
+        for (head, locked) in [(12_000, true), (65_789, true), (65_790, false)] {
+            let v = utxo_lockup_json_from(12_000, mainnet, head, &team).expect("a listed key");
+            assert_eq!(field(&v, "unlock_epoch"), &Json::u(65_790));
+            assert_eq!(field(&v, "locked"), &Json::Bool(locked), "head epoch {head}");
+        }
+        // A gate armed above a cliff never reports a lock (the consensus
+        // crate forbids such a gate at compile time; the projection agrees).
+        let v = utxo_lockup_json_from(70_000, mainnet, 70_000, &team).expect("a listed key");
+        assert_eq!(field(&v, "locked"), &Json::Bool(false));
+        // The second listed key (a founder wallet), with its own cliff.
+        let founder = EutxoEntry {
+            txid: [0x43; 32],
+            vout: 0,
+            value: 1,
+            script_hash: carried(lockup::MAINNET.scripts[1].key_hash20),
+        };
+        assert_eq!(utxo_lockup_json_from(u64::MAX, mainnet, 12_000, &founder), None);
+        assert_eq!(utxo_lockup_json_from(12_000, mainnet, 11_999, &founder), None);
+        assert_eq!(utxo_lockup_json(mainnet, 10_439, &founder), None);
+        for (head, locked) in [(12_000, true), (32_849, true), (32_850, false)] {
+            let v = utxo_lockup_json_from(12_000, mainnet, head, &founder).expect("a listed key");
+            assert_eq!(field(&v, "unlock_epoch"), &Json::u(32_850));
+            assert_eq!(field(&v, "locked"), &Json::Bool(locked), "head epoch {head}");
+        }
+        // An output the schedule does not name, and any output elsewhere.
+        assert_eq!(utxo_lockup_json_from(12_000, mainnet, 12_000, &free), None);
+        assert_eq!(utxo_lockup_json_from(12_000, Some([0x77; 32]), 12_000, &team), None);
     }
 }

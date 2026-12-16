@@ -180,6 +180,9 @@ pub enum PqMigrationReject {
     IncompleteSweep,
     Conservation,
     OutputCollision,
+    /// An input is under an epoch lockup (`crate::lockup`). Only once
+    /// `params::EPOCH_LOCKUP_ACTIVATION_EPOCH` binds.
+    LockedInput,
 }
 
 // ─── Withdrawal-credential rotation (wire 0x18) ─────────────────────────────
@@ -593,6 +596,14 @@ impl CommittedState {
             let entry = self.eutxos.get(&key).ok_or(R::MissingInput)?;
             if entry.script_hash != native && entry.script_hash != carried {
                 return Err(R::Ownership);
+            }
+            // Epoch lockup (inert below its gate): a sweep would carry the
+            // locked value into a new, unlocked output. Since the sweep must
+            // be complete, a key holding a locked output cannot be rescued
+            // before that output unlocks; its lattice spends are frozen in
+            // the meantime, so nothing is exposed (`lockup.rs`).
+            if self.input_locked(entry) {
+                return Err(R::LockedInput);
             }
             spent += u128::from(entry.value);
         }

@@ -492,6 +492,11 @@ pub struct Store {
     pending_rewrite: Option<mpsc::Receiver<io::Result<LogFingerprint>>>,
     /// Completion can be observed after an append had to join the writer.
     rewrite_completed: bool,
+    /// Asynchronous rewrites published and reopened since this store was
+    /// opened. Never reset, unlike `rewrite_completed`: a caller can ask
+    /// whether the rewrite it queued is in the published log without taking
+    /// the completion that [`Store::poll_rewrite`] reports once.
+    rewrites_published: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -1291,6 +1296,49 @@ fn publish_staged_rewrite(
     Ok(log_len)
 }
 
+/// Test-only control of the reorg writer of one data directory.
+///
+/// The writer runs on its own thread, so a test cannot otherwise observe an
+/// engine while a tail rewrite is queued and the published log still holds
+/// the tail it replaces. A held writer waits before it opens any file. It is
+/// let go by [`rewrite_gate::release`], and by the store itself the moment
+/// the caller joins the writer ([`Store::append`], the next rewrite, an
+/// orderly flush, `Drop`), so a held writer can delay a test and never hang
+/// one. Directories that are not held are unaffected.
+#[cfg(test)]
+pub(crate) mod rewrite_gate {
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Condvar, Mutex, MutexGuard};
+
+    static HELD: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+    static CHANGED: Condvar = Condvar::new();
+
+    fn held() -> MutexGuard<'static, Option<HashSet<PathBuf>>> {
+        HELD.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Tail-rewrite writers started for `dir` from now on wait.
+    pub(crate) fn hold(dir: &Path) {
+        held().get_or_insert_with(HashSet::new).insert(dir.to_path_buf());
+    }
+
+    /// Let the writers of `dir` run.
+    pub(crate) fn release(dir: &Path) {
+        if let Some(dirs) = held().as_mut() {
+            dirs.remove(dir);
+        }
+        CHANGED.notify_all();
+    }
+
+    pub(super) fn wait(dir: &Path) {
+        let mut guard = held();
+        while guard.as_ref().is_some_and(|dirs| dirs.contains(dir)) {
+            guard = CHANGED.wait(guard).unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+}
+
 impl Store {
     pub(crate) fn directory(&self) -> &Path { &self.dir }
 
@@ -1381,6 +1429,7 @@ impl Store {
             generation: std::sync::Arc::clone(&generation),
             pending_rewrite: None,
             rewrite_completed: false,
+            rewrites_published: 0,
         })
     }
 
@@ -1516,6 +1565,8 @@ impl Store {
         std::thread::Builder::new()
             .name("block-log-reorg-writer".into())
             .spawn(move || {
+                #[cfg(test)]
+                rewrite_gate::wait(&dir);
                 let result = rewrite_tail_files(&dir, &generation, keep_frames, expected_last, &tail);
                 let _ = tx.send(result);
             })?;
@@ -1526,6 +1577,15 @@ impl Store {
 
     pub fn rewrite_pending(&self) -> bool {
         self.pending_rewrite.is_some()
+    }
+
+    /// How many asynchronous rewrites this store has published since it was
+    /// opened. Rewrites are published in the order they were queued, each
+    /// one joined before the next starts, so a rewrite queued while this
+    /// read `n` is in the published log once it reads more than `n`. A
+    /// rewrite that fails is not counted.
+    pub fn rewrites_published(&self) -> u64 {
+        self.rewrites_published
     }
 
     /// Poll the reorg writer without waiting. `true` means a rewrite became
@@ -1555,6 +1615,8 @@ impl Store {
 
     fn finish_pending_rewrite(&mut self) -> io::Result<()> {
         let Some(rx) = self.pending_rewrite.take() else { return Ok(()) };
+        #[cfg(test)]
+        rewrite_gate::release(&self.dir);
         let result = rx.recv().map_err(|_| {
             io::Error::other("block-log reorg writer terminated without a result")
         })?;
@@ -1571,6 +1633,7 @@ impl Store {
         }
         self.log_fingerprint = Some(fingerprint);
         self.rewrite_completed = true;
+        self.rewrites_published = self.rewrites_published.saturating_add(1);
         Ok(())
     }
 
